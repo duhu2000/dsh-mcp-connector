@@ -163,6 +163,16 @@ test('missing executable fails without logging the command or credentials', { ti
   } finally { await c.cleanup(); }
 });
 
+test('synchronous spawn rejection is sanitized', { timeout: 7000, skip: process.platform !== 'win32' }, async () => {
+  const c = launch('normal', { command: 'synthetic-secret-missing-mcp-fixture', commandArgs: ['synthetic-secret\nargument'] });
+  try {
+    c.send('initialize');
+    assert.equal((await within(c.exit)).code, 1);
+    assert.match(c.stderr(), /Server launch failed/);
+    assert.doesNotMatch(c.stderr(), /synthetic-secret|TypeError|node_modules/);
+  } finally { await c.cleanup(); }
+});
+
 test('timeout reaps both the server and its owned descendant', { timeout: 7000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-mcp-startup-test-'));
   const marker = join(dir, 'pids.json');
