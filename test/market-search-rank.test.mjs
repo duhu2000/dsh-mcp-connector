@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_QUERIES,
   assessQuery,
@@ -8,6 +12,7 @@ import {
   fieldRelevance,
   rankedPlugins,
   reportMarkdown,
+  runMarketSearchRankCheck,
   searchText,
 } from '../scripts/check-market-search-rank.mjs';
 
@@ -56,19 +61,10 @@ function catalog(plugins = [connector, windows]) {
 }
 
 function rankReport(ok) {
-  return {
-    ok,
-    registryUrl: 'https://awesome-dsh-plugin.com/plugins.json',
-    catalogUpdated: '2026-11-12',
-    marketVersion: '1.73.11',
-    locale: 'zh',
-    category: 'all',
-    sort: 'downloads-desc',
-    algorithm: 'test algorithm',
-    algorithmContract: 'test contract',
-    checkedAt: '2026-11-12T02:00:00.000Z',
-    queries: [],
-  };
+  const plugins = ok ? [{ ...searchOptimizedConnector, downloads: 40_000 }, windows] : [];
+  const report = checkMarketSearchRank({ catalog: catalog(plugins), marketVersion: '1.73.11' });
+  assert.equal(report.ok, ok);
+  return report;
 }
 
 function reconciliationScript() {
@@ -79,7 +75,7 @@ function reconciliationScript() {
   return match[1].split('\n').map((line) => line.replace(/^ {12}/, '')).join('\n');
 }
 
-async function runReconciliation({ report, issues }) {
+async function runReconciliation({ report, reportText = JSON.stringify(report), issues = [] }) {
   const calls = { paginate: [], update: [], create: [], createComment: [], warnings: [] };
   const listForRepo = async () => {
     throw new Error('listForRepo must be called through github.paginate');
@@ -99,12 +95,18 @@ async function runReconciliation({ report, issues }) {
       },
     },
   };
+  const require = createRequire(import.meta.url);
   const fakeRequire = (specifier) => {
-    assert.equal(specifier, 'node:fs');
-    return {
-      existsSync: () => true,
-      readFileSync: () => JSON.stringify(report),
-    };
+    if (specifier === 'node:path') return { resolve: (path) => fileURLToPath(new URL(`../${path}`, import.meta.url)) };
+    if (specifier === 'node:fs') {
+      return { readFileSync: (path, encoding) => {
+        assert.equal(path, 'market-search-rank-report.json');
+        assert.equal(encoding, 'utf8');
+        if (reportText === undefined) throw new Error('synthetic read failure');
+        return reportText;
+      } };
+    }
+    return require(specifier);
   };
   const AsyncFunction = Object.getPrototypeOf(async function noop() {}).constructor;
   const execute = new AsyncFunction('require', 'github', 'context', 'core', reconciliationScript());
@@ -279,7 +281,8 @@ test('workflow schedules the monitor and maintains one issue', () => {
   const workflow = readFileSync(new URL('../.github/workflows/market-search-rank.yml', import.meta.url), 'utf8');
   assert.match(workflow, /schedule:/);
   assert.match(workflow, /issues: write/);
-  assert.match(workflow, /<!-- market-search-rank-monitor -->/);
+  assert.match(workflow, /await reconcileMarketRankIssue\(\{/);
+  assert.match(workflow, /branches: \[main\]/);
   assert.match(workflow, /MARKET_RANK_REPORT_PATH: market-search-rank-report\.json/);
   assert.match(workflow, /steps\.rank\.outcome == 'failure'/);
 });
@@ -298,6 +301,9 @@ test('reconciliation excludes pull requests even when their body contains the ma
   });
   assert.equal(calls.paginate.length, 1);
   assert.equal(calls.create.length, 1);
+  assert.equal(calls.create[0].title, 'DSH Market MCP search rank is below target');
+  assert.ok(calls.create[0].body.startsWith(marker));
+  assert.match(calls.create[0].body, /mcp.*required.*≤ 3/);
   assert.equal(calls.update.length, 0);
 });
 
@@ -355,4 +361,196 @@ test('recovery reconciliation finds a later-page alert, comments, and closes it'
   assert.equal(calls.createComment[0].issue_number, 212);
   assert.equal(calls.update.length, 1);
   assert.equal(calls.update[0].state, 'closed');
+  assert.match(calls.createComment[0].body, /^Every required core query now meets its fixed rank target/);
+  assert.match(calls.update[0].body, /✅ required/);
+});
+
+const publicCatalogUrl = 'https://awesome-dsh-plugin.com/plugins.json';
+const privateUrl = 'https://fixture.invalid/private?signature=FAKE';
+const unsafeText = 'fake internal note [link](https://fixture.invalid/private) <!-- comment --> \r\n @example';
+
+test('publishes only projected fields to stdout, the step summary, and the report file', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'market-rank-test-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const stdout = t.mock.method(console, 'log', () => {});
+  const env = {
+    MARKET_RANK_REGISTRY_URL: privateUrl,
+    MARKET_RANK_PACKAGE_URL: 'https://fixture.invalid/npm/latest',
+    MARKET_RANK_REPORT_PATH: join(directory, 'report.json'),
+    GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
+  };
+  const unsafeTop = {
+    ...windows,
+    name: `MCP ${unsafeText}`,
+    npm: privateUrl,
+    downloads: 55_000,
+  };
+  const unsafeCounts = { ...connector, downloads: -1, stars: 1.5 };
+  const fixture = { ...catalog([unsafeCounts, unsafeTop]), updated: '2026-02-31' };
+  const expected = checkMarketSearchRank({ catalog: fixture });
+  const requests = [];
+  const status = await runMarketSearchRankCheck({
+    env,
+    args: ['--strict'],
+    fetchImpl: async (url) => {
+      requests.push(url);
+      return { ok: true, json: async () => url === privateUrl ? fixture : { version: unsafeText } };
+    },
+  });
+  assert.deepEqual(requests, [privateUrl, env.MARKET_RANK_PACKAGE_URL]);
+  assert.equal(status, expected.ok ? 0 : 1);
+
+  const artifact = readFileSync(env.MARKET_RANK_REPORT_PATH, 'utf8');
+  const markdown = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.deepEqual(stdout.mock.calls.map(call => call.arguments[0]), [artifact.trimEnd()]);
+  const report = JSON.parse(artifact);
+  assert.equal(report.registryUrl, null);
+  assert.equal(report.catalogUpdated, null);
+  assert.equal(report.marketVersion, null);
+  assert.deepEqual(
+    report.queries.map(({ id, rank, maxRank, required, passed }) => ({ id, rank, maxRank, required, passed })),
+    expected.queries.map(({ id, rank, maxRank, required, passed }) => ({ id, rank, maxRank, required, passed })),
+  );
+  assert.equal(expected.queries[0].top[0].name, unsafeTop.name);
+  assert.equal(report.queries[0].top[0].name, null);
+  assert.equal(report.queries[0].top[0].npm, null);
+  assert.equal(report.queries[0].connector.downloads, null);
+  assert.equal(report.queries[0].connector.stars, null);
+  assert.match(markdown, /Address omitted for a non-default catalog/);
+  assert.doesNotMatch(artifact + markdown, /fixture\.invalid|fake internal note|FAKE|@example/);
+});
+
+test('uses the configured public catalog link and rechecks dynamic Issue fields', async () => {
+  const report = checkMarketSearchRank({
+    catalog: catalog([
+      { ...connector, stars: -20 },
+      ...Array.from({ length: 3 }, (_, index) => ({
+        ...windows, name: `MCP Fixture ${index + 1}`, npm: `mcp-fixture-${index + 1}`,
+      })),
+    ]),
+    marketVersion: '1.73.11-rc.1+build',
+  });
+  assert.equal(report.ok, false);
+  const normal = await runReconciliation({ report });
+  const body = normal.create[0].body;
+  assert.ok(body.includes(publicCatalogUrl));
+  assert.match(body, /MCP Fixture 1/);
+  assert.match(body, /1\.73\.11-rc\.1\+build/);
+  assert.match(body, /2026-11-05/);
+
+  report.registryUrl = privateUrl;
+  report.algorithm = unsafeText;
+  report.algorithmContract = unsafeText;
+  report.category = unsafeText;
+  report.sort = unsafeText;
+  report.catalogUpdated = unsafeText;
+  report.marketVersion = unsafeText;
+  report.queries[0].top[0].name = unsafeText;
+  report.queries[0].connector.downloads = privateUrl;
+  const calls = await runReconciliation({ report });
+  const sanitized = calls.create[0].body;
+  assert.doesNotMatch(sanitized, /https?:|fixture\.invalid|fake internal note|@example/);
+  assert.match(sanitized, /Address omitted for a non-default catalog/);
+  assert.match(sanitized, /Market package version: .unknown./);
+  assert.match(sanitized, /DSH Market search-rank drift/);
+});
+
+test('uses fixed error categories for catalog failures without writing a public report', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'market-rank-failures-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const stderr = t.mock.method(console, 'error', () => {});
+  const stdout = t.mock.method(console, 'log', () => {});
+  const env = {
+    MARKET_RANK_REGISTRY_URL: privateUrl,
+    MARKET_RANK_REPORT_PATH: join(directory, 'report.json'),
+    GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
+  };
+  const scenarios = [
+    ['HTTP 403', async () => ({ ok: false, status: 403, url: privateUrl })],
+    ['Request timed out', async () => { throw new DOMException(unsafeText, 'TimeoutError'); }],
+    ['Network request failed', async () => { throw new TypeError(unsafeText); }],
+    ['Invalid JSON response', async () => ({ ok: true, json: async () => { throw new SyntaxError(unsafeText); } })],
+    ['Invalid JSON response', async () => ({ ok: true, json: async () => ({ detail: unsafeText }) })],
+    ['Market rank check failed', async () => { throw new Error(unsafeText); }],
+  ];
+  for (const [category, fetchCatalog] of scenarios) {
+    stderr.mock.resetCalls();
+    const status = await runMarketSearchRankCheck({
+      env,
+      args: ['--strict'],
+      fetchImpl: async (url) => url === privateUrl ? fetchCatalog() : { ok: true, json: async () => ({}) },
+    });
+    assert.equal(status, 1);
+    assert.deepEqual(stderr.mock.calls.map(call => call.arguments), [[`DSH Market search-rank check failed: ${category}`]]);
+  }
+  assert.equal(stdout.mock.callCount(), 0);
+  for (const path of [env.MARKET_RANK_REPORT_PATH, env.GITHUB_STEP_SUMMARY]) {
+    assert.throws(() => readFileSync(path), { code: 'ENOENT' });
+  }
+});
+
+test('an optional npm lookup failure keeps the catalog report available', async (t) => {
+  const stdout = t.mock.method(console, 'log', () => {});
+  const stderr = t.mock.method(console, 'error', () => {});
+  const status = await runMarketSearchRankCheck({
+    env: {},
+    args: ['--strict'],
+    fetchImpl: async (url) => {
+      if (url === publicCatalogUrl) {
+        return { ok: true, json: async () => catalog([{ ...searchOptimizedConnector, downloads: 40_000 }]) };
+      }
+      throw new TypeError(unsafeText);
+    },
+  });
+  assert.equal(status, 0);
+  assert.equal(stderr.mock.callCount(), 0);
+  const report = JSON.parse(stdout.mock.calls[0].arguments[0]);
+  assert.equal(report.marketVersion, null);
+  assert.equal(report.registryUrl, publicCatalogUrl);
+});
+
+test('missing, malformed, or inconsistent reports leave the existing Issue untouched', async () => {
+  const issues = [{
+    number: 212, user: { login: 'github-actions[bot]' }, body: '<!-- market-search-rank-monitor -->',
+  }];
+  const invalid = [
+    { reportText: undefined },
+    { reportText: `{"checkedAt": "${privateUrl}" ` },
+    { report: {} },
+    ...[
+      report => { report.checkedAt = privateUrl; },
+      report => { report.queries.pop(); },
+      report => { report.queries[1] = report.queries[0]; },
+      report => { report.queries[0].maxRank = 99; },
+      report => { report.queries[0].rank = 1.5; },
+      report => { report.queries[0].matches = 0; },
+      report => { report.queries[0].passed = false; },
+      report => { report.ok = 'true'; },
+      report => { report.ok = false; },
+    ].map((invalidate) => {
+      const report = rankReport(true);
+      invalidate(report);
+      return { report };
+    }),
+  ];
+  for (const input of invalid) {
+    const calls = await runReconciliation({ ...input, issues });
+    assert.deepEqual(calls, {
+      paginate: [], update: [], create: [], createComment: [],
+      warnings: ['No valid market rank report was produced. Leaving the existing rank issue unchanged.'],
+    });
+  }
+});
+
+test('an observed-query miss still allows recovery and keeps a clean repo quiet', async () => {
+  const report = rankReport(true);
+  const observation = report.queries.find(query => !query.required);
+  Object.assign(observation, { rank: null, matches: 0, passed: false, connector: null, top: [] });
+  const existing = { number: 212, user: { login: 'github-actions[bot]' }, body: '<!-- market-search-rank-monitor -->' };
+  const recovery = await runReconciliation({ report, issues: [existing] });
+  assert.equal(recovery.createComment.length, 1);
+  assert.equal(recovery.update[0].state, 'closed');
+  const quiet = await runReconciliation({ report });
+  assert.equal(quiet.paginate.length, 1);
+  assert.equal(quiet.create.length + quiet.update.length + quiet.createComment.length, 0);
 });
