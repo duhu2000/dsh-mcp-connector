@@ -50,53 +50,19 @@ jobs:
         uses: actions/github-script@v7
         with:
           script: |
-            const fs = require('node:fs')
-            const marker = '<!-- external-directory-sync-monitor -->'
-            const reportPath = 'distribution-sync-report.json'
-            if (!fs.existsSync(reportPath)) {
-              core.warning('No distribution report was produced; leaving any existing drift issue unchanged.')
+            const { readFileSync } = require('node:fs')
+            const { resolve } = require('node:path')
+            const { pathToFileURL } = require('node:url')
+            const moduleUrl = pathToFileURL(resolve('scripts/check-distribution-sync.mjs'))
+            const { reconcileDistributionIssue } = await import(moduleUrl.href)
+            let report
+            try {
+              report = JSON.parse(readFileSync('distribution-sync-report.json', 'utf8'))
+            } catch {
+              core.warning('No valid distribution report was produced. Leaving the existing drift issue unchanged.')
               return
             }
-            const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'))
-            const icons = { current: '✅', stale: '⚠️', invalid: '❌', missing: '❌', unavailable: '⏳' }
-            const rows = report.targets.map((item) => {
-              const detail = String(item.detail ?? '').replaceAll('|', '\\|')
-              const tracking = item.trackingUrl ? `[follow-up](${item.trackingUrl})` : '-'
-              return `| [${item.label}](${item.url}) | ${icons[item.status]} ${item.status} | ${item.observedVersion ?? '-'} | ${tracking} | ${detail} |`
-            })
-            const body = [
-              marker,
-              '## External directory metadata drift',
-              '',
-              `Canonical npm version: \`${report.canonicalVersion}\``,
-              '',
-              '| Directory | Status | Observed | Tracking | Detail |',
-              '|---|---|---|---|---|',
-              ...rows,
-              '',
-              `Last checked: ${report.checkedAt}`,
-              '',
-              'This issue is maintained automatically. It will close after every required directory is current.',
-            ].join('\n')
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: 'open',
-              per_page: 100,
-            })
-            const existing = issues.find((issue) => issue.body?.includes(marker))
-            if (!report.ok) {
-              if (existing) {
-                await github.rest.issues.update({ owner: context.repo.owner, repo: context.repo.repo, issue_number: existing.number, body })
-              } else {
-                await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title: 'External directory metadata is out of sync', body, labels: [] })
-              }
-            } else if (report.converged && existing) {
-              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: existing.number, body: `All monitored directories match npm \`${report.canonicalVersion}\`. Closing automatically.` })
-              await github.rest.issues.update({ owner: context.repo.owner, repo: context.repo.repo, issue_number: existing.number, state: 'closed' })
-            } else if (existing) {
-              core.warning('At least one directory is temporarily unavailable; keeping the existing drift issue open until every target is verified current.')
-            }
+            await reconcileDistributionIssue({ github, repo: context.repo, report, warn: core.warning })
       - name: Preserve failing status for metadata drift
         if: steps.sync.outcome == 'failure'
         run: exit 1
