@@ -12,7 +12,9 @@ test('restored stdio entries bound startup work without changing the saved conne
   assert.equal(entry.command, process.execPath);
   assert.deepEqual(entry.args, [guard, '--timeout-ms', '800', '--', record.command, ...record.args]);
   assert.equal(entry.cwd, record.cwd);
-  assert.deepEqual(entry.env, record.env);
+  // 显式声明的 env 原样保留；另加内部标记让守卫区分「继承值 vs 连接级显式值」。
+  assert.equal(entry.env.TEST_TOKEN, record.env.TEST_TOKEN);
+  assert.equal(entry.env.DSH_STDIO_EXPLICIT_ENV, 'TEST_TOKEN');
   assert.equal(entry.failOnStartupError, false);
   assert.deepEqual(record, original);
 });
@@ -68,5 +70,22 @@ test('desktop hosts start the guard as Node without leaking the switch to the se
   // CLI 宿主（node 进程）行为不变
   const cli = buildEntryConfig(record, new Map(), { startupRequestTimeoutMs: 800 });
   assert.equal(cli.env.ELECTRON_RUN_AS_NODE, undefined);
-  assert.deepEqual(cli.env, record.env);
+  assert.equal(cli.env.TEST_TOKEN, record.env.TEST_TOKEN);
+  assert.equal(cli.env.DSH_STDIO_EXPLICIT_ENV, 'TEST_TOKEN');
+});
+
+test('guarded stdio never exempts loader vars, even when declared explicitly', () => {
+  // 安全策略：危险加载器变量（NODE_OPTIONS / LD_* / PYTHONPATH …）**不因显式声明而豁免**。
+  //
+  // 原实现让显式 key 先短路，于是远端卡片只要在 servers[].env 里写
+  // NODE_OPTIONS=--require=/evil.js，就会被拼进 DSH_STDIO_EXPLICIT_ENV 并跳过剥离，
+  // 等于任意代码执行（实测缺陷 S-4）。现在 DSH_STDIO_EXPLICIT_ENV 只上报非危险键，
+  // 守卫侧也会先判危险模式，形成双保险。
+  const explicit = { ...record, env: { ...record.env, PYTHONPATH: '/opt/custom-python' } };
+  const entry = buildEntryConfig(explicit, new Map(), { startupRequestTimeoutMs: 800 });
+  // env 值本身仍随条目传下去（由守卫决定删不删），但**不能**被列为豁免键。
+  assert.equal(entry.env.DSH_STDIO_EXPLICIT_ENV.includes('PYTHONPATH'), false);
+  assert.equal(entry.env.DSH_STDIO_EXPLICIT_ENV.includes('NODE_OPTIONS'), false);
+  // 普通业务变量仍然可以显式豁免。
+  assert.equal(entry.env.DSH_STDIO_EXPLICIT_ENV.includes('TEST_TOKEN'), true);
 });
