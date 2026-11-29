@@ -5,6 +5,8 @@ import { pathToFileURL } from 'node:url';
 
 const PACKAGE_NAME = 'dsh-mcp-connector';
 const REPOSITORY_URL = 'https://github.com/duhu2000/dsh-mcp-connector';
+const ISSUE_MARKER = '<!-- external-directory-sync-monitor -->';
+const ISSUE_TITLE = 'External directory metadata is out of sync';
 
 export const DEFAULT_TARGETS = [
   {
@@ -46,8 +48,41 @@ export const DEFAULT_TARGETS = [
 ];
 
 function normalizeVersion(value) {
-  const match = String(value ?? '').trim().match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
+  if (typeof value !== 'string' || value.length > 80) return null;
+  const match = value.trim().match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
   return match?.[1] ?? null;
+}
+
+const timestamp = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+function normalizeTimestamp(value) {
+  return typeof value === 'string' ? value.match(timestamp)?.[0] : undefined;
+}
+
+class HttpFailure extends Error {
+  constructor(status) {
+    super('HTTP request failed');
+    this.status = status;
+  }
+}
+
+const failureMessages = {
+  timeout: 'Request timed out',
+  network: 'Network request failed',
+  json: 'Invalid JSON response',
+  other: 'Directory check failed',
+};
+
+function requestFailure(error) {
+  if (error instanceof HttpFailure && Number.isInteger(error.status) && error.status >= 100 && error.status <= 599) {
+    return `HTTP ${error.status}`;
+  }
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || error?.cause?.code === 'UND_ERR_CONNECT_TIMEOUT') {
+    return failureMessages.timeout;
+  }
+  if (error instanceof SyntaxError) return failureMessages.json;
+  if (error instanceof TypeError) return failureMessages.network;
+  return failureMessages.other;
 }
 
 function normalizeRepository(value) {
@@ -69,7 +104,7 @@ export function parseAwesome(payload) {
   return {
     observedVersion: normalizeVersion(plugin.version),
     npmPublished: plugin.npm === PACKAGE_NAME,
-    detail: `catalog updated ${payload?.updated ?? 'unknown'}`,
+    detail: `catalog updated ${normalizeTimestamp(payload?.updated) ?? 'unknown'}`,
   };
 }
 
@@ -78,13 +113,15 @@ export function parseDshfind(payload) {
   return {
     observedVersion: normalizeVersion(install.pkg_version),
     npmPublished: install.npm_published === true && install.pkg_name === PACKAGE_NAME,
-    detail: `last synced ${payload?.last_synced_at ?? payload?.as_of ?? 'unknown'}`,
+    detail: `last synced ${normalizeTimestamp(payload?.last_synced_at ?? payload?.as_of) ?? 'unknown'}`,
   };
 }
 
 export function parseDshopen(payload) {
   if (payload?.format !== 1) {
-    return { observedVersion: null, detail: `unsupported index format: ${payload?.format ?? 'missing'}` };
+    const format = payload?.format;
+    const label = Number.isSafeInteger(format) ? format : format == null ? 'missing' : 'unknown';
+    return { observedVersion: null, detail: `unsupported index format: ${label}` };
   }
   const plugins = payload?.plugins;
   if (!Array.isArray(plugins)) return { observedVersion: null, detail: 'index.json has no plugins array' };
@@ -151,7 +188,7 @@ export function assessTarget({ target, canonicalVersion, parsed, error }) {
       status: 'unavailable',
       expectedVersion: canonicalVersion,
       observedVersion: null,
-      detail: error.message,
+      detail: requestFailure(error),
     };
   }
 
@@ -197,14 +234,64 @@ async function fetchText(fetchImpl, url) {
     headers: { accept: '*/*', 'user-agent': 'dsh-mcp-connector-distribution-check' },
     signal: AbortSignal.timeout(30_000),
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (!response.ok) throw new HttpFailure(response.status);
   return response.text();
 }
 
-export function reportMarkdown(report) {
+const statusDetails = {
+  current: 'Directory metadata matches npm',
+  stale: 'Directory version differs from npm',
+  invalid: 'Directory does not link to the canonical npm package',
+  missing: 'Directory does not expose a usable version',
+  unavailable: failureMessages.other,
+};
+
+function publicDetail(status, detail) {
+  if (typeof detail !== 'string') return statusDetails[status];
+  if (status === 'unavailable') {
+    if (Object.values(failureMessages).includes(detail)) return detail;
+    return detail.match(/^HTTP [1-5]\d{2}$/)?.[0] ?? statusDetails[status];
+  }
+  const dated = detail.match(/^(catalog updated|last synced) (.+)$/);
+  if (dated && normalizeTimestamp(dated[2])) return `${dated[1]} ${normalizeTimestamp(dated[2])}`;
+  return statusDetails[status];
+}
+
+function publicReport(report) {
+  const canonicalVersion = normalizeVersion(report?.canonicalVersion);
+  const checkedAt = normalizeTimestamp(report?.checkedAt);
+  if (!canonicalVersion || !checkedAt || !Array.isArray(report?.targets) || report.targets.length !== DEFAULT_TARGETS.length) {
+    return null;
+  }
+  const results = new Map(report.targets.map(result => [result?.id, result]));
+  const targets = [];
+  for (const target of DEFAULT_TARGETS) {
+    const result = results.get(target.id);
+    if (typeof result?.status !== 'string' || !Object.hasOwn(statusDetails, result.status)) return null;
+    const observedVersion = normalizeVersion(result.observedVersion);
+    if (result.status === 'current' && observedVersion !== canonicalVersion) return null;
+    // Link text and destinations come from checked-in target definitions.
+    targets.push({
+      id: target.id,
+      label: target.label,
+      url: target.url,
+      trackingUrl: target.trackingUrl,
+      status: result.status,
+      expectedVersion: canonicalVersion,
+      observedVersion,
+      npmPublished: typeof result.npmPublished === 'boolean' ? result.npmPublished : undefined,
+      detail: publicDetail(result.status, result.detail),
+    });
+  }
+  const converged = targets.every(target => target.status === 'current');
+  if (report.ok !== converged || report.converged !== converged) return null;
+  return { package: PACKAGE_NAME, canonicalVersion, checkedAt, ok: converged, converged, targets };
+}
+
+function renderPublicMarkdown(report, heading) {
   const icons = { current: '✅', stale: '⚠️', invalid: '❌', missing: '❌', unavailable: '⏳' };
   const lines = [
-    '## MCP Connector external directory sync',
+    `## ${heading}`,
     '',
     `Canonical npm version: \`${report.canonicalVersion}\``,
     '',
@@ -212,19 +299,52 @@ export function reportMarkdown(report) {
     '|---|---|---|---|---|',
   ];
   for (const target of report.targets) {
-    const detail = String(target.detail ?? '').replaceAll('|', '\\|');
     const tracking = target.trackingUrl ? `[follow-up](${target.trackingUrl})` : '-';
-    lines.push(`| [${target.label}](${target.url}) | ${icons[target.status]} \`${target.status}\` | \`${target.observedVersion ?? '-'}\` | ${tracking} | ${detail} |`);
+    lines.push(`| [${target.label}](${target.url}) | ${icons[target.status]} \`${target.status}\` | \`${target.observedVersion ?? '-'}\` | ${tracking} | ${target.detail} |`);
   }
   lines.push('', `Checked: ${report.checkedAt}`);
   return `${lines.join('\n')}\n`;
+}
+
+export function reportMarkdown(report) {
+  const safe = publicReport(report);
+  if (!safe) throw new Error('Invalid distribution report');
+  return renderPublicMarkdown(safe, 'MCP Connector external directory sync');
+}
+
+export async function reconcileDistributionIssue({ github, repo, report, warn }) {
+  const safe = publicReport(report);
+  if (!safe) {
+    warn('No valid distribution report was produced. Leaving the existing drift issue unchanged.');
+    return;
+  }
+  const issues = await github.paginate(github.rest.issues.listForRepo, { ...repo, state: 'open', per_page: 100 });
+  const existing = issues.find(issue => !issue.pull_request
+    && issue.user?.login === 'github-actions[bot]' && issue.body?.includes(ISSUE_MARKER));
+  if (safe.converged && !existing) return;
+
+  const body = `${ISSUE_MARKER}\n${renderPublicMarkdown(safe, ISSUE_TITLE)}\nThis issue is maintained automatically. It will close after every required directory is current.`;
+  if (!existing) {
+    await github.rest.issues.create({ ...repo, title: ISSUE_TITLE, body, labels: [] });
+    return;
+  }
+
+  const issue = { ...repo, issue_number: existing.number };
+  if (safe.converged) {
+    await github.rest.issues.createComment({
+      ...issue, body: `All monitored directories match npm \`${safe.canonicalVersion}\`. Closing automatically.`,
+    });
+    await github.rest.issues.update({ ...issue, body, state: 'closed' });
+  } else {
+    await github.rest.issues.update({ ...issue, body });
+  }
 }
 
 export async function checkDistributionSync({ fetchImpl = fetch, targets = DEFAULT_TARGETS } = {}) {
   const npmUrl = `https://registry.npmjs.org/${PACKAGE_NAME}/latest`;
   const npmPayload = JSON.parse(await fetchText(fetchImpl, npmUrl));
   const canonicalVersion = normalizeVersion(npmPayload.version);
-  if (!canonicalVersion) throw new Error(`npm latest returned an invalid version: ${npmPayload.version ?? '<missing>'}`);
+  if (!canonicalVersion) throw new Error('npm latest returned an invalid version');
 
   const results = await Promise.all(targets.map(async (target) => {
     try {
@@ -249,8 +369,9 @@ export async function checkDistributionSync({ fetchImpl = fetch, targets = DEFAU
 }
 
 export async function runDistributionSyncCheck({ env = process.env, args = process.argv.slice(2), fetchImpl = fetch } = {}) {
-  const report = await checkDistributionSync({ fetchImpl });
-  const markdown = reportMarkdown(report);
+  const report = publicReport(await checkDistributionSync({ fetchImpl }));
+  if (!report) throw new Error('Invalid distribution report');
+  const markdown = renderPublicMarkdown(report, 'MCP Connector external directory sync');
   console.log(JSON.stringify(report, null, 2));
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, markdown);
   if (env.DISTRIBUTION_REPORT_PATH) writeFileSync(env.DISTRIBUTION_REPORT_PATH, `${JSON.stringify(report, null, 2)}\n`);
@@ -262,7 +383,7 @@ if (isMain) {
   runDistributionSyncCheck()
     .then((code) => { process.exitCode = code; })
     .catch((error) => {
-      console.error(`External directory sync check failed: ${error.message}`);
+      console.error(`External directory sync check failed: ${requestFailure(error)}`);
       process.exitCode = 1;
     });
 }
