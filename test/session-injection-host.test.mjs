@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { readHostRegisteredTools } from '../lib/host-tool-names.js';
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
 
 const anchor = process.env.DSH_SESSION_HOST_INTEGRATION_ANCHOR;
@@ -36,6 +37,7 @@ test('alpha.3 session tools are hidden, activated per Agent, and guarded at disp
         try {
           assert.equal(typeof ctx.tools.view, 'undefined');
           assert.equal(typeof ctx.tools.definitions, 'undefined');
+          assert.equal(typeof ctx.tools.schemas, 'undefined');
           ctx.tools.setRoot(new host.NativeToolRegistry());
           const agents = ['first', 'second'].map((id) => {
             const agent = { id };
@@ -46,16 +48,20 @@ test('alpha.3 session tools are hidden, activated per Agent, and guarded at disp
           });
           const [first, second] = agents;
           const calls = [];
-          const register = (name) => ctx.tools.register({
+          const emptyParameters = { type: 'object', properties: {} };
+          const register = (name, parameters = emptyParameters) => ctx.tools.register({
             name, description: 'Session injection fixture',
-            parameters: { type: 'object', properties: {} },
+            parameters,
             output: { schema: { type: 'object' }, render: () => [] },
             async execute() { calls.push(name); return {}; },
           });
           const read = 'mcp__fixture__read';
           const write = 'mcp__fixture__write';
           const always = 'mcp__always__read';
-          const removeRead = register(read);
+          const readParameters = { type: 'object', properties: {
+            query: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+          } };
+          const removeRead = register(read, readParameters);
           register(write);
           register(always);
           const records = [
@@ -76,6 +82,11 @@ test('alpha.3 session tools are hidden, activated per Agent, and guarded at disp
           })).results[0].result;
           assert.deepEqual(projectedNames(first), [always]);
           assert.equal(first.ctx.tools.get(read, first), undefined);
+          const discovered = readHostRegisteredTools(ctx.tools, (name) => name.startsWith('mcp__fixture__'));
+          assert.deepEqual(Object.fromEntries(discovered.map(({ name, parameters }) => [name, parameters])), {
+            [read]: readParameters,
+            [write]: emptyParameters,
+          });
           assert.equal((await dispatch(first, read)).isError, true);
           assert.deepEqual(calls, []);
 

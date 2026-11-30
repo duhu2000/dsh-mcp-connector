@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createTranslator } from '../lib/i18n/index.js';
 
 const normalizeLineEndings = (source) => source.replace(/\r\n?/g, '\n');
 const uiSource = normalizeLineEndings(await readFile(new URL('../ui/index.html', import.meta.url), 'utf8'));
@@ -66,12 +67,26 @@ test('首次连接参数入口仅展示于无凭据 stdio；失败留在原表�
 });
 
 test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍可选择始终注入', () => {
+  const formatterStart = uiSource.indexOf('  function sessionInjectionIssueText(');
+  const formatterEnd = uiSource.indexOf('  function guidanceFor(', formatterStart);
+  const format = new Function('t', uiSource.slice(formatterStart, formatterEnd) + '; return sessionInjectionIssueText;');
+  const record = {
+    sessionInjectionIssue: '当前 DSH Host 无法按会话启用工具。',
+    sessionInjectionMissingCapabilities: ['agentSessionService', 'executionGuard'],
+  };
+  const panelDictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/);
+  assert.ok(panelDictionary);
+  const en = new Function(`return ${panelDictionary[1]}};`)();
+  const english = format(createTranslator('en', { en }));
+  assert.match(english(record), /missing Agent session service \/ tools\.guard\(\)/);
+  assert.doesNotMatch(english(record), /\p{Script=Han}/u);
+  assert.match(format(tZh)(record), /缺少 Agent 会话服务 \/ tools\.guard\(\)/);
   const start = uiSource.indexOf('    async showConnectionTools(key) {');
   const end = uiSource.indexOf('    async showDetail(', start);
-  assert.match(uiSource.slice(start, end), /sessionInjectionIssue: record\.sessionInjectionIssue/);
+  assert.match(uiSource.slice(start, end), /sessionInjectionIssue: sessionInjectionIssueText\(record\)/);
   assert.match(uiSource, /sessionInjectionIssue\.textContent = d\.sessionInjectionIssue \|\| ''/);
   assert.match(uiSource, /sessionInjectionIssue\.hidden = !d\.sessionInjectionIssue/);
-  assert.match(uiSource, /<option value="session"[^>]+r\.sessionInjectionIssue \? 'disabled' : ''/);
+  assert.match(uiSource, /<option value="session"[^>]+injectionIssue \? 'disabled' : ''/);
   assert.doesNotMatch(uiSource, /<option value="always"[^>]+disabled/);
 });
 

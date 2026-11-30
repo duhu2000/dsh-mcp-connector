@@ -990,6 +990,9 @@
       "按会话模式不会断开连接，只会默认隐藏业务工具 schema": "Session mode does not drop the connection; it only hides the business tool schema by default",
       "始终注入": "Always inject",
       "按会话启用（实验）": "Enable per session (experimental)",
+      "Agent 会话服务": "Agent session service",
+      "工具名读取接口（tools.visible() 与 tools.names()，或旧版 tools.definitions()/tools.view()）": "tool name API (tools.visible() and tools.names(), or legacy tools.definitions()/tools.view())",
+      "当前 DSH Host 无法按会话启用工具，缺少 {capabilities}。可切换到始终注入，或使用兼容的 DSH 版本。": "This DSH Host is missing {capabilities} for per-session tools. Select Always inject or use a compatible DSH version.",
       "编辑配置": "Edit configuration",
       "本地参数": "Local parameters",
       "清除本地参数": "Clear local parameters",
@@ -2717,6 +2720,7 @@
     const insecureNetworkBadge = r.insecurePrivateNetwork === true ? `<span class="badge partial">${t('局域网 HTTP 风险已确认')}</span>` : '';
     const enabled = r.enabled !== false;
     const injectionMode = r.injectionMode === 'session' ? 'session' : 'always';
+    const injectionIssue = sessionInjectionIssueText(r);
     const diagnostic = r.diagnostic
       ? `<div class="rdiag">${esc(t('{stage} · {code}：{message}；建议：{action}', { stage: r.diagnostic.stageLabel || r.diagnostic.stage, code: r.diagnostic.code, message: r.diagnostic.message, action: r.diagnostic.action }))}${r.lastSuccessfulAt ? esc(t('；最近成功：{at}', { at: new Date(r.lastSuccessfulAt).toLocaleString(t.locale, { hour12: false }) })) : ''}</div>`
       : '';
@@ -2725,11 +2729,11 @@
         <div class="rname"><span class="rtitle">${esc(r.name)}</span> ${authMode} ${healthBadge} ${scopeBadge} ${insecureNetworkBadge}</div>
         <div class="rmeta">${esc(r.serverName || '')} · ${esc(r.endpoint || r.url || '')}</div>
         ${diagnostic}
-        ${injectionMode === 'session' && r.sessionInjectionIssue ? `<div class="rdiag">${esc(r.sessionInjectionIssue)}</div>` : ''}
+        ${injectionMode === 'session' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
       </div>
-      <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(r.sessionInjectionIssue || t('按会话模式不会断开连接，只会默认隐藏业务工具 schema'))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
+      <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(injectionIssue || t('按会话模式不会断开连接，只会默认隐藏业务工具 schema'))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
         <option value="always" ${injectionMode === 'always' ? 'selected' : ''}>${t('始终注入')}</option>
-        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${r.sessionInjectionIssue ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
+        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
       </select>
       <label class="switch" title="${t(enabled ? '停用' : '启用')}" aria-label="${t(enabled ? '停用' : '启用')} ${esc(r.name)}">
         <input type="checkbox" ${r.pendingAuthorization ? 'disabled' : ''} ${enabled ? 'checked' : ''} onchange="window.__mcp.toggle(${keyJs}, this.checked)">
@@ -2746,6 +2750,20 @@
       <button class="btn ghost" type="button" onclick="window.__mcp.openScope(${keyJs})">${t('范围')}</button>
       <button class="btn danger" onclick="window.__mcp.disconnect(${keyJs})">${t('断开')}</button>
     </div>`;
+  }
+
+  function sessionInjectionIssueText(record) {
+    const capabilities = record.sessionInjectionMissingCapabilities;
+    if (!capabilities?.length) return record.sessionInjectionIssue || '';
+    const labels = {
+      executionGuard: 'tools.guard()',
+      agentSessionService: t('Agent 会话服务'),
+      agentRestriction: 'Agent tools.restrict()',
+      toolNames: t('工具名读取接口（tools.visible() 与 tools.names()，或旧版 tools.definitions()/tools.view()）'),
+    };
+    return t('当前 DSH Host 无法按会话启用工具，缺少 {capabilities}。可切换到始终注入，或使用兼容的 DSH 版本。', {
+      capabilities: capabilities.map((capability) => labels[capability] ?? capability).join(' / '),
+    });
   }
 
   function guidanceFor(message) {
@@ -3446,7 +3464,7 @@
       await window.__mcp.showDetail(record.connectorId, {
         id: record.connectorId, connectionKey: key, name: record.name, icon: '🔌',
         authMode: record.authMode, connected: [record], connectionState: record.connectionState, diagnostic: record.diagnostic,
-        sessionInjectionIssue: record.sessionInjectionIssue,
+        sessionInjectionIssue: sessionInjectionIssueText(record),
         servers: [{ transport: record.transport }],
         description: t('本机连接的工具发现与参数详情；不会执行工具。'),
       });

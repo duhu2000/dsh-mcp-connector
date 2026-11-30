@@ -1145,7 +1145,7 @@ for (const splitRegistry of [false, true]) {
   });
 }
 
-test('连接状态、切换和会话激活报告同一个 Host 兼容性原因', async () => {
+test('英文连接状态、切换和会话激活报告同一个 Host 兼容性原因', async () => {
   const { ctx, tools, disposers, webCall } = makePluginContext({ withWeb: true });
   delete tools.definitions;
   tools.restrict = () => () => {};
@@ -1156,17 +1156,19 @@ test('连接状态、切换和会话激活报告同一个 Host 兼容性原因',
   };
   const { apply } = await import('../lib/index.js');
   try {
-    await apply(ctx, baseConfig());
+    await apply(ctx, baseConfig({ locale: 'en' }));
     const configured = await tools.defs.get('mcp_connector_configure').execute({
       name: 'Local', serverName: 'local-session', transport: 'stdio', command: 'node', args: ['server.js'], injectionMode: 'session',
     });
     assert.equal(configured.ok, true, configured.message);
     const key = configured.detail.key;
     const status = await webCall('status');
-    const issue = status.detail.items.find((item) => item.key === key).sessionInjectionIssue;
-    assert.match(issue, /工具名读取接口/);
-    assert.match(issue, /始终注入/);
-    assert.doesNotMatch(issue, /tools\.guard\(|Agent tools\.restrict\(/);
+    const { sessionInjectionIssue: issue, sessionInjectionMissingCapabilities } = status.detail.items.find((item) => item.key === key);
+    assert.match(issue, /tool name API/);
+    assert.match(issue, /Select Always inject/);
+    assert.doesNotMatch(issue, /\p{Script=Han}|tools\.guard\(|Agent tools\.restrict\(/u);
+    assert.deepEqual(sessionInjectionMissingCapabilities, status.detail.sessionInjection.missingCapabilities);
+    assert.deepEqual(sessionInjectionMissingCapabilities, ['toolNames']);
     assert.equal(status.detail.sessionInjection.unavailableReason, issue);
     const statusTool = tools.defs.get('mcp_connector_status');
     assert.ok(statusTool.output.render({}, await statusTool.execute({}))[0].text.includes(issue));
