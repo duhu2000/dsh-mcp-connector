@@ -3196,33 +3196,80 @@ test('未配置远程目录时刷新市场也返回正常用户提示', async ()
   assert.doesNotMatch(refreshed.message, /catalogUrl|无远程目录/);
 });
 
-test('URL 安装 + 目录上下架', { timeout: 15000 }, async () => {
-  const catalogSrv = createServer(async (req, res) => {
-    if (req.url === '/mcp') {
-      for await (const _chunk of req) {}
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'url-demo', version: '1' } } }));
-      return;
-    }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({
+test('URL 安装在发出定义下载请求前拒绝非 HTTPS 和非公网目标', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw new Error('blocked definition URLs must not reach fetch');
+  });
+  const { ctx, tools } = makePluginContext();
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig());
+  const install = tools.defs.get('mcp_connector_install_from_url');
+  const nonHttps = await install.execute({ url: 'http://downloads.example.test/connector.json' });
+  assert.equal(nonHttps.ok, false);
+  assert.match(nonHttps.message, /must use HTTPS/);
+
+  for (const host of [
+    'localhost.', 'child.localhost', 'metadata.google.internal',
+    '127.0.0.2', '127.1', '0.0.0.0', '10.0.0.1', '172.31.0.1', '192.168.0.1',
+    '169.254.0.1', '100.64.0.1', '192.0.2.1', '198.18.0.1', '224.0.0.1',
+    '[::]', '[::1]', '[fc00::1]', '[fe80::1]', '[ff02::1]', '[2001:db8::1]',
+    '[::ffff:192.168.0.1]', '[::ffff:a9fe:1]',
+  ]) {
+    const result = await install.execute({ url: `https://${host}/connector.json` });
+    assert.equal(result.ok, false, host);
+    assert.match(result.message, /must use a public host/, host);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('URL 安装拒绝跟随定义下载的同源重定向', async (t) => {
+  const { fetch, MockAgent } = await import('undici');
+  const dispatcher = new MockAgent();
+  t.after(() => dispatcher.close());
+  dispatcher.disableNetConnect();
+  const origin = 'https://downloads.example.test';
+  const pool = dispatcher.get(origin);
+  pool.intercept({ path: '/connector.json' }).reply(302, '', { headers: { location: '/moved.json' } });
+  pool.intercept({ path: '/moved.json' }).reply(200, '{}');
+  t.mock.method(globalThis, 'fetch', (url, options) => fetch(url, { ...options, dispatcher }));
+
+  const { ctx, tools, tables } = makePluginContext();
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig());
+  const result = await tools.defs.get('mcp_connector_install_from_url').execute({ url: `${origin}/connector.json` });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /定义下载不允许重定向/);
+  assert.deepEqual(dispatcher.pendingInterceptors().map(({ path }) => path), ['/moved.json']);
+  assert.equal(await tables.get('catalog').get('dynamic'), undefined);
+});
+
+test('URL 安装 + 目录上下架', { timeout: 15000 }, async (t) => {
+  const definitionUrl = 'https://downloads.example.test/connector.json';
+  const endpointUrl = 'https://provider.example.test/mcp';
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url) === definitionUrl) {
+      return Response.json({
         id: 'url-demo',
         name: 'URL 安装演示',
         auth: { mode: 'none' },
-        servers: [{ serverKey: 'a', url: `http://${req.headers.host}/mcp`, serverName: 'url-a', transport: 'streamable-http', headers: {} }],
-      }),
-    );
+        servers: [{ serverKey: 'a', url: endpointUrl, serverName: 'url-a', transport: 'streamable-http', headers: {} }],
+      });
+    }
+    assert.equal(String(url), endpointUrl);
+    const request = JSON.parse(options.body);
+    assert.equal(request.method, 'initialize');
+    return Response.json({
+      jsonrpc: '2.0', id: request.id,
+      result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'url-demo', version: '1' } },
+    });
   });
-  await new Promise((r) => catalogSrv.listen(0, '127.0.0.1', r));
-  const port = catalogSrv.address().port;
 
   const shared = { tables: new Map([['connections', makeTable()], ['grants', makeTable()], ['catalog', makeTable()]]) };
   const { ctx, tools, tables } = makePluginContext({ shared });
   const { apply } = await import('../lib/index.js');
   await apply(ctx, baseConfig());
 
-  const installed = await tools.defs.get('mcp_connector_install_from_url').execute({ url: `http://127.0.0.1:${port}/connector.json` });
+  const installed = await tools.defs.get('mcp_connector_install_from_url').execute({ url: definitionUrl });
   assert.equal(installed.ok, true, installed.message);
 
   const cat = await tools.defs.get('mcp_connector_catalog').execute({ keyword: 'URL 安装' });
@@ -3240,8 +3287,6 @@ test('URL 安装 + 目录上下架', { timeout: 15000 }, async () => {
   assert.equal(pub.ok, true);
   const cat2 = await tools.defs.get('mcp_connector_catalog').execute({ keyword: 'URL 安装' });
   assert.equal(cat2.detail.items.length, 0, '下架后不可见');
-
-  catalogSrv.close();
 });
 
 test('重启恢复：连接记录持久化并重新挂载条目', { timeout: 30000 }, async () => {
