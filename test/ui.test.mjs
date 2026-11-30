@@ -65,6 +65,16 @@ test('首次连接参数入口仅展示于无凭据 stdio；失败留在原表�
   assert.ok(connect.indexOf('if (r.ok) {') < connect.indexOf('closeModal();'));
 });
 
+test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍可选择始终注入', () => {
+  const start = uiSource.indexOf('    async showConnectionTools(key) {');
+  const end = uiSource.indexOf('    async showDetail(', start);
+  assert.match(uiSource.slice(start, end), /sessionInjectionIssue: record\.sessionInjectionIssue/);
+  assert.match(uiSource, /sessionInjectionIssue\.textContent = d\.sessionInjectionIssue \|\| ''/);
+  assert.match(uiSource, /sessionInjectionIssue\.hidden = !d\.sessionInjectionIssue/);
+  assert.match(uiSource, /<option value="session"[^>]+r\.sessionInjectionIssue \? 'disabled' : ''/);
+  assert.doesNotMatch(uiSource, /<option value="always"[^>]+disabled/);
+});
+
 test('已安装页说明旧授权检测的作用域，并为非健康连接提供重新连接入口', () => {
   assert.ok(uiSource.includes("${t('检测企查查旧授权')}</button>"), '按钮文案应限定为企查查旧授权');
   assert.ok(!uiSource.includes('>检测旧插件</button>'), '不应保留含义过宽的旧文案');

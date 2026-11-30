@@ -1119,21 +1119,67 @@ test('工具浏览 API：分页与筛选、无 Workspace 仅全局、只读搜�
   } finally { disposers.forEach((dispose) => dispose()); await new Promise((resolve) => server.close(resolve)); }
 });
 
-test('自定义 stdio 在 Host 注册工具后自动入缓存，停用即不可搜索', async () => {
-  const { ctx, tools, tables, disposers } = makePluginContext();
+for (const splitRegistry of [false, true]) {
+  test(`自定义 stdio 在 Host 注册工具后自动入缓存，停用即不可搜索 (${splitRegistry ? 'alpha.3' : 'legacy'})`, async () => {
+    const { ctx, tools, tables, disposers } = makePluginContext();
+    if (splitRegistry) {
+      delete tools.schemas;
+      delete tools.definitions;
+      tools.visible = () => tools.defs;
+      tools.names = () => assert.fail('discovery should read the visible registrations');
+    }
+    const { apply } = await import('../lib/index.js');
+    try {
+      await apply(ctx, baseConfig());
+      const configured = await tools.defs.get('mcp_connector_configure').execute({ name: 'Local', serverName: 'local-discovery', transport: 'stdio', command: 'node', args: ['server.js'] });
+      assert.equal(configured.ok, true, configured.message);
+      tools.register({ name: 'mcp__local-discovery__lookup', description: 'Lookup', parameters: { type: 'object', properties: { const: { type: 'string' } } } });
+      await waitFor(() => [...tables.get('tool_catalog').entries()].length === 1);
+      const result = await tools.defs.get('mcp_connector_tool_search').execute({ query: 'lookup', connectionKey: configured.detail.key });
+      assert.equal(result.detail.items.length, 1);
+      const toggle = tools.defs.get('mcp_connector_set_enabled');
+      assert.ok(toggle);
+      assert.equal((await toggle.execute({ key: configured.detail.key, enabled: false })).ok, true);
+      assert.equal((await tools.defs.get('mcp_connector_tool_search').execute({ query: 'lookup', connectionKey: configured.detail.key })).detail.items.length, 0);
+    } finally { disposers.forEach((dispose) => dispose()); }
+  });
+}
+
+test('连接状态、切换和会话激活报告同一个 Host 兼容性原因', async () => {
+  const { ctx, tools, disposers, webCall } = makePluginContext({ withWeb: true });
+  delete tools.definitions;
+  tools.restrict = () => () => {};
+  const inject = ctx.inject;
+  ctx.inject = (dependencies, callback) => {
+    if (dependencies.includes('agents')) return callback({ agents: { list: () => [] }, effect: ctx.effect });
+    return inject(dependencies, callback);
+  };
   const { apply } = await import('../lib/index.js');
   try {
     await apply(ctx, baseConfig());
-    const configured = await tools.defs.get('mcp_connector_configure').execute({ name: 'Local', serverName: 'local-discovery', transport: 'stdio', command: 'node', args: ['server.js'] });
+    const configured = await tools.defs.get('mcp_connector_configure').execute({
+      name: 'Local', serverName: 'local-session', transport: 'stdio', command: 'node', args: ['server.js'], injectionMode: 'session',
+    });
     assert.equal(configured.ok, true, configured.message);
-    tools.register({ name: 'mcp__local-discovery__lookup', description: 'Lookup', parameters: { type: 'object', properties: { const: { type: 'string' } } } });
-    await waitFor(() => [...tables.get('tool_catalog').entries()].length === 1);
-    const result = await tools.defs.get('mcp_connector_tool_search').execute({ query: 'lookup', connectionKey: configured.detail.key });
-    assert.equal(result.detail.items.length, 1);
-    const toggle = tools.defs.get('mcp_connector_set_enabled');
-    assert.ok(toggle);
-    assert.equal((await toggle.execute({ key: configured.detail.key, enabled: false })).ok, true);
-    assert.equal((await tools.defs.get('mcp_connector_tool_search').execute({ query: 'lookup', connectionKey: configured.detail.key })).detail.items.length, 0);
+    const key = configured.detail.key;
+    const status = await webCall('status');
+    const issue = status.detail.items.find((item) => item.key === key).sessionInjectionIssue;
+    assert.match(issue, /工具名读取接口/);
+    assert.match(issue, /始终注入/);
+    assert.doesNotMatch(issue, /tools\.guard\(|Agent tools\.restrict\(/);
+    assert.equal(status.detail.sessionInjection.unavailableReason, issue);
+    const statusTool = tools.defs.get('mcp_connector_status');
+    assert.ok(statusTool.output.render({}, await statusTool.execute({}))[0].text.includes(issue));
+
+    const activation = await tools.defs.get('mcp_connector_session_tools').execute({
+      action: 'activate', connectionKey: key, publicNames: ['mcp__local-session__read'], expectedRevision: 0, confirmed: true,
+    }, { agent: { id: 'agent' } });
+    assert.equal(activation.ok, false);
+    assert.ok(activation.message.includes(issue));
+    const blocked = await webCall('setInjectionMode', { key, mode: 'session' });
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.message.includes(issue));
+    assert.equal((await webCall('setInjectionMode', { key, mode: 'always' })).ok, true);
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 

@@ -78,7 +78,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
-        host: [0.2.1-rc.2, 0.2.1-rc.3]
+        host: [0.2.1-rc.2, 0.2.1-rc.3, 0.2.3-alpha.3]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -86,7 +86,8 @@ jobs:
           node-version: 24
       # Isolated published Host code only: no profile, Desktop UI or real MCP.
       # Pin the internal-view compatibility contract on each supported release.
-      - name: Install isolated Host runtime
+      - name: Install isolated legacy Host runtime
+        if: matrix.host != '0.2.3-alpha.3'
         run: >-
           npm install --prefix .host-runtime-fixture --ignore-scripts --legacy-peer-deps --no-audit --no-fund
           @deepseek-ai/cordis@4.0.5
@@ -94,13 +95,29 @@ jobs:
           @deepseek-ai/dsh-scope@${{ matrix.host }}
           @deepseek-ai/dsh-llm@${{ matrix.host }}
           @deepseek-ai/dsh-sandbox@${{ matrix.host }}
-      - name: Real ToolRuntime visibility lifecycle (not Desktop UI acceptance)
+      - name: Real legacy ToolRuntime visibility lifecycle
+        if: matrix.host != '0.2.3-alpha.3'
         run: >-
           node -e "const {spawnSync}=require('node:child_process');
           const anchor=require('node:path').resolve('.host-runtime-fixture/package.json');
           const r=spawnSync(process.execPath,['--test','test/visibility-host.test.mjs'],
           {stdio:'inherit',env:{...process.env,DSH_HOST_INTEGRATION_ANCHOR:anchor}});
           if(r.error)throw r.error;process.exit(r.status??1)"
+
+      - name: Install isolated alpha Host registry
+        if: matrix.host == '0.2.3-alpha.3'
+        run: >-
+          npm install --prefix .host-runtime-fixture --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+          @deepseek-ai/cordis@4.2.0-alpha.2
+          @deepseek-ai/dsh-tools@${{ matrix.host }}
+          @deepseek-ai/dsh-scope@${{ matrix.host }}
+          @deepseek-ai/dsh-llm@${{ matrix.host }}
+          @deepseek-ai/dsh-error@${{ matrix.host }}
+      - name: Real alpha ToolRuntime session injection and dispatch
+        if: matrix.host == '0.2.3-alpha.3'
+        env:
+          DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+        run: node --test test/session-injection-host.test.mjs
 
   smart-host:
     name: Smart mode Host (${{ matrix.os }}, 0.2.2-rc.1)

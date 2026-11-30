@@ -1,6 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readHostToolNames, supportsHostToolNames } from '../lib/host-tool-names.js';
+import { readHostRegisteredTools, readHostToolNames, supportsHostToolNames } from '../lib/host-tool-names.js';
+
+test('split Host registry reads visible registrations without reading schemas or treating all known names as visible', () => {
+  const definition = { name: 'mcp__fixture__read' };
+  const tools = {
+    visible: () => new Map([
+      ['mcp__fixture__read', definition],
+      ['mcp__fixture__conflict', { definitions: [] }],
+      ['unrelated', { name: 'unrelated' }],
+    ]),
+    names() { assert.fail('all known names may include tools unavailable in this scope'); },
+    schemas() { assert.fail('visibility must not materialize schemas'); },
+  };
+  assert.equal(supportsHostToolNames(tools), true);
+  assert.deepEqual(readHostToolNames(tools), ['mcp__fixture__conflict', 'mcp__fixture__read', 'unrelated']);
+  assert.deepEqual(readHostRegisteredTools(tools, (name) => name.startsWith('mcp__fixture__')), [definition]);
+  assert.throws(() => readHostToolNames({ ...tools, visible: () => [] }), /tools\.visible\(\).*不兼容/);
+});
 
 test('prefer public definitions; never touch parameters, execution or the legacy view', () => {
   const definition = { name: 'mcp__a__read' };
