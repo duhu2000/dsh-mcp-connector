@@ -31,7 +31,7 @@ function panel(respond) {
     markCommunityCtaEligible() {}, completeCatalogConnection() {},
     marketItems: {}, installedItems: [],
   });
-  const helpers = ['esc', 'jsString', 'isImageIcon', 'connectionLabels', 'actionHtml', 'rowHtml', 'showLegacyDisableGuide', 'refreshOpenToolDetail'];
+  const helpers = ['esc', 'jsString', 'isImageIcon', 'connectionLabels', 'actionHtml', 'rowHtml', 'sessionInjectionIssueText', 'showLegacyDisableGuide', 'refreshOpenToolDetail'];
   const handlers = ['reauthorize', 'showDetail', 'showConnectionTools', 'scanLegacy', 'copyLegacyPluginIds'];
   const run = (source) => vm.runInContext(source, context);
   run(`
