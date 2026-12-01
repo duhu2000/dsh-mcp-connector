@@ -460,6 +460,23 @@
   .field-label-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
   .field-label-row label { margin: 0; }
   #import-json { height: 180px; min-height: 132px; max-height: 240px; resize: vertical; }
+  .modal:has(.import-review) { width: 860px; }
+  .import-review-list { margin: 12px 0 0; padding: 0; list-style: none; }
+  .import-review-row { display: grid; grid-template-columns: 18px minmax(0, 1.25fr) minmax(0, 1fr) auto; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .import-review-row input[type=checkbox] { width: 16px; margin: 5px 0 0; accent-color: var(--accent); }
+  .import-review-row .btn { margin: 0; }
+  .import-row-actions { display: flex; gap: 6px; justify-content: end; flex-wrap: wrap; align-content: start; }
+  .import-state { display: inline-block; border-radius: 5px; padding: 1px 6px; background: var(--bg); color: var(--text-2); font-size: 12px; }
+  .import-state.ready { background: var(--ok-bg); color: var(--ok); }
+  .import-state.invalid { background: var(--bad-bg); color: var(--bad); }
+  .import-state.conflict { background: var(--warn-bg); color: var(--warn); }
+  .import-target { display: block; overflow-wrap: anywhere; }
+  .import-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 12px 0; }
+  @media (max-width: 640px) {
+    .import-review-row { grid-template-columns: 18px minmax(0, 1fr); }
+    .import-review-row > :nth-child(n+3) { grid-column: 2; }
+    .import-row-actions { justify-content: start; }
+  }
   .field-help { color: var(--muted); font-size: 11px; margin-top: 4px; line-height: 1.45; }
   .field-help a { color: var(--accent); text-decoration: none; }
   .field-help a:hover { text-decoration: underline; }
@@ -621,7 +638,8 @@
   const API_TIMEOUTS = {
     connect: 145_000,
     configure: 145_000,
-    importJson: 145_000,
+    testJsonImport: 45_000,
+    enableJsonImport: 145_000,
     reconfigureConnection: 145_000,
     applyLocalOverrides: 145_000,
     installFromUrl: 145_000,
@@ -660,6 +678,56 @@
   // 的扁平映射（与 lib/i18n/locales/en/*.js 同一约定）。缺项回退中文原文，绝不空白。
   // 少量同名中文在不同上下文需要不同英文时，用 LABELS 的 key 单独提供词条。
   MESSAGES.en = {
+  'JSON 格式错误，请检查输入': 'Invalid JSON. Check the input and try again.',
+  '支持 mcpServers 和 connections，可导入 Streamable HTTP、SSE 与 stdio。': 'Supports mcpServers and connections with Streamable HTTP, SSE, and stdio.',
+  '内网明文 HTTP 需在对应条目显式设置 allowInsecurePrivateNetwork=true。': 'For plain HTTP on a private network, set allowInsecurePrivateNetwork=true in the entry.',
+  '预览导入': 'Preview import',
+  'stdio · 启动本机程序': 'stdio · Starts a local program',
+  '输入含 enabled: true': 'Input includes enabled: true',
+  '可导入': 'Ready to import',
+  '需修正': 'Needs correction',
+  '已跳过': 'Skipped',
+  '批内重名': 'Duplicate in batch',
+  '已确认覆盖': 'Replacement confirmed',
+  '与已有连接重名': 'Conflicts with an existing connection',
+  '跳过': 'Skip',
+  '修正': 'Correct',
+  '改名': 'Rename',
+  '处理重名': 'Resolve conflict',
+  '恢复本条': 'Restore entry',
+  '测试连接': 'Test connection',
+  '撤销覆盖': 'Undo replacement',
+  '选择 {name} 以启用': 'Select {name} to enable',
+  '归一后的名称': 'Normalized name',
+  '预览 JSON 导入': 'Preview JSON import',
+  '预览只检查配置。访问服务、启动程序和保存配置需另行确认。': 'Preview only checks the configuration. Accessing a service, starting a program, and saving changes require separate confirmation.',
+  '共 {total} 条 · 已选 {selected} 条': '{total} entries · {selected} selected',
+  '返回 JSON': 'Back to JSON',
+  '取消导入': 'Cancel import',
+  '继续启用（{count}）': 'Continue to enable ({count})',
+  '新连接名称': 'New connection name',
+  '保存后按新名称重新检查重名。': 'Saving checks the new name for conflicts.',
+  '保存并重新预览': 'Save and preview again',
+  '已有连接': 'Existing connection',
+  '导入条目': 'Imported entry',
+  '确认覆盖后，还需勾选本条并确认启用。取消或跳过会保留已有配置、授权和规则。': 'After confirming replacement, select this entry and confirm enablement. Canceling or skipping keeps the existing configuration, authorization, and rules.',
+  '此连接需改名或跳过。': 'Rename or skip this connection.',
+  '跳过本条': 'Skip entry',
+  '确认覆盖': 'Confirm replacement',
+  '确认启用 {count} 条连接': 'Confirm enabling {count} connections',
+  '确认后保存所选配置，并启动连接流程。工具权限按现行治理和 Host 审批处理。': 'Confirm to save the selected configurations and start connecting. Tool access follows the current governance rules and Host approvals.',
+  '覆盖已有连接': 'Replace existing connection',
+  '新增连接': 'Add connection',
+  '返回预览': 'Back to preview',
+  '确认启用 {count} 条': 'Confirm enabling {count}',
+  '测试将启动本机程序：{target}': 'Testing starts this local program: {target}',
+  '测试将访问服务端点：{target}': 'Testing accesses this service endpoint: {target}',
+  '独立参数：{args}': 'Individual arguments: {args}',
+  '测试通过后，仍需另行确认启用。': 'A successful test still requires separate confirmation to enable.',
+  '开始测试': 'Start test',
+  '导入结果': 'Import result',
+  '完成': 'Done',
+  '已启用': 'Enabled',
   "进行身份验证": "Authenticate",
   "取消授权": "Cancel authorization",
   "无凭据的 HTTP 服务会自动检测 OAuth；导入后在已安装页逐项进行身份验证，不会同时打开多个授权窗口。": "HTTP services without credentials are checked for OAuth. Authenticate each connection in Installed after import. Authorization windows are not opened in bulk.",
@@ -2234,6 +2302,11 @@
     $('#modalMask').classList.remove('show');
     $('#modalMask').setAttribute('aria-hidden', 'true');
     pendingPrompt = null;
+    if (importReview || $('#import-json')) {
+      importReview = null;
+      $('#modal').replaceChildren();
+      $('#modal').removeAttribute('aria-busy');
+    }
     lastModalFocus?.focus?.();
     lastModalFocus = null;
     flushHostLocale();
@@ -2928,21 +3001,163 @@
       <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn ghost" type="button" onclick="window.__mcp.submitLocalOverrides(${jsString(key)}, true)">${t('恢复市场参数')}</button><button class="btn" type="button" onclick="window.__mcp.submitLocalOverrides(${jsString(key)})">${t('保存本地参数')}</button></div>`);
   }
 
+  let importReview = null;
+
+  function renderImportModal(title, body) {
+    const trigger = $('#modalMask').classList.contains('show') ? lastModalFocus : null;
+    openModal(title, body);
+    if (trigger) lastModalFocus = trigger;
+  }
+
+  function openImportInput(previous) {
+    importReview = null;
+    renderImportModal(t('添加 MCP 连接'), `${addTabs('json')}
+      <div class="field-label-row"><label for="import-json">${t('粘贴 MCP JSON')}</label><button class="text-btn" type="button" onclick="window.__mcp.formatImportJson(false)">${t('格式化 JSON')}</button></div>
+      <textarea id="import-json" rows="8" spellcheck="false" placeholder="${esc(MCP_JSON_EXAMPLE)}" onpaste="setTimeout(() => window.__mcp.formatImportJson(true), 0)">${esc(previous?.json)}</textarea>
+      <div class="field-help">${t('支持 mcpServers 和 connections，可导入 Streamable HTTP、SSE 与 stdio。')}</div>
+      <div class="field-help">${t('内网明文 HTTP 需在对应条目显式设置 allowInsecurePrivateNetwork=true。')}</div>
+      ${scopeFieldHtml({ selected: previous?.scopeValue })}
+      <div class="inline-error" id="modal-error" tabindex="-1"></div>
+      <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.submitImport()">${t('预览导入')}</button></div>`);
+  }
+
+  function importButton(action, label, id = null, primary = false, disabled = false) {
+    return `<button class="btn${primary ? '' : ' ghost'}" type="button" data-import-action="${esc(action)}" data-import-id="${esc(id)}"${disabled ? ' disabled' : ''}>${esc(label)}</button>`;
+  }
+
+  const importModalError = '<div class="inline-error" id="modal-error" tabindex="-1"></div>';
+
+  function importCanSelect(row) {
+    return Boolean(row.token && (row.status === 'ready' || importReview.overwrites.get(row.id) === row.overwriteToken));
+  }
+
+  function importSelection(row) {
+    return { id: row.id, token: row.token, overwriteToken: importReview.overwrites.get(row.id) };
+  }
+
+  function importTargetHtml(row) {
+    const protocol = { 'streamable-http': 'Streamable HTTP', sse: 'SSE', stdio: t('stdio · 启动本机程序') }[row.transport];
+    return `${row.target ? `<code class="import-target">${esc(row.target)}</code>` : ''}<div class="field-help">${esc([protocol, row.scope, row.explicitEnabled ? t('输入含 enabled: true') : ''].filter(Boolean).join(' · '))}</div>`;
+  }
+
+  function importRowHtml(row) {
+    const { id, status } = row;
+    const overwriting = importReview.overwrites.has(id);
+    const labels = {
+      ready: t('可导入'), invalid: t('需修正'), skipped: t('已跳过'),
+      'batch-conflict': t('批内重名'), 'existing-conflict': overwriting ? t('已确认覆盖') : t('与已有连接重名'),
+    };
+    const conflicts = row.peers?.map(peer => `<div><code>${esc(peer.path)}</code> · ${esc(peer.name)}</div>`).join('') ?? '';
+    const issues = (status === 'invalid' ? row.issues : []).map(issue => `<div><code>${esc(issue.path)}</code> · ${esc(issue.message)}</div>`).join('');
+    const test = importReview.tested.get(id);
+    const skip = importButton('skip', t('跳过'), id);
+    let actions = '';
+    if (status === 'invalid') actions = importButton('fix', t('修正'), id) + skip;
+    if (status === 'batch-conflict') actions = importButton('rename', t('改名'), id) + skip;
+    if (status === 'existing-conflict' && !overwriting) actions = importButton('conflict', t('处理重名'), id);
+    if (status === 'skipped') actions = importButton('restore', t('恢复本条'), id);
+    if (importCanSelect(row)) actions = importButton('test', t('测试连接'), id) + (overwriting ? importButton('revoke', t('撤销覆盖'), id) : '');
+    return `<li class="import-review-row">
+      <input type="checkbox" aria-label="${esc(t('选择 {name} 以启用', { name: row.name }))}" data-import-select="${esc(id)}"${importReview.selected.has(id) ? ' checked' : ''}${importCanSelect(row) ? '' : ' disabled'}>
+      <div><strong>${esc(row.name)}</strong>${importTargetHtml(row)}</div>
+      <div><span class="import-state ${status.endsWith('conflict') ? 'conflict' : status}">${esc(labels[status])}</span>
+        <div class="field-help">${row.peers ? `<div>${esc(t('归一后的名称'))} <code>${esc(row.serverName)}</code></div>` : ''}${conflicts}${issues}
+          ${row.existing?.map(item => `<div>${esc(item.name)} · ${esc(item.scope)}</div>`).join('') ?? ''}
+          ${test ? `<div role="status">${esc(test)}</div>` : ''}</div></div>
+      <div class="import-row-actions">${actions}</div></li>`;
+  }
+
+  function renderImportPreview() {
+    const { entries, selected } = importReview;
+    renderImportModal(t('预览 JSON 导入'), `<div class="import-review">
+      <div class="form-note">${t('预览只检查配置。访问服务、启动程序和保存配置需另行确认。')}</div>
+      <ul class="import-review-list">${entries.map(importRowHtml).join('')}</ul>
+      <p class="field-help" id="import-selection-count" aria-live="polite">${esc(t('共 {total} 条 · 已选 {selected} 条', { total: entries.length, selected: selected.size }))}</p>
+      </div>${importModalError}<div class="m-actions">${importButton('input', t('返回 JSON'))}
+      ${importButton('close', t('取消导入'))}${importButton('confirm', t('继续启用（{count}）', { count: selected.size }), null, true, !selected.size)}</div>`);
+  }
+
+  async function loadImportPreview(json, scope, scopeValue, skipped) {
+    const title = $('#modal-title');
+    const disabled = [...$('#modal').querySelectorAll(':disabled')];
+    setModalBusy(true);
+    const result = await call('previewJsonImport', { json, ...scope, skipped: [...skipped] });
+    if ($('#modal-title') !== title || !$('#modalMask').classList.contains('show')) return;
+    setModalBusy(false);
+    disabled.forEach(element => { element.disabled = true; });
+    if (!result.ok) { showModalError(result.message); return; }
+    const entries = result.detail.entries;
+    const previous = importReview;
+    const selected = new Set();
+    const overwrites = new Map();
+    const tested = new Map();
+    for (const row of entries) {
+      if (!row.token || row.token !== previous?.entries[row.id]?.token) continue;
+      if (row.overwriteToken && previous.overwrites.get(row.id) === row.overwriteToken) overwrites.set(row.id, row.overwriteToken);
+      if (previous.selected.has(row.id)) selected.add(row.id);
+      if (previous.tested.has(row.id)) tested.set(row.id, previous.tested.get(row.id));
+    }
+    importReview = { json, scope, scopeValue, entries, skipped, selected, overwrites, tested };
+    renderImportPreview();
+  }
+
+  function importRawRow(row) {
+    const raw = JSON.parse(importReview.json);
+    const table = raw.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers) ? raw.mcpServers : raw.connections;
+    return { raw, table, item: table[row.key] };
+  }
+
+  function importEditField(row) {
+    if (row.issues.length !== 1) return null;
+    const relative = row.issues[0].path.slice(row.path.length);
+    const arg = /^\.args\[(\d+)\]$/.exec(relative);
+    if (arg) return ['args', Number(arg[1])];
+    if (['.url', '.command', '.name'].includes(relative)) return [relative.slice(1)];
+    return null;
+  }
+
+  function openImportEditor(row, renaming) {
+    const singleField = renaming || importEditField(row);
+    const label = renaming ? t('新连接名称') : singleField ? row.issues[0].path : t('单连接 JSON');
+    const editor = singleField
+      ? '<input type="text" id="import-entry-edit" autocomplete="off">'
+      : `<textarea id="import-entry-edit" rows="9" spellcheck="false">${esc(JSON.stringify(importRawRow(row).item, null, 2))}</textarea>`;
+    renderImportModal(renaming ? t('改名') : t('修正'), `<div class="import-review">
+      <div class="field-help">${esc(row.name)}</div><label for="import-entry-edit">${esc(label)}</label>${editor}
+      ${renaming ? `<p class="field-help">${t('保存后按新名称重新检查重名。')}</p>` : row.issues.map(issue => `<p class="field-help"><code>${esc(issue.path)}</code> · ${esc(issue.message)}</p>`).join('')}
+      </div>${importModalError}<div class="m-actions">${importButton('back', t('取消'))}
+      ${importButton(renaming ? 'save-name' : 'save-fix', t('保存并重新预览'), row.id, true)}</div>`);
+  }
+
+  function openImportConflict(row) {
+    renderImportModal(t('处理重名'), `<div class="import-review"><div class="import-compare">
+      ${row.existing.map(item => `<div><strong>${esc(t('已有连接'))} · ${esc(item.name)}</strong>${importTargetHtml(item)}</div>`).join('')}
+      <div><strong>${esc(t('导入条目'))} · ${esc(row.name)}</strong>${importTargetHtml(row)}</div></div>
+      <div class="form-note">${row.overwriteToken
+        ? t('确认覆盖后，还需勾选本条并确认启用。取消或跳过会保留已有配置、授权和规则。')
+        : t('此连接需改名或跳过。')}</div></div>${importModalError}<div class="m-actions">
+      ${importButton('back', t('取消'))}${importButton('skip', t('跳过本条'), row.id)}${importButton('rename', t('改名'), row.id)}
+      ${row.overwriteToken ? importButton('overwrite', t('确认覆盖'), row.id, true) : ''}</div>`);
+  }
+
+  function confirmImportSelection() {
+    const rows = importReview.entries.filter(row => importReview.selected.has(row.id) && importCanSelect(row));
+    if (!rows.length) return;
+    renderImportModal(t('确认启用 {count} 条连接', { count: rows.length }), `<div class="import-review">
+      <div class="form-note">${t('确认后保存所选配置，并启动连接流程。工具权限按现行治理和 Host 审批处理。')}</div>
+      <ul class="import-review-list">${rows.map(row => `<li><strong>${esc(row.name)}</strong> · ${esc(importReview.overwrites.has(row.id) ? t('覆盖已有连接') : t('新增连接'))}${importTargetHtml(row)}</li>`).join('')}</ul>
+      </div>${importModalError}<div class="m-actions">${importButton('back', t('返回预览'))}${importButton('enable', t('确认启用 {count} 条', { count: rows.length }), null, true)}</div>`);
+  }
+
   function openAddConnection(mode = 'json', preset = {}) {
+    if (mode !== 'json') importReview = null;
     const server = (preset.servers || [{}])[0] || {};
     if (mode === 'manual' && preset.id && ['bearer', 'api-key'].includes(preset.authMode)) {
       openCatalogCredentialForm(preset);
       return;
     }
     if (mode === 'json') {
-      openModal(t('添加 MCP 连接'), `${addTabs(mode)}
-        <div class="field-label-row"><label for="import-json">${t('粘贴 MCP JSON')}</label><button class="text-btn" type="button" onclick="window.__mcp.formatImportJson(false)">${t('格式化 JSON')}</button></div>
-        <textarea id="import-json" rows="8" spellcheck="false" placeholder="${esc(MCP_JSON_EXAMPLE)}" onpaste="setTimeout(() => window.__mcp.formatImportJson(true), 0)"></textarea>
-        <div class="field-help">${t('支持 {code} 的 Streamable HTTP、SSE 与 stdio（command/args/env/cwd），配置和凭据仅保存在 DSH 本机。私有 IP 明文 HTTP 必须在对应条目显式设置 {flag}。', { code: `<code>mcpServers</code>`, flag: `<code>"allowInsecurePrivateNetwork": true</code>` })}</div>
-        <p class="field-help">${t('无凭据的 HTTP 服务会自动检测 OAuth；导入后在已安装页逐项进行身份验证，不会同时打开多个授权窗口。')}</p>
-        ${scopeFieldHtml()}
-        <div class="inline-error" id="modal-error" tabindex="-1"></div>
-        <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.submitImport()">${t('校验并导入')}</button></div>`);
+      openImportInput();
       return;
     }
     if (mode === 'url') {
@@ -3308,8 +3523,8 @@
       try {
         input.value = JSON.stringify(JSON.parse(value), null, 2);
         $('#modal-error')?.classList.remove('show');
-      } catch (error) {
-        if (!silent) showModalError(t('JSON 格式化失败: {error}', { error: error.message }));
+      } catch {
+        if (!silent) showModalError(t('JSON 格式错误，请检查输入'));
       }
     },
     syncAuthFields() {
@@ -3394,24 +3609,103 @@
       closeModal(); showToast(r.message, true); if (r.detail?.pendingAuthorization) { view = 'installed'; syncTabs(); } await refresh();
     },
     async submitImport() {
-      let json = $('#import-json').value.trim();
-      if (!json) { showModalError(t('请粘贴 MCP JSON')); return; }
-      try {
-        json = JSON.stringify(JSON.parse(json), null, 2);
-        $('#import-json').value = json;
-      } catch (error) {
-        showModalError(t('MCP JSON 不合法: {error}', { error: error.message }));
-        return;
-      }
+      const json = $('#import-json').value;
+      if (!json.trim()) { showModalError(t('请粘贴 MCP JSON')); return; }
       let scopeParams;
       try { scopeParams = selectedScopeParams(); }
       catch (error) { showModalError(error.message); return; }
-      setModalBusy(true);
-      const r = await call('importJson', { json, ...scopeParams });
-      setModalBusy(false);
-      if (!r.ok) { showModalError(r.message); return; }
-      markCommunityCtaEligible();
-      closeModal(); showToast(r.message, true); view = 'installed'; syncTabs(); await refresh();
+      await loadImportPreview(json, scopeParams, $('#cfg-scope').value, new Set());
+    },
+    selectJsonImport(id, checked) {
+      const row = importReview?.entries[id];
+      if (!row || !importCanSelect(row)) return;
+      if (checked) importReview.selected.add(id);
+      else importReview.selected.delete(id);
+      const count = importReview.selected.size;
+      $('#import-selection-count').textContent = t('共 {total} 条 · 已选 {selected} 条', { total: importReview.entries.length, selected: count });
+      const primary = $('#modal .m-actions .btn:not(.ghost)');
+      primary.textContent = t('继续启用（{count}）', { count });
+      primary.disabled = count === 0;
+    },
+    async jsonImportAction(action, id) {
+      const draft = importReview;
+      if (!draft || $('#modal').getAttribute('aria-busy') === 'true') return;
+      const row = draft.entries[id];
+      const { json, scope, scopeValue, skipped, overwrites, selected } = draft;
+      const params = { json, ...scope, skipped: [...skipped] };
+      if (action === 'input') return openImportInput(draft);
+      if (action === 'close') return closeModal();
+      if (action === 'back') return renderImportPreview();
+      if (action === 'confirm') return confirmImportSelection();
+      if (action === 'conflict') return openImportConflict(row);
+      if (action === 'fix' || action === 'rename') return openImportEditor(row, action === 'rename');
+      if (action === 'overwrite' || action === 'revoke') {
+        if (action === 'overwrite' && row.overwriteToken) overwrites.set(id, row.overwriteToken);
+        else overwrites.delete(id);
+        selected.delete(id);
+        return renderImportPreview();
+      }
+      if (action === 'skip' || action === 'restore') {
+        const next = new Set(skipped);
+        if (action === 'skip') next.add(id);
+        else next.delete(id);
+        return loadImportPreview(json, scope, scopeValue, next);
+      }
+      if (action === 'save-fix' || action === 'save-name') {
+        const { raw, table, item } = importRawRow(row);
+        const value = $('#import-entry-edit').value;
+        const field = importEditField(row);
+        if (action === 'save-name') {
+          const name = value.trim();
+          if (!name) { showModalError(t('连接显示名不能为空')); return; }
+          table[row.key] = { ...item, name, serverName: name };
+        } else if (field) {
+          if (field.length === 2) item[field[0]][field[1]] = value;
+          else item[field[0]] = value;
+        } else {
+          try { table[row.key] = JSON.parse(value); }
+          catch { showModalError(t('JSON 格式错误，请检查输入')); return; }
+        }
+        return loadImportPreview(JSON.stringify(raw, null, 2), scope, scopeValue, skipped);
+      }
+      if (action === 'test' && importCanSelect(row)) {
+        const message = row.startsProgram
+          ? t('测试将启动本机程序：{target}', { target: row.target })
+          : t('测试将访问服务端点：{target}', { target: row.target });
+        const details = row.startsProgram ? importRawRow(row).item.args : undefined;
+        const approved = await confirmDialog({
+          title: t('测试连接'),
+          message: [message, details?.length ? t('独立参数：{args}', { args: JSON.stringify(details) }) : '',
+            t('测试通过后，仍需另行确认启用。')].filter(Boolean).join('\n'),
+          confirmLabel: t('开始测试'),
+        });
+        if (!approved || importReview !== draft) return;
+        setModalBusy(true);
+        const result = await call('testJsonImport', { ...params, selection: importSelection(row) });
+        if (importReview !== draft) return;
+        draft.tested.set(id, result.message);
+        setModalBusy(false);
+        return renderImportPreview();
+      }
+      if (action === 'enable') {
+        const selection = draft.entries.filter(row => selected.has(row.id) && importCanSelect(row)).map(importSelection);
+        if (!selection.length) return;
+        setModalBusy(true);
+        const result = await call('enableJsonImport', { ...params, selection });
+        if (importReview !== draft) return;
+        setModalBusy(false);
+        if (!result.ok) { showModalError(result.message); return; }
+        markCommunityCtaEligible();
+        const connections = result.detail.connections;
+        renderImportModal(t('导入结果'), `<div class="import-review">
+          <p class="form-note">${esc(result.message)}</p>
+          <ul class="import-review-list">${connections.map(item => `<li><strong>${esc(item.name)}</strong> · ${esc(item.pendingAuthorization ? t('待身份验证') : t('已启用'))}</li>`).join('')}</ul>
+          </div><div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('完成')}</button></div>`);
+        importReview = null;
+        view = 'installed';
+        syncTabs();
+        await refresh();
+      }
     },
     async submitUrl() {
       const url = $('#descriptor-url').value.trim();
@@ -3834,6 +4128,16 @@
   }
 
   $('#add-connection').addEventListener('click', () => openAddConnection('json'));
+  $('#modal').addEventListener('click', (event) => {
+    const control = event.target.closest('button[data-import-action]');
+    if (!control) return;
+    const { importAction, importId } = control.dataset;
+    void window.__mcp.jsonImportAction(importAction, importId === '' ? null : Number(importId));
+  });
+  $('#modal').addEventListener('change', (event) => {
+    if (!event.target.matches('input[data-import-select]')) return;
+    window.__mcp.selectJsonImport(Number(event.target.dataset.importSelect), event.target.checked);
+  });
   $('#market-nav').addEventListener('click', (event) => {
     const arrow = event.target.closest('[data-category-direction]');
     if (arrow) {

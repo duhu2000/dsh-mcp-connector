@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /** 本地 UI 契约测试壳：不读凭据、不连接真实 MCP，只提供可交互的 mock API。 */
 import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,8 @@ import { auditDescriptor, auditRawDescriptor, mergeCatalog, bundledTemplateRefer
 import { normalizeGovernanceMutation, publicToolName, resolveGovernancePolicy } from '../lib/governance.js';
 import { ConnectionScopeService, bindingForConnection, scopeLabel } from '../lib/connection-scopes.js';
 import { browseToolCatalog, createToolCatalogRecord } from '../lib/tool-catalog-cache.js';
+import { jsonImportTarget, previewJsonEntries } from '../lib/connectors/json-import-preview.js';
+import { createTranslator } from '../lib/i18n/index.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
@@ -27,6 +30,7 @@ const catalog = mergeCatalog(catalogSources).filter((item) => item.published !==
 
 // A fresh harness never claims a real authorization. Tests may connect to the mock API explicitly.
 const connected = new Set();
+const importedConnections = new Map();
 const healthStates = new Map();
 let governanceRevision = 0;
 let governanceRules = [];
@@ -549,10 +553,44 @@ const server = createServer(async (req, res) => {
     if (params.connectorId) connected.add(params.connectorId);
     json(res, { ok: true, message: `Mock 已配置 ${params.connectorId || params.name}` }); return;
   }
-  if (method === 'importJson') {
-    try { JSON.parse(params.json); }
-    catch (error) { json(res, { ok: false, message: `导入失败: JSON 解析失败: ${error.message}` }); return; }
-    json(res, { ok: true, message: 'Mock JSON 导入成功' }); return;
+  if (['previewJsonImport', 'testJsonImport', 'enableJsonImport'].includes(method)) {
+    let entries;
+    try { entries = previewJsonEntries(params.json, { t: createTranslator('zh-CN') }); }
+    catch (error) { json(res, { ok: false, message: error.message }); return; }
+    const scope = params.scope === 'project'
+      ? mockWorkspaces.find(item => item.workspaceId === params.workspaceId)?.title || params.workspaceId
+      : '全局';
+    const skipped = new Set(params.skipped);
+    const preview = entries.map(({ record, raw, ...row }) => {
+      const base = { ...row, scope, explicitEnabled: raw?.enabled === true };
+      if (skipped.has(row.id)) return { ...base, status: 'skipped' };
+      if (!record) return { ...base, status: 'invalid' };
+      const peers = entries.filter(item => item.id !== row.id && !skipped.has(item.id) && item.record?.serverName === record.serverName)
+        .map(({ path, name }) => ({ path, name }));
+      const token = createHash('sha256').update(JSON.stringify([row.id, scope, raw])).digest('hex');
+      const ready = { ...base, serverName: record.serverName, token };
+      if (peers.length) return { ...ready, status: 'batch-conflict', peers, token: undefined };
+      const existing = importedConnections.get(record.serverName);
+      if (existing) return { ...ready, status: 'existing-conflict', existing: [existing], overwriteToken: `overwrite-${ready.token}` };
+      return { ...ready, status: 'ready' };
+    });
+    if (method === 'previewJsonImport') { json(res, { ok: true, detail: { entries: preview } }); return; }
+    const requested = method === 'testJsonImport' ? [params.selection] : params.selection;
+    if (!requested?.length || requested.some(choice => {
+      const row = preview[choice?.id];
+      return !row?.token || choice.token !== row.token
+        || (row.status === 'existing-conflict' && row.overwriteToken !== choice.overwriteToken);
+    })) {
+      json(res, { ok: false, message: '导入选择或重名状态已变化，请重新预览并确认' }); return;
+    }
+    if (method === 'testJsonImport') { json(res, { ok: true, message: '测试通过，等待启用' }); return; }
+    const connections = requested.map(({ id }) => {
+      const record = entries[id].record;
+      const item = { name: record.name, scope, target: jsonImportTarget(record) };
+      importedConnections.set(record.serverName, item);
+      return { name: item.name, pendingAuthorization: false };
+    });
+    json(res, { ok: true, message: 'Mock JSON 导入成功', detail: { connections } }); return;
   }
   if (method === 'installFromUrl') { json(res, { ok: true, message: 'Mock 描述 URL 安装成功' }); return; }
   if (method === 'refreshCatalog') { json(res, { ok: true, message: `市场已刷新，共 ${catalog.length} 个连接器` }); return; }

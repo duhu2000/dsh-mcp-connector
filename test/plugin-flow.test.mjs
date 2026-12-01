@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMockQccServer } from './mock-oauth-server.mjs';
-import { DEFAULT_CATALOG_URL, DEFAULT_CATALOG_FALLBACK_URLS } from '../lib/constants.js';
+import { DEFAULT_CATALOG_URL, DEFAULT_CATALOG_FALLBACK_URLS, JSON_CONNECTOR_ID } from '../lib/constants.js';
 import { REDIRECT_ERROR_CODES } from '../lib/credentialed-fetch.js';
 import { catalogRecordSchema } from '../lib/schema.js';
 
@@ -3425,6 +3425,193 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
+test('Web JSON import reviews and enables only selected entries, while keeping the Agent result contract', async (t) => {
+  const host = makePluginContext({ withWeb: true });
+  const { apply } = await import('../lib/index.js');
+  const requests = [];
+  mockDiscoveryFetch(t, (request, url) => {
+    if (new URL(url).hostname !== 'import.example.test') return undefined;
+    if (request.method !== 'initialize') return undefined;
+    requests.push(new URL(url).pathname);
+    return Response.json({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'import-test', version: '1' } } });
+  });
+  await apply(host.ctx, baseConfig());
+  t.after(async () => { for (const dispose of [...host.disposers].reverse()) await dispose(); });
+  const { webCall, loader, tables, tools } = host;
+  const agentImport = tools.defs.get('mcp_connector_import_json');
+  const draft = (mcpServers, skipped) => ({ json: JSON.stringify({ mcpServers }), scope: 'project', workspaceId: 'workspace-1', skipped });
+  const select = ({ id, token }) => ({ id, token });
+  const preview = async (input) => {
+    const result = await webCall('previewJsonImport', input);
+    assert.equal(result.ok, true, result.message);
+    return result.detail.entries;
+  };
+  const url = name => `https://import.example.test/${name}`;
+  const state = () => ({
+    connections: [...tables.get('connections').entries()],
+    scopes: [...tables.get('connection_scopes').entries()],
+    snapshots: [...tables.get('snapshots').entries()],
+    grants: [...tables.get('grants').entries()],
+    rules: [...tables.get('governance').entries()],
+    loader: [...loader.entries.keys()],
+    registeredTools: [...tools.defs.keys()],
+  });
+
+  const old = await agentImport.execute(draft({ wiki: { url: url('old'), headers: { Authorization: 'Bearer test-value' } } }));
+  assert.equal(old.ok, true, old.message);
+  assert.deepEqual(Object.keys(old.detail), ['keys', 'skipped', 'snapshotId', 'scopeRevision', 'scopeRollbackRevision']);
+  const policy = tools.defs.get('mcp_connector_policy');
+  const denyWiki = { scope: 'server', effect: 'deny', connectorId: JSON_CONNECTOR_ID, serverName: 'wiki' };
+  const policyPreview = await policy.execute({ action: 'preview', ...denyWiki });
+  assert.equal(policyPreview.ok, true, policyPreview.message);
+  const policyResult = await policy.execute({ action: 'apply', ...denyWiki, expectedRevision: policyPreview.detail.baseRevision });
+  assert.equal(policyResult.ok, true, policyResult.message);
+  const before = structuredClone(state());
+  requests.length = 0;
+  const mixed = { explicit: { enabled: true, url: url('want-later') }, local: { command: 'node', args: ['keep', 42] }, wiki: { url: url('new') } };
+  const first = await preview(draft(mixed));
+  assert.deepEqual(first.map(row => row.status), ['ready', 'invalid', 'existing-conflict']);
+  assert.equal(first[0].explicitEnabled, true);
+  assert.equal(first[1].startsProgram, true);
+  assert.equal(first[1].issues[0].path, 'mcpServers.local.args[1]');
+  assert.equal(first[2].existing[0].target, url('old'));
+  assert.doesNotMatch(JSON.stringify(first), /test-value/);
+  assert.deepEqual(await preview(draft(mixed)), first);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(state(), before);
+
+  mixed.local.args[1] = 'Team notes';
+  const repaired = draft(mixed, [2]);
+  const rows = await preview(repaired);
+  assert.deepEqual(rows.map(row => row.status), ['ready', 'ready', 'skipped']);
+  assert.equal(rows[0].token, first[0].token, 'the unrelated selected row retains its review token');
+  const rejected = await webCall('enableJsonImport', { ...repaired, selection: [select(first[2])] });
+  assert.equal(rejected.ok, false);
+  const done = await webCall('enableJsonImport', { ...repaired, selection: [select(rows[1])] });
+  assert.equal(done.ok, true, done.message);
+  assert.deepEqual(done.detail.keys, ['json-local']);
+  assert.deepEqual(requests, []);
+  assert.equal(loader.entries.has('mcp-json-explicit'), false);
+  assert.deepEqual(loader.entries.get('mcp-json-local').options.config.args, ['keep', 'Team notes']);
+  assert.deepEqual(await tables.get('connections').get('json-wiki'), before.connections.find(([key]) => key === 'json-wiki')[1]);
+  assert.deepEqual(state().grants, before.grants);
+  assert.deepEqual(state().rules, before.rules);
+
+  const flipped = draft({ local_explicit: { enabled: true, command: 'node' }, remote_default: { url: url('remote-default') } });
+  const flippedRows = await preview(flipped);
+  const remote = await webCall('enableJsonImport', { ...flipped, selection: [select(flippedRows[1])] });
+  assert.equal(remote.ok, true, remote.message);
+  assert.deepEqual(remote.detail.keys, ['json-remote_default']);
+  assert.equal(loader.entries.has('mcp-json-local_explicit'), false);
+  const local = await webCall('enableJsonImport', { ...flipped, selection: [select(flippedRows[0])] });
+  assert.equal(local.ok, true, local.message);
+  assert.equal(loader.entries.has('mcp-json-local_explicit'), true);
+  const explicit = await webCall('enableJsonImport', { ...repaired, selection: [select(rows[0])] });
+  assert.equal(explicit.ok, true, explicit.message);
+  assert.deepEqual(requests, ['/remote-default', '/want-later']);
+
+  const collisions = { 'Team Docs': { url: url('one') }, 'team-docs': { url: url('two') }, wiki: { url: url('new') } };
+  const collisionRows = await preview(draft(collisions));
+  assert.deepEqual(collisionRows.map(row => row.status), ['batch-conflict', 'batch-conflict', 'existing-conflict']);
+  assert.equal(collisionRows[0].peers[0].name, 'team-docs');
+  assert.equal(collisionRows[1].peers[0].name, 'Team Docs');
+  const noOverwrite = await webCall('enableJsonImport', { ...draft(collisions), selection: [select(collisionRows[2])] });
+  assert.equal(noOverwrite.ok, false);
+  collisions['Team Docs'].serverName = 'team-docs-east';
+  const renamedInput = draft(collisions);
+  const renamed = await preview(renamedInput);
+  assert.deepEqual(renamed.map(row => row.status), ['ready', 'ready', 'existing-conflict']);
+  const replacement = { ...select(renamed[2]), overwriteToken: renamed[2].overwriteToken };
+  const overwritten = await webCall('enableJsonImport', { ...renamedInput, selection: [replacement] });
+  assert.equal(overwritten.ok, true, overwritten.message);
+  assert.equal((await tables.get('connections').get('json-wiki')).url, url('new'));
+  const stale = await webCall('enableJsonImport', { ...renamedInput, selection: [replacement] });
+  assert.equal(stale.ok, false);
+  assert.equal((await webCall('importJson', repaired)).ok, false, 'the Web mutation requires the reviewed selection');
+
+  const oldFormat = draft({ legacy: { command: 'node', args: [42], enabled: false } });
+  assert.equal((await preview(oldFormat))[0].status, 'invalid');
+  const legacy = await agentImport.execute(oldFormat);
+  assert.equal(legacy.ok, true, legacy.message);
+  assert.equal(loader.entries.get('mcp-json-legacy').disabled, true);
+  assert.deepEqual(loader.entries.get('mcp-json-legacy').options.config.args, ['42']);
+});
+
+test('Web JSON import active HTTP test returns the localized redirect diagnostic without connection details', async (t) => {
+  const host = makePluginContext({ withWeb: true });
+  const { apply } = await import('../lib/index.js');
+  mockDiscoveryFetch(t, () => new Response(null, { status: 302 }));
+  await apply(host.ctx, baseConfig({ locale: 'en' }));
+  t.after(async () => { for (const dispose of [...host.disposers].reverse()) await dispose(); });
+
+  const input = { json: JSON.stringify({ mcpServers: { example: {
+    url: 'https://import.example.test/private-endpoint', headers: { 'X-Api-Key': 'fixture-only' },
+  } } }) };
+  const preview = await host.webCall('previewJsonImport', input);
+  assert.equal(preview.ok, true, preview.message);
+  const { id, token } = preview.detail.entries[0];
+  const result = await host.webCall('testJsonImport', { ...input, selection: { id, token } });
+  assert.deepEqual(result, {
+    ok: false,
+    message: 'The redirect target is not a valid URL',
+    detail: { kind: 'redirect', code: REDIRECT_ERROR_CODES.INVALID },
+  });
+});
+
+test('Web JSON import active HTTP and stdio tests leave no connections, snapshots or registered business tools', { timeout: 25_000 }, async (t) => {
+  const host = makePluginContext({ withWeb: true });
+  const dir = await mkdtemp(join(tmpdir(), 'mcp-import-probe-'));
+  const marker = join(dir, 'server.json');
+  const { apply } = await import('../lib/index.js');
+  let requests = 0;
+  mockDiscoveryFetch(t, (_request, url) => {
+    if (new URL(url).hostname !== 'import.example.test') return undefined;
+    requests++;
+    return new URL(url).pathname === '/fail' ? new Response('', { status: 503 })
+      : Response.json({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'import-test', version: '1' } } });
+  });
+  await apply(host.ctx, baseConfig());
+  t.after(async () => {
+    for (const dispose of [...host.disposers].reverse()) await dispose();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const initialTools = [...host.tools.defs.keys()];
+  const script = `
+    const fs = require('node:fs');
+    const lines = require('node:readline').createInterface({ input: process.stdin });
+    fs.writeFileSync(process.argv[2], JSON.stringify({ pid: process.pid, arg: process.argv[3] }));
+    lines.on('line', line => {
+      const message = JSON.parse(line);
+      const result = { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'local-test', version: '1' } };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+    });
+  `;
+  const fixture = join(dir, 'fixture server.cjs');
+  await writeFile(fixture, script);
+  const input = { json: JSON.stringify({ connections: [
+    { name: 'http', url: 'https://import.example.test/ready' },
+    { name: 'http-fail', url: 'https://import.example.test/fail' },
+    { name: 'stdio', command: process.execPath, args: [fixture, marker, 'Team notes'] },
+    { name: 'stdio-fail', command: join(dir, 'absent-server') },
+  ] }) };
+  const preview = await host.webCall('previewJsonImport', input);
+  assert.equal(preview.ok, true, preview.message);
+  assert.equal(requests, 0);
+  await assert.rejects(readFile(marker), { code: 'ENOENT' });
+  const results = [];
+  for (const { id, token } of preview.detail.entries) results.push(await host.webCall('testJsonImport', { ...input, selection: { id, token } }));
+  assert.deepEqual(results.map(result => result.ok), [true, false, true, false], JSON.stringify(results));
+  assert.equal(requests, 2);
+  const { pid, arg } = JSON.parse(await readFile(marker, 'utf8'));
+  assert.equal(arg, 'Team notes');
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal(host.loader.entries.size, 0);
+  assert.deepEqual([...host.tables.get('connections').entries()], []);
+  assert.deepEqual([...host.tables.get('connection_scopes').entries()], []);
+  assert.deepEqual([...host.tables.get('snapshots').entries()], []);
+  assert.deepEqual([...host.tools.defs.keys()], initialTools);
+});
+
 test('custom JSON and manual URL: pending OAuth, explicit authorize, restart and isolated resources', { timeout: 30000 }, async () => {
   const oauth = await createMockQccServer({ uniqueClientIds: true });
   const host = makePluginContext({ withWeb: true });
@@ -3432,7 +3619,11 @@ test('custom JSON and manual URL: pending OAuth, explicit authorize, restart and
   let restarted;
   try {
     await apply(host.ctx, baseConfig());
-    const imported = await host.webCall('importJson', { json: JSON.stringify({ mcpServers: { custom_company: { url: `${oauth.base}/mcp/company/stream` } } }), scope: 'project', workspaceId: 'workspace-1' });
+    const draft = { json: JSON.stringify({ mcpServers: { custom_company: { url: `${oauth.base}/mcp/company/stream` } } }), scope: 'project', workspaceId: 'workspace-1' };
+    const preview = await host.webCall('previewJsonImport', draft);
+    assert.equal(preview.ok, true, preview.message);
+    const { id, token } = preview.detail.entries[0];
+    const imported = await host.webCall('enableJsonImport', { ...draft, selection: [{ id, token }] });
     assert.equal(imported.ok, true, imported.message);
     assert.equal(oauth.state.registrationCount, 0, 'import must not register or open authorization');
     assert.equal(host.loader.entries.size, 0, 'pending drafts never mount Host tools');
