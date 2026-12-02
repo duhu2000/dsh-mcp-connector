@@ -1,0 +1,71 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { previewJsonEntries } from '../lib/connectors/json-import-preview.js';
+import { createTranslator } from '../lib/i18n/index.js';
+
+const options = { t: createTranslator('zh-CN') };
+const http = { url: 'https://example.test/mcp' };
+const stdio = { command: 'C:\\Program Files\\MCP Server\\server.exe' };
+const map = (size, value = 'value') => Object.fromEntries(Array.from({ length: size }, (_, id) => [`Key_${id}`, value]));
+const fixtures = {
+  mcpServers: (sample) => JSON.stringify({ mcpServers: { demo: sample, valid: http } }),
+  connections: (sample) => JSON.stringify({ connections: [{ name: 'demo', ...sample }, { name: 'valid', ...http }] }),
+};
+
+for (const [format, input] of Object.entries(fixtures)) {
+  test(`B05 ${format}: eight limits at N−1, N, and N+1`, () => {
+    const base = format === 'mcpServers' ? 'mcpServers.demo' : 'connections[0]';
+    for (const [field, limit, make] of [
+      ['args', 64, size => ({ ...stdio, args: Array(size).fill('abc') })],
+      ['args[0]', 512, size => ({ ...stdio, args: ['😀' + 'a'.repeat(size - 2)] })],
+      ['command', 512, size => ({ command: 'a'.repeat(size) })],
+      ['url', 2048, size => ({ url: 'https://example.test/'.padEnd(size, 'a') })],
+      ['env', 64, size => ({ ...stdio, env: map(size) })],
+      ['env.Key_0', 4096, size => ({ ...stdio, env: map(1, 'a'.repeat(size)) })],
+      ['headers', 64, size => ({ ...http, headers: map(size) })],
+      ['headers.Key_0', 4096, size => ({ ...http, headers: map(1, 'a'.repeat(size)) })],
+    ]) {
+      for (const size of [limit - 1, limit, limit + 1]) {
+        const [entry, valid] = previewJsonEntries(input(make(size)), options);
+        const label = `${field} @ ${size}`;
+        assert.ok(valid.record, label);
+        assert.equal(Boolean(entry.record), size <= limit, label);
+        assert.deepEqual(entry.issues.map(issue => issue.path), size > limit ? [`${base}.${field}`] : [], label);
+      }
+    }
+  });
+
+  test(`B05 ${format}: reserved positions, types, and command and argument fidelity`, () => {
+    const base = format === 'mcpServers' ? 'mcpServers.demo' : 'connections[0]';
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const nested = JSON.parse(`{"${key}":"SYNTHETIC_VALUE"}`);
+      for (const [location, entry] of [
+        [`env.${key}`, { ...stdio, env: nested }],
+        [`headers.${key}`, { ...http, headers: nested }],
+        [`custom.detail[0].${key}`, { ...http, custom: { detail: [nested] } }],
+      ]) {
+        const [invalid, valid] = previewJsonEntries(input(entry), options);
+        assert.deepEqual(invalid.issues.map(issue => issue.path), [`${base}.${location}`]);
+        assert.doesNotMatch(JSON.stringify(invalid.issues), /SYNTHETIC_VALUE/);
+        assert.equal(invalid.record, undefined);
+        assert.ok(valid.record);
+      }
+    }
+    assert.equal(previewJsonEntries(input({ ...stdio, args: 'abc' }), options)[0].issues[0].path, `${base}.args`);
+    assert.equal(previewJsonEntries(input({ ...stdio, args: ['keep', 42] }), options)[0].issues[0].path, `${base}.args[1]`);
+    const args = ['--workspace', 'Team notes', '', ' keep spaces '];
+    const [entry] = previewJsonEntries(input({ ...stdio, args }), options);
+    assert.equal(entry.record.command, stdio.command);
+    assert.deepEqual(entry.record.args, args);
+  });
+}
+
+test('B05 enforces the accepted httpHeaders alias before bearer extraction', () => {
+  const input = fixtures.mcpServers;
+  const auth = size => ({ ...http, httpHeaders: { Authorization: 'Bearer '.padEnd(size, 'x') } });
+  assert.ok(previewJsonEntries(input(auth(4096)), options)[0].record.auth.bearerToken);
+  assert.deepEqual(previewJsonEntries(input(auth(4097)), options)[0].issues.map(issue => issue.path), ['mcpServers.demo.httpHeaders.Authorization']);
+  const malformed = previewJsonEntries(input({ ...http, url: 'secret invalid URL' }), options)[0];
+  assert.equal(malformed.issues[0].path, 'mcpServers.demo.url');
+  assert.doesNotMatch(malformed.issues[0].message, /secret/);
+});

@@ -629,7 +629,7 @@ test('连接、配置、导入或 URL 安装成功后显示克制的社区入口
   assert.match(connectSource, /if \(r\.ok\) \{\s*markCommunityCtaEligible\(\);/);
   assert.equal((configureSource.match(/call\('configure'/g) || []).length, 2, '市场配置和自定义配置都必须受测');
   assert.equal((configureSource.match(/markCommunityCtaEligible\(\);/g) || []).length, 2, '两种配置成功后都应显示 CTA');
-  assert.match(importSource, /call\('importJson'[\s\S]*?if \(!r\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
+  assert.match(importSource, /call\('enableJsonImport'[\s\S]*?if \(!result\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.match(installFromUrlSource, /call\('installFromUrl'[\s\S]*?if \(!r\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.doesNotMatch(uiSource, /openModal\([^\n]*连接顺利/);
 });
