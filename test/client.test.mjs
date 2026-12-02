@@ -2071,6 +2071,8 @@ test('Desktop opens with an automatic version check and recovers from either fir
   for (const desktopPlatform of ['win32', 'darwin']) await verifyOpenAndRetry({ desktopPlatform });
 });
 
+const desktopUpdateHint = '进入插件页后，点右上角的『更新到…』。如果暂时没看到，请稍候。';
+
 test('Desktop sidebar keeps a usable update link while rechecking and follows the new npm result', async () => {
   for (const desktopPlatform of ['win32', 'darwin']) {
     let respond;
@@ -2085,12 +2087,14 @@ test('Desktop sidebar keeps a usable update link while rechecking and follows th
     const hasText = text => ui.nodes().some(node => node.props?.children === text);
     const button = () => ui.button('去插件页更新');
     assert.ok(hasText('正在检查更新…'));
+    assert.equal(hasText(desktopUpdateHint), false);
     respond({});
     await ui.settle();
     for (const target of ['0.2.25', '0.2.26']) {
       await ui.remountSidebar();
       assert.ok(hasText('v0.2.24 → v0.2.25'));
       assert.ok(button() && !button().props.disabled);
+      assert.ok(hasText(desktopUpdateHint));
       assert.equal(hasText('正在检查更新…'), false);
       await button().props.onClick();
       respond({ latestVersion: target });
@@ -2109,6 +2113,7 @@ test('Desktop sidebar keeps a usable update link while rechecking and follows th
     respond({ latestVersion: '0.2.24', updateAvailable: false });
     await ui.settle();
     assert.equal(button(), undefined);
+    assert.equal(hasText(desktopUpdateHint), false);
     await ui.remountSidebar();
     assert.equal(button(), undefined);
     assert.equal(hasText('正在检查更新…'), false);
@@ -2195,6 +2200,10 @@ test('Windows and macOS desktop update opens the installed bundle in its native 
       pluginNavigation: { openBundle(...args) { calls.push(args); } },
     });
     assert.ok(ui.button(go));
+    const hint = ui.nodes().find(node => node.props?.id === ui.button(go).props['aria-describedby']);
+    assert.equal(hint?.props.children, locale === 'en'
+      ? 'On the plugin page, select “Update to…” in the upper right. If you don’t see it yet, wait a moment.'
+      : desktopUpdateHint);
     assert.equal(ui.button(more), undefined);
     assert.ok(ui.nodes().some(node => node.props?.children === 'v0.2.24 → v0.2.25'));
     assert.equal(ui.button('检查更新'), undefined);
@@ -2220,6 +2229,7 @@ test('desktop navigation failure leaves the official path accessible and manual 
     if (typeof pluginNavigation?.openBundle === 'function') await ui.button('去插件页更新').props.onClick();
     await ui.settle();
     assert.equal(ui.button('去插件页更新'), undefined);
+    assert.equal(ui.nodes().some(node => node.props?.children === desktopUpdateHint), false);
     assert.deepEqual(ui.closed, []);
     assert.deepEqual(ui.opened, []);
     assert.ok(ui.nodes().some((node) => typeof node.props?.children === 'string'
@@ -2268,6 +2278,7 @@ test('a desktop-named profile, host navigation, or OS marker alone does not chan
       pluginNavigation: { openBundle() { assert.fail('Web must keep its original update flow'); } },
     });
     assert.equal(ui.button('去插件页更新'), undefined);
+    assert.equal(ui.nodes().some(node => node.props?.children === desktopUpdateHint), false);
     assert.equal(ui.button('其他更新方式'), undefined);
     assert.ok(ui.button(desktopBridge ? '复制升级命令' : '查看升级方式'));
   }
