@@ -1509,6 +1509,7 @@
   let viewStateLoading = false;
   let pendingViewScroll = null;
   let relocalizeView = null;
+  let renderedMarket = null;
 
   function normalizeViewState(value) {
     const text = (s) => typeof s === 'string' ? s.slice(0, 500) : '';
@@ -2659,45 +2660,86 @@
       || `<div class="empty">${t('没有匹配当前搜索条件的连接器')}</div>`;
   }
 
-  async function loadMarket({ checkHealth = true, preserveScroll = false } = {}) {
+  async function loadMarket({ checkHealth = true, background = false, preserveScroll = background } = {}) {
+    const keepMarket = background && renderedMarket?.workspace === viewStateKey()
+      && renderedMarket.relocalize === relocalizeView;
     const render = beginViewRender();
-    try {
     const previousScrollTop = preserveScroll ? main.scrollTop : 0;
     syncMarketNav();
-    main.innerHTML = `<div class="empty">${t('加载中…')}</div>`;
-    const [r, status] = await Promise.all([call('catalog', workspaceParams()), call('status', workspaceParams())]);
-    if (!isViewRenderCurrent(render)) return;
-    if (status.ok) {
-      updateAvailableWorkspaces(status.detail?.scope?.workspaces);
-      setTabCount('installed', (status.detail?.items ?? []).length);
+    if (keepMarket) {
+      relocalizeView = renderedMarket.relocalize;
+      viewStateLoading = false;
+    } else {
+      main.innerHTML = `<div class="empty">${t('加载中…')}</div>`;
     }
-    const items = r.detail?.items ?? [];
-    relocalizeView = () => {
-    if (!r.ok) { main.innerHTML = `<div class="empty">${esc(r.message)}</div>`; return; }
-    setTabCount('market', items.length);
-    if (!items.length) { main.innerHTML = `<div class="empty">${t('暂无已上架的连接器')}</div>`; return; }
-    marketItems = {};
-    items.forEach((d) => { marketItems[d.id] = d; });
-    const filtered = marketCategory === 'recommended'
-      ? recommendedConnectors(items).filter(matchesMarketFilters)
-      : items.filter(matchesMarketFilters);
-    const resultHtml = !marketCategory
-      ? groupedMarketHtml(items)
-      : filtered.length > 0
-        ? `<div class="grid">${filtered.map(cardHtml).join('')}</div>`
-        : `<div class="empty">${t('没有匹配当前筛选条件的连接器')}</div>`;
-    const firstUseBanner = status.ok && (status.detail?.items ?? []).length === 0 && !marketCategory && !searchQuery ? firstUseBannerHtml() : '';
-    main.innerHTML = `${firstUseBanner}${resultHtml}`;
-    };
-    relocalizeView();
-    if (preserveScroll) main.scrollTop = previousScrollTop;
-    if (r.ok && checkHealth && !initialHealthCheckStarted && items.some((item) => item.connected?.length > 0)) {
+
+    const params = workspaceParams();
+    const catalogRequest = call('catalog', params);
+    let noInstalledConnections = false;
+    let canShowFirstUse = false;
+    const statusRequest = call('status', params).then((status) => {
+      if (!isViewRenderCurrent(render) || !status.ok) return;
+      updateAvailableWorkspaces(status.detail?.scope?.workspaces);
+      const installedCount = (status.detail?.items ?? []).length;
+      setTabCount('installed', installedCount);
+      noInstalledConnections = installedCount === 0;
+      if (noInstalledConnections && canShowFirstUse) {
+        main.insertAdjacentHTML('afterbegin', firstUseBannerHtml());
+      }
+    });
+
+    let items;
+    try {
+      const catalog = await catalogRequest;
+      if (!isViewRenderCurrent(render)) return;
+      if (!catalog.ok) {
+        if (keepMarket) {
+          showToast(catalog.message, false);
+        } else {
+          relocalizeView = () => { main.innerHTML = `<div class="empty">${esc(catalog.message)}</div>`; };
+          relocalizeView();
+          if (preserveScroll) main.scrollTop = previousScrollTop;
+        }
+        return;
+      }
+
+      items = catalog.detail?.items ?? [];
+      canShowFirstUse = items.length > 0 && !marketCategory && !searchQuery;
+      relocalizeView = () => {
+        setTabCount('market', items.length);
+        if (!items.length) {
+          main.innerHTML = `<div class="empty">${t('暂无已上架的连接器')}</div>`;
+          return;
+        }
+        marketItems = {};
+        items.forEach((d) => { marketItems[d.id] = d; });
+        const filtered = marketCategory === 'recommended'
+          ? recommendedConnectors(items).filter(matchesMarketFilters)
+          : items.filter(matchesMarketFilters);
+        const resultHtml = !marketCategory
+          ? groupedMarketHtml(items)
+          : filtered.length > 0
+            ? `<div class="grid">${filtered.map(cardHtml).join('')}</div>`
+            : `<div class="empty">${t('没有匹配当前筛选条件的连接器')}</div>`;
+        const firstUseBanner = noInstalledConnections && canShowFirstUse ? firstUseBannerHtml() : '';
+        main.innerHTML = `${firstUseBanner}${resultHtml}`;
+      };
+      const scrollTop = keepMarket ? main.scrollTop : previousScrollTop;
+      relocalizeView();
+      renderedMarket = { workspace: render.workspace, relocalize: relocalizeView };
+      if (preserveScroll) main.scrollTop = scrollTop;
+    } finally {
+      finishViewRender(render);
+      // The catalog is ready to use while the status request finishes.
+      await statusRequest;
+    }
+    if (isViewRenderCurrent(render) && checkHealth && !initialHealthCheckStarted
+        && items.some((item) => item.connected?.length > 0)) {
       initialHealthCheckStarted = true;
       call('healthCheck', {}).then(() => {
-        if (view === 'market') loadMarket({ checkHealth: false, preserveScroll: true });
+        if (view === 'market') loadMarket({ checkHealth: false, background: true });
       });
     }
-    } finally { finishViewRender(render); }
   }
 
   function connectionLabels(d) {
@@ -4177,6 +4219,7 @@
     if (e.key === 'Escape' && $('#detail-overlay').classList.contains('active')) closeDetail();
   });
   let statusEventSource = null;
+  let statusResumeTimer = null;
   let statusRefreshTimer = null;
   let statusRefreshRunning = false;
   let statusRefreshPending = false;
@@ -4219,13 +4262,15 @@
     if (statusRefreshRunning) return;
     clearTimeout(statusRefreshTimer);
     statusRefreshTimer = setTimeout(async () => {
-      statusRefreshRunning = true;
+      statusRefreshTimer = null;
       statusRefreshPending = false;
+      if (document.hidden) return;
+      statusRefreshRunning = true;
       try {
         if (view === 'tools') await loadToolExplorer();
-        else if (view === 'market') await loadMarket({ checkHealth: false, preserveScroll: true });
+        else if (view === 'market') await loadMarket({ checkHealth: false, background: true });
         else await loadInstalled({ preserveScroll: true });
-        await refreshOpenToolDetail();
+        if (!document.hidden) await refreshOpenToolDetail();
       } finally {
         statusRefreshRunning = false;
         if (statusRefreshPending) scheduleStatusRefresh();
@@ -4233,12 +4278,27 @@
     }, 150);
   }
 
-  function connectStatusEvents() {
-    if (typeof EventSource !== 'function' || statusEventSource) return;
+  function connectStatusEvents({ refreshOnResume = false } = {}) {
+    if (document.hidden || statusEventSource) return;
+    if (typeof EventSource !== 'function') {
+      if (refreshOnResume) scheduleStatusRefresh();
+      return;
+    }
     const source = new EventSource('/mcp-connector/events');
     statusEventSource = source;
-    source.addEventListener('ready', scheduleStatusRefresh);
+    if (refreshOnResume) {
+      clearTimeout(statusResumeTimer);
+      // Wait for the subscription before syncing, with a fallback if it stalls.
+      statusResumeTimer = setTimeout(scheduleStatusRefresh, 1000);
+    }
+    source.addEventListener('ready', () => {
+      if (statusEventSource !== source) return;
+      clearTimeout(statusResumeTimer);
+      statusResumeTimer = null;
+      scheduleStatusRefresh();
+    });
     source.addEventListener('status', (event) => {
+      if (statusEventSource !== source) return;
       try {
         const payload = JSON.parse(event.data);
         if (['connections', 'catalog', 'status', 'tools', 'governance', 'scope'].includes(payload.type)) scheduleStatusRefresh();
@@ -4249,18 +4309,27 @@
     });
   }
 
+  function pauseStatusEvents() {
+    statusEventSource?.close();
+    statusEventSource = null;
+    clearTimeout(statusResumeTimer);
+    clearTimeout(statusRefreshTimer);
+    statusResumeTimer = null;
+    statusRefreshTimer = null;
+    statusRefreshPending = false;
+  }
+
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      connectStatusEvents();
-      scheduleStatusRefresh();
-    }
+    if (document.hidden) pauseStatusEvents();
+    else connectStatusEvents({ refreshOnResume: true });
   });
   window.addEventListener('pagehide', () => {
     saveViewState();
     notifyDetailState(false);
-    clearTimeout(statusRefreshTimer);
-    statusEventSource?.close();
-    statusEventSource = null;
+    pauseStatusEvents();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) connectStatusEvents({ refreshOnResume: true });
   });
 
   function refresh() { return view === 'tools' ? loadToolExplorer() : view === 'market' ? loadMarket() : loadInstalled(); }

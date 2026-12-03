@@ -111,6 +111,7 @@ test('rapid Host switches preserve loaded list scroll without requests or loadin
       rowHtml: () => `<div class="row">${p.context.t.locale}</div>`, communityCtaHtml: () => '',
       firstUseBannerHtml: () => '', installedEmptyHtml: () => '', esc: String,
       viewStateKey: () => view, saveViewState() {}, viewRenderSequence: 0, viewStateLoading: false,
+      renderedMarket: null,
       call: async method => { calls.push(method); return { ok: true, detail: { items: [{ id: 'fixture' }] } }; },
       main: {
         get scrollTop() { return scrollTop; }, set scrollTop(value) { scrollTop = value; },
@@ -132,11 +133,12 @@ test('rapid Host switches preserve loaded list scroll without requests or loadin
     }
     let complete;
     p.context.call = method => { calls.push(method); return new Promise(resolve => { (complete ??= []).push(resolve); }); };
-    const loading = p.run(view === 'market' ? 'loadMarket({ checkHealth: false, preserveScroll: true })' : 'loadInstalled({ preserveScroll: true })');
-    assert.equal(p.context.main.scrollTop, 0, 'ordinary refresh simulates browser clamping');
+    const loading = p.run(view === 'market' ? 'loadMarket({ checkHealth: false, background: true })' : 'loadInstalled({ preserveScroll: true })');
+    assert.equal(p.context.main.scrollTop, view === 'market' ? 600 : 0);
     const pendingCalls = calls.length;
     p.receive('en'); p.flush(); p.receive('zh-CN'); p.flush(); p.receive('en'); p.flush();
     assert.equal(calls.length, pendingCalls, 'in-flight refresh must not be superseded by locale');
+    if (view === 'market') assert.match(content, /en/, 'retained cards follow the Host language while refreshing');
     complete.forEach(resolve => resolve({ ok: true, detail: { items: [{ id: 'fixture' }] } }));
     await loading;
     assert.equal(p.context.main.scrollTop, 600);

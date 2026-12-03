@@ -200,7 +200,7 @@ test('工具页面排序与缓存搜索一致，精确工具名优先并支持�
 });
 
 test('实时详情采用只读缓存、重连补同步与请求合并，已安装连接有工具入口', () => {
-  assert.match(uiSource, /source.addEventListener\('ready', scheduleStatusRefresh\)/);
+  assert.match(uiSource, /source\.addEventListener\('ready',/);
   assert.match(uiSource, /cachedOnly: true/);
   assert.match(uiSource, /if \(statusRefreshRunning\) return/);
   assert.match(uiSource, /showConnectionTools\(\$\{keyJs\}\)/);
@@ -549,7 +549,6 @@ test('新用户在无连接时看到推荐入口与首次使用引导', () => {
   assert.match(uiSource, /function installedEmptyHtml\(\)/);
   assert.match(uiSource, /data-first-use-action="recommended"/);
   assert.match(uiSource, /data-first-use-action="guide"/);
-  assert.match(uiSource, /status\.ok && \(status\.detail\?\.items \?\? \[\]\)\.length === 0 && !marketCategory && !searchQuery \? firstUseBannerHtml\(\) : ''/);
   assert.match(uiSource, /先从推荐连接器开始，查看详情并按服务商要求完成授权/);
   assert.match(uiSource, /先选择一个推荐连接器，完成授权后即可在会话中发现并使用工具/);
   assert.match(uiSource, /function showRecommendedMarket\(\)/);
