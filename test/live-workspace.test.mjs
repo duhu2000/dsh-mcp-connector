@@ -13,12 +13,16 @@ function makeHarness() {
   const listeners = new Map();
   const guards = new Set();
   const agents = [];
+  const currentDirectories = new WeakMap();
   const workspaces = [
     { id: 'ws-a', title: 'Workspace A', path: PATH_A, sessionIds: ['sess-1'] },
     { id: 'ws-b', title: 'Workspace B', path: PATH_B, sessionIds: [] },
   ];
   const toolNames = ['mcp__alpha__ping', 'mcp__beta__ping'];
   const ctx = {
+    get(name) {
+      if (name === 'workingDirectory') return { get: (session) => currentDirectories.get(session) };
+    },
     on(event, fn) {
       if (!listeners.has(event)) listeners.set(event, new Set());
       listeners.get(event).add(fn);
@@ -72,7 +76,11 @@ function makeHarness() {
       sessionDenied: () => new Set([...sessionLayers].flatMap((l) => [...l])),
     };
   }
-  return { ctx, agentCtx, emit, workspaces, guards, makeAgent };
+  function move(agent, cwd) {
+    currentDirectories.set(agent.session, cwd);
+    emit('session/event', agent.session, { type: 'working-directory/change', data: { cwd } });
+  }
+  return { ctx, agentCtx, move, workspaces, guards, makeAgent };
 }
 
 test('working-directory/change overrides creation sessionIds and refreshes scopes + injection', () => {
@@ -121,7 +129,7 @@ test('working-directory/change overrides creation sessionIds and refreshes scope
   // Switch working directory to Workspace B: creation-time sessionIds still says ws-a,
   // but live cwd must override it to ws-b and re-compute scope restrictions immediately.
   handle.setRestrictMode('scope');
-  host.emit('session/event', handle.agent.session, { type: 'working-directory/change', data: { cwd: PATH_B } });
+  host.move(handle.agent, PATH_B);
   assert.equal(workspaceIdForAgent(handle.agent), 'ws-b');
   assert.deepEqual([...handle.scopeDenied()], ['mcp__alpha__ping']);
 
@@ -134,7 +142,7 @@ test('working-directory/change overrides creation sessionIds and refreshes scope
   assert.ok(blockedReason, 'tools.guard must reject previous workspace tool after cd');
 
   // Moving to an unregistered directory fails closed (undefined), never falling back to ws-a.
-  host.emit('session/event', handle.agent.session, { type: 'working-directory/change', data: { cwd: PATH_UNREGISTERED } });
+  host.move(handle.agent, PATH_UNREGISTERED);
   assert.equal(workspaceIdForAgent(handle.agent), undefined);
   assert.deepEqual([...handle.scopeDenied()].sort(), ['mcp__alpha__ping', 'mcp__beta__ping']);
 
@@ -143,9 +151,9 @@ test('working-directory/change overrides creation sessionIds and refreshes scope
   hostInjection.dispose();
 });
 
-test('falls back to creation-time sessionIds / header.cwd when live cwd has not diverged', () => {
+test('falls back to creation-time sessionIds / header.cwd without a directory service', () => {
   const host = makeHarness();
-  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const tracker = createLiveWorkspaceTracker({});
   const { agent } = host.makeAgent('sess-1', PATH_A);
 
   assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces }), 'ws-a');
