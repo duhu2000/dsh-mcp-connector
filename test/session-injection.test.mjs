@@ -397,3 +397,83 @@ test('窗口内用最新 revision 重新激活，刷新后新激活仍有效（#
   assert.equal(guard({ name: read, agent }), undefined);
   controller.dispose();
 });
+
+test('status.connections 与纯只读 catalog() 按可见性/启用状态过滤，排除拒绝工具并正确归属重名后缀 (#320)', () => {
+  const crmRead = 'mcp__crm__read';
+  const crmBlocked = 'mcp__crm__drop';
+  const crmV2Read = 'mcp__crm__v2__read';
+  const crmUnderscore = 'mcp__crm_admin__read';
+  const alwaysTool = 'mcp__always__ping';
+  const disabledTool = 'mcp__off__ping';
+  const otherWsTool = 'mcp__ws2__ping';
+  let names = [crmRead, crmBlocked, crmV2Read, crmUnderscore, alwaysTool, disabledTool, otherWsTool];
+  let failNames = false;
+  let clock = 1_000;
+  let agentRestrictionsCleared = 0;
+
+  const ctx = {
+    tools: {
+      definitions() {
+        if (failNames) throw new Error('registry unavailable');
+        return names.map((name) => ({ name }));
+      },
+      guard() { return () => {}; },
+      restrict() { return () => { agentRestrictionsCleared += 1; }; },
+    },
+  };
+  const agent = {
+    id: 'agent-ws1',
+    workspaceId: 'ws-1',
+    ctx: { tools: { restrict() { return () => {}; } } },
+  };
+  const records = [
+    { key: 'crm', name: 'CRM Core', serverName: 'crm', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Customer records' },
+    { key: 'crm-v2', name: 'CRM V2', serverName: 'crm__v2', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Next-gen CRM' },
+    { key: 'crm-admin', name: 'CRM Admin', serverName: 'crm_admin', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Admin tools' },
+    { key: 'always', name: 'Always On', serverName: 'always', enabled: true, injectionMode: 'always', workspace: 'ws-1', summary: 'Always visible' },
+    { key: 'off', name: 'Disabled', serverName: 'off', enabled: false, injectionMode: 'session', workspace: 'ws-1', summary: 'Disabled conn' },
+    { key: 'ws2', name: 'Other Workspace', serverName: 'ws2', enabled: true, injectionMode: 'session', workspace: 'ws-2', summary: 'Scoped elsewhere' },
+  ];
+
+  const controller = createSessionToolInjectionController(ctx, {
+    getRecords: () => records,
+    workspaceIdForAgent: (a) => a.workspaceId,
+    isRecordVisible: (record, target) => record.workspace === target.workspaceId,
+    isToolAllowed: (name) => name !== crmBlocked,
+    describeRecord: (record) => record.summary,
+    now: () => clock,
+  });
+
+  controller.mountAgents({ agents: { list: () => [agent] }, on: () => () => {} });
+  assert.deepEqual(controller.catalog(null), []);
+  assert.deepEqual(controller.catalog(undefined), []);
+
+  const expected = [
+    { key: 'crm', name: 'CRM Core', description: 'Customer records', toolCount: 1 },
+    { key: 'crm-v2', name: 'CRM V2', description: 'Next-gen CRM', toolCount: 1 },
+    { key: 'crm-admin', name: 'CRM Admin', description: 'Admin tools', toolCount: 1 },
+  ];
+  assert.deepEqual(controller.catalog(agent), expected);
+  assert.deepEqual(controller.status(agent).connections, expected);
+
+  // 即使存在已过期激活，只读 catalog() 也不能清理激活、递增 revision 或抛出异常。
+  const preview = controller.previewActivation(agent, { connectionKey: 'crm', publicNames: [crmRead], ttlMinutes: 1 });
+  controller.activate(agent, { connectionKey: 'crm', publicNames: [crmRead], ttlMinutes: 1, expectedRevision: preview.baseRevision, confirmed: true });
+  clock += 61_000;
+  assert.deepEqual(controller.catalog(agent), expected);
+
+  // Host 工具名读取失败时，catalog() 平滑降级且 toolCount 为 null；status() 保持报错语义。
+  failNames = true;
+  assert.deepEqual(controller.catalog(agent), [
+    { key: 'crm', name: 'CRM Core', description: 'Customer records', toolCount: null },
+    { key: 'crm-v2', name: 'CRM V2', description: 'Next-gen CRM', toolCount: null },
+    { key: 'crm-admin', name: 'CRM Admin', description: 'Admin tools', toolCount: null },
+  ]);
+  assert.throws(() => controller.status(agent), /Host 工具名称读取失败/);
+
+  failNames = false;
+  // 显式 status() 仍执行过期回收并推进 revision。
+  assert.equal(controller.status(agent).revision, 2);
+  controller.dispose();
+  assert.equal(agentRestrictionsCleared, 0);
+});

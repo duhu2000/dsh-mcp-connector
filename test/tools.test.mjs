@@ -395,3 +395,56 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(done, /不要再次 search/);
   assert.match(done, /revision=8/);
 });
+
+test('mcp_connector_status 与 session_tools render 展示连接描述与会话目录 (#320)', () => {
+  const { tools } = captureTools();
+  const statusTool = tools.get('mcp_connector_status');
+  const statusText = statusTool.output.render({}, {
+    ok: true,
+    message: 'status',
+    detail: {
+      items: [
+        {
+          key: 'crm', name: 'CRM', serverName: 'crm', kind: 'http', authMode: 'none', transport: 'http',
+          enabled: true, connectionState: 'healthy', injectionMode: 'session', url: 'https://crm.example/mcp',
+          description: 'Query customer orders',
+        },
+        {
+          key: 'bare', name: 'Bare', serverName: 'bare', kind: 'http', authMode: 'none', transport: 'http',
+          enabled: true, connectionState: 'healthy', injectionMode: 'always', url: 'https://bare.example/mcp',
+          description: '',
+        },
+      ],
+    },
+  })[0].text;
+  assert.match(statusText, /Query customer orders/);
+
+  const sessionTool = tools.get('mcp_connector_session_tools');
+  const sessionStatusText = sessionTool.output.render({ action: 'status' }, {
+    ok: true,
+    message: 'session status',
+    detail: {
+      revision: 0,
+      connections: [
+        { key: 'crm', name: 'CRM', description: 'Query customer orders', toolCount: 3 },
+        { key: 'nodup', name: 'EmptyDesc', description: '', toolCount: 1 },
+      ],
+      active: [],
+    },
+  })[0].text;
+  assert.match(sessionStatusText, /- \[crm\] CRM: Query customer orders \(3 tools\)/);
+  assert.match(sessionStatusText, /- \[nodup\] EmptyDesc \(1 tools\)/);
+
+  const searchText = sessionTool.output.render({ action: 'search' }, {
+    ok: true,
+    message: 'found',
+    detail: {
+      items: [],
+      session: {
+        connections: [{ key: 'crm', name: 'CRM', description: 'Query customer orders', toolCount: 3 }],
+        active: [],
+      },
+    },
+  })[0].text;
+  assert.match(searchText, /- \[crm\] CRM: Query customer orders \(3 tools\)/);
+});
