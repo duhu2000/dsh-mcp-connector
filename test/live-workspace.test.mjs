@@ -91,7 +91,7 @@ function makeHarness() {
     currentDirectories.set(agent.session, cwd);
     emit('session/event', agent.session, { type: 'working-directory/change', data: { cwd } });
   }
-  return { ctx, agentCtx, move, workspaces, guards, makeAgent };
+  return { ctx, agentCtx, emit, move, workspaces, guards, makeAgent };
 }
 
 test('working-directory/change overrides creation sessionIds and refreshes scopes + injection', () => {
@@ -174,6 +174,32 @@ test('falls back to creation-time sessionIds / header.cwd without a directory se
   assert.equal(tracker.resolveWorkspaceId(nested.agent, { workspaces: host.workspaces }), 'ws-b');
 
   tracker.dispose();
+});
+
+test('directory changes fail closed without a live directory and disposal clears tracking', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const first = host.makeAgent().agent;
+  const other = host.makeAgent('other').agent;
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  assert.equal(workspace(first), 'ws-a');
+  host.move(first, PATH_A);
+  host.workspaces[0].sessionIds = [];
+  host.workspaces[1].sessionIds = ['sess-1'];
+  assert.equal(workspace(first), 'ws-a');
+  host.workspaces[0].sessionIds = ['sess-1'];
+  host.workspaces[1].sessionIds = [];
+  host.move(first, '');
+  assert.equal(workspace(first), undefined);
+  assert.equal(workspace(other), 'ws-a');
+  host.ctx.get = () => undefined;
+  assert.equal(workspace(first), undefined);
+  host.emit('session/disposed', first.session);
+  assert.equal(workspace(first), 'ws-a');
+  host.emit('session/event', first.session, { type: 'workspace-root/change' });
+  assert.equal(workspace(first), undefined);
+  tracker.dispose();
+  assert.equal(workspace(first), 'ws-a');
 });
 
 test('interleaved session directory changes remain isolated', () => {
