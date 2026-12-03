@@ -759,6 +759,21 @@
 "查看首次使用步骤": "View getting-started steps",
 "还没有连接任何 MCP": "No MCP connections yet",
 "先选择一个推荐连接器，完成授权后即可在会话中发现并使用工具。": "Choose a recommended connector first. After authorization, its tools can be discovered and used in your sessions.",
+  "已收到授权结果": "Authorization response received",
+  "已复制": "Copied",
+  "{count} 项服务已连接，可在会话中使用。": "{count} services are connected and available in chat.",
+  "企查查·企业工商已连接": "Qichacha company data is connected",
+  "历史存档暂不可用": "Historical records are unavailable",
+  "历史存档需要企业实名认证。请核对当前授权账号，其他已连接服务可继续使用。": "Historical records require enterprise identity verification. Check the authorized account. Other connected services remain available.",
+  "查看认证说明": "View verification guide",
+  "重新检查历史存档": "Recheck historical records",
+  "正在检查历史存档…": "Checking historical records…",
+  "本次检查仍未取得历史存档权限，其他已连接服务可继续使用。": "Historical records are still unavailable. You can keep using the other connected services.",
+  "正在取消…": "Cancelling…",
+  "正在准备连接…": "Preparing connection…",
+  "等待浏览器返回授权结果。如果已在企查查完成授权，请回到刚才的浏览器页面，选择「返回连接器」。": "Waiting for the browser. If you authorized on Qichacha, go back to that page and select Return to connector.",
+  "已收到授权结果，正在验证凭据。": "Authorization received. Verifying credentials.",
+  "正在加载工商工具。": "Loading company data tools.",
 "连接流程已完成": "Connection setup completed",
 "下一步确认工具发现结果，再选择一个示例 Prompt。实际业务成功以工具真实返回为准。": "Next, confirm tool discovery and choose an example prompt. Actual business success requires a real tool result.",
 "检查已发现工具": "Check discovered tools",
@@ -1866,8 +1881,103 @@
     await window.__mcp.showDetail(connectorId);
   }
 
+  let qccAttempt = null;
+  let qccServices = null;
+
+  function qccResultHtml() {
+    if (!qccServices) return '';
+    const summary = t('{count} 项服务已连接，可在会话中使用。', { count: qccServices.count });
+    const unavailable = qccServices.history !== 'available';
+    return `<div class="form-note"><strong>${t('企查查·企业工商已连接')}</strong><p>${esc(summary)}</p></div>${unavailable ? `<div class="form-note"><strong>${t('历史存档暂不可用')}</strong>
+      <p>${t('历史存档需要企业实名认证。请核对当前授权账号，其他已连接服务可继续使用。')}</p>
+      <a href="https://agent.qcc.com/guide" target="_blank" rel="noopener noreferrer">${t('查看认证说明')}</a>
+      <button type="button" class="btn ghost" onclick="window.__mcp.recheckHistory(this)">${t('重新检查历史存档')}</button>
+      <p role="status" id="qcc-recheck-status"></p></div>` : ''}`;
+  }
+
+  function qccFormVisible() {
+    return $('#modalMask').classList.contains('show') && $('#scope-connector-id')?.value === 'qcc-company';
+  }
+
+  function renderQccAttempt(attempt) {
+    if (!qccFormVisible()) return;
+    const { stage, result } = attempt;
+    const finished = Boolean(result);
+    const form = $('#modal');
+    const actions = form.querySelector('.m-actions');
+    const cancel = actions.querySelector('.ghost');
+    const submit = actions.querySelector('.btn:not(.ghost)');
+    if (!finished && !submit.disabled) setModalBusy(true, t('正在连接…'));
+    if (finished) setModalBusy(false);
+    cancel.disabled = !finished && (!attempt.id || stage === 'loading' || attempt.cancelling);
+    cancel.onclick = finished ? closeModal : () => window.__mcp.cancelQccWait();
+    cancel.textContent = t(result?.detail?.kind === 'cancelled' ? '关闭' : '取消');
+    if (finished) submit.textContent = t('重新连接');
+    $('#modal-error')?.classList.remove('show');
+    const note = $('#qcc-progress');
+    note.hidden = false;
+    note.textContent = finished ? result.message : attempt.cancelling ? t('正在取消…') : ({
+      preparing: t('正在准备连接…'),
+      waiting: t('等待浏览器返回授权结果。如果已在企查查完成授权，请回到刚才的浏览器页面，选择「返回连接器」。'),
+      received: t('已收到授权结果，正在验证凭据。'),
+      loading: t('正在加载工商工具。'),
+    })[stage];
+    if (finished && result.detail?.kind !== 'cancelled') {
+      note.hidden = true;
+      showModalError(result.message);
+    }
+  }
+
+  async function connectQcc(scopeParams) {
+    if (qccAttempt && !qccAttempt.result) return;
+    const attempt = { stage: 'preparing', scopeParams };
+    qccAttempt = attempt;
+    $('#modal-error')?.classList.remove('show');
+    renderQccAttempt(attempt);
+    const start = await call('startQccConnection', scopeParams);
+    if (!start.ok) attempt.result = start;
+    else attempt.id = start.detail.id;
+    while (!attempt.result) {
+      const status = await call('qccConnectionStatus', { id: attempt.id });
+      if (!status.ok) {
+        if (status.detail?.kind === 'attempt-missing') attempt.result = status;
+        else {
+          if (qccFormVisible()) showModalError(status.message);
+          await new Promise(resolve => setTimeout(resolve, 2000));
+          continue;
+        }
+      } else Object.assign(attempt, status.detail);
+      if (!attempt.result) {
+        renderQccAttempt(attempt);
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
+    const { result } = attempt;
+    const visible = qccFormVisible();
+    if (result.detail?.legacyConflict && visible) {
+      qccAttempt = null;
+      showLegacyDisableGuide({ conflicts: [result.detail.legacyConflict] });
+      return;
+    }
+    if (!result.ok) {
+      if (visible) renderQccAttempt(attempt);
+      else showToast(result.message, false);
+      return;
+    }
+    qccAttempt = null;
+    qccServices = result.detail?.qccServices;
+    markCommunityCtaEligible();
+    recordLocalConversion('connectionSucceeded', 'qcc-company');
+    if (visible) {
+      setModalBusy(false);
+      openPostConnectionSuccess('qcc-company');
+    } else showToast(result.message, true);
+    await refreshConnectionUi('qcc-company');
+    await call('healthCheck', { connectorId: 'qcc-company' });
+  }
+
   function openPostConnectionSuccess(connectorId) {
-    openModal(t('连接流程已完成'), `<p>${t('下一步确认工具发现结果，再选择一个示例 Prompt。实际业务成功以工具真实返回为准。')}</p><div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.openConnectedTools(${jsString(connectorId)})">${t('检查已发现工具')}</button><button class="btn" type="button" onclick="window.__mcp.openConnectedPrompts(${jsString(connectorId)})">${t('查看示例 Prompt')}</button></div>`);
+    openModal(t('连接流程已完成'), `${connectorId === 'qcc-company' ? qccResultHtml() : ''}<p>${t('下一步确认工具发现结果，再选择一个示例 Prompt。实际业务成功以工具真实返回为准。')}</p><div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.openConnectedTools(${jsString(connectorId)})">${t('检查已发现工具')}</button><button class="btn" type="button" onclick="window.__mcp.openConnectedPrompts(${jsString(connectorId)})">${t('查看示例 Prompt')}</button></div>`);
   }
 
   async function completeCatalogConnection(connectorId, { healthCheck = false } = {}) {
@@ -2938,8 +3048,14 @@
       <div class="form-note"><strong>${t('选择连接影响范围')}</strong>${t('连接配置与凭据仍只保存一份；项目范围会由 Host 在工具可见性和执行层强制隔离。')}</div>
       ${scopeFieldHtml()}
       ${allowLocalParameters ? `<details><summary>${t('高级：首次连接前设置本地参数（可选）')}</summary><label for="initial-local-overrides">${t('本地参数 JSON')}</label><textarea id="initial-local-overrides" rows="6" spellcheck="false" placeholder='{"argsAppend":[],"env":{},"cwd":""}'></textarea><div class="field-help">${t('留空使用市场参数（已有连接保留原覆盖）。argsAppend 追加命令参数，env 合并环境变量，cwd 设置工作目录；仅保存在本机。可用于指定浏览器路径或代理。参数可能扩大本地访问权限，请仅填写可信内容；启动失败时保留表单供修改重试。')}</div></details>` : ''}
+      ${connectorId === 'qcc-company' ? '<div class="form-note" id="qcc-progress" role="status" hidden></div>' : ''}
       <div class="inline-error" id="modal-error" tabindex="-1"></div>
       <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.confirmConnect()">${t('确认连接')}</button></div>`);
+    if (connectorId === 'qcc-company' && qccAttempt && !qccAttempt.result) {
+      const scope = $('#cfg-scope');
+      if (scope) scope.value = qccAttempt.scopeParams.workspaceId ? `project:${qccAttempt.scopeParams.workspaceId}` : 'global';
+      renderQccAttempt(qccAttempt);
+    }
   }
 
   function openScopeManager(key) {
@@ -3261,13 +3377,14 @@
       showToast(result.message, result.ok);
     },
     async connect(connectorId) {
-      if ($('#scope-connector-id')?.value !== connectorId) {
+      if ($('#scope-connector-id')?.value !== connectorId || (connectorId === 'qcc-company' && !qccFormVisible())) {
         openConnectScope(connectorId);
         return;
       }
       let scopeParams;
       try { scopeParams = selectedScopeParams(); }
       catch (error) { showModalError(error.message); return; }
+      if (connectorId === 'qcc-company' && marketItems[connectorId]?.authMode === 'oauth2-pkce') return connectQcc(scopeParams);
       const timeoutMs = marketItems[connectorId]?.authMode === 'oauth2-pkce' ? 310_000 : undefined;
       const localOverrides = $('#initial-local-overrides')?.value.trim();
       setModalBusy(true, t('正在连接…'));
@@ -3282,6 +3399,32 @@
         await completeCatalogConnection(connectorId, { healthCheck: true });
       }
     },
+    async cancelQccWait() {
+      const attempt = qccAttempt;
+      if (!attempt?.id || attempt.result || attempt.cancelling) return;
+      attempt.cancelling = true;
+      renderQccAttempt(attempt);
+      const status = await call('qccConnectionStatus', { id: attempt.id, cancel: true });
+      if (qccAttempt !== attempt || attempt.result) return;
+      if (!status.ok || status.detail.stage === 'loading') {
+        attempt.cancelling = false;
+        if (!status.ok && qccFormVisible()) showModalError(status.message);
+      }
+    },
+    async recheckHistory(button) {
+      button.disabled = true;
+      const status = $('#qcc-recheck-status');
+      status.textContent = t('正在检查历史存档…');
+      const result = await call('recheckQccHistory', {}, { timeoutMs: 120_000 });
+      if (result.ok && result.detail?.available) {
+        if (qccServices && qccServices.history !== 'available') qccServices = { history: 'available', count: qccServices.count + 1 };
+        if (button.isConnected) openPostConnectionSuccess('qcc-company');
+        await refreshConnectionUi('qcc-company');
+      } else {
+        status.textContent = result.ok ? t('本次检查仍未取得历史存档权限，其他已连接服务可继续使用。') : result.message;
+        button.disabled = false;
+      }
+    },
     confirmConnect() {
       const connectorId = $('#scope-connector-id')?.value;
       if (connectorId) return window.__mcp.connect(connectorId);
@@ -3291,6 +3434,7 @@
       if (result.detail?.legacyConflict) { showLegacyDisableGuide({ conflicts: [result.detail.legacyConflict] }); return; }
       showToast(result.message, result.ok);
       if (result.ok) {
+        if (connectorId === 'qcc-company') qccServices = result.detail?.qccServices;
         markCommunityCtaEligible();
         await completeCatalogConnection(connectorId, { healthCheck: true });
       }
@@ -3984,6 +4128,7 @@
         const r = await call('connect', { connectorId: id }, { timeoutMs: 310_000 });
         showToast(r.message, r.ok);
         if (r.ok) {
+          if (id === 'qcc-company') qccServices = r.detail?.qccServices;
           markCommunityCtaEligible();
           await completeCatalogConnection(id, { healthCheck: true });
         }

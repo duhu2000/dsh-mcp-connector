@@ -1242,6 +1242,94 @@ async function autoApproveAt(logs, index) {
 
 /* ───────────────────────── tests ───────────────────────── */
 
+async function startQccFixture(t, { callbackTimeoutMs = 5000, historyError } = {}) {
+  const oauth = await createMockQccServer();
+  t.after(() => oauth.close());
+  const host = makePluginContext({ withWeb: true });
+  t.after(() => host.disposers.forEach(dispose => dispose()));
+  const historyUrl = 'https://agent.qcc.com/mcp/history/stream';
+  const fixture = { ...host, historyError, historyLists: 0 };
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (String(url) !== historyUrl) return realFetch(url, options);
+    const request = JSON.parse(options.body);
+    if (request.method === 'notifications/initialized') return new Response(null, { status: 202 });
+    if (request.method === 'tools/list') {
+      fixture.historyLists++;
+      if (fixture.historyError) return Response.json({ jsonrpc: '2.0', id: request.id, error: { code: fixture.historyError, message: 'denied' } }, { status: 401 });
+    }
+    return Response.json({ jsonrpc: '2.0', id: request.id, result: request.method === 'initialize'
+      ? { protocolVersion: '2025-03-26', capabilities: {} } : { tools: [] } });
+  });
+  const connector = {
+    id: 'qcc-company', name: 'QCC', auth: { mode: 'oauth2-pkce', issuer: oauth.base, clientName: 'Test QCC' },
+    servers: ['company', 'risk', 'ipr', 'operation', 'executive', 'history'].map(serverKey => ({
+      serverKey, serverName: 'qcc-' + serverKey, transport: 'streamable-http',
+      url: serverKey === 'history' ? historyUrl : `${oauth.base}/mcp/${serverKey}/stream`,
+    })),
+  };
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig({ connectors: [connector], callbackTimeoutMs }));
+  fixture.start = async () => (await host.webCall('startQccConnection', { scope: 'project', workspaceId: 'workspace-1' })).detail.id;
+  fixture.until = async (id, stage) => {
+    for (let i = 0; i < 300; i++) {
+      const { detail } = await host.webCall('qccConnectionStatus', { id });
+      if (detail.stage === stage) return detail.result;
+      if (detail.stage === 'finished') assert.fail(detail.result.message);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail('Connection did not reach ' + stage);
+  };
+  return fixture;
+}
+
+test('QCC wait can be cancelled or expire; a fresh retry receives the callback and connects all services', async t => {
+  const fixture = await startQccFixture(t, { callbackTimeoutMs: 500 });
+  const first = await fixture.start();
+  await fixture.until(first, 'waiting');
+  await fixture.webCall('qccConnectionStatus', { id: first, cancel: true });
+  assert.equal((await fixture.until(first, 'finished')).detail.kind, 'cancelled');
+  const second = await fixture.start();
+  assert.equal((await fixture.until(second, 'finished')).detail.kind, 'callback-timeout');
+  assert.equal(fixture.loader.entries.size, 0);
+  const third = await fixture.start();
+  await fixture.until(third, 'waiting');
+  const authorize = extractAuthorizeUrls(fixture.logs).at(-1);
+  const callback = new URL(authorize).searchParams.get('redirect_uri');
+  assert.equal((await fetch(callback + '?code=unused&state=wrong')).status, 400);
+  const receipt = await fetch(authorize + '&auto=1');
+  assert.match(await receipt.text(), /已收到授权结果/);
+  const result = await fixture.until(third, 'finished');
+  assert.deepEqual(result.detail.qccServices, { history: 'available', count: 6 });
+});
+
+test('explicit QCC history denial keeps five services; rechecking only adds history in the selected workspace', async t => {
+  const fixture = await startQccFixture(t, { historyError: 300012 });
+  const id = await fixture.start();
+  await fixture.until(id, 'waiting');
+  await autoApprove(fixture.logs);
+  assert.deepEqual((await fixture.until(id, 'finished')).detail.qccServices, { history: 'denied', count: 5 });
+  assert.equal(fixture.loader.entries.has('mcp-qcc-company-history'), false);
+  assert.equal((await fixture.webCall('recheckQccHistory')).detail.available, false);
+  fixture.historyError = undefined;
+  assert.equal((await fixture.webCall('recheckQccHistory')).detail.available, true);
+  assert.ok(fixture.loader.entries.has('mcp-qcc-company-history'));
+  const status = await fixture.webCall('status');
+  const history = status.detail.items.find(item => item.key === 'qcc-company-history');
+  assert.deepEqual(history.scope.targets, [{ scope: 'project', workspaceId: 'workspace-1' }]);
+});
+
+test('a different QCC 401 does not downgrade to historical entitlement denial', async t => {
+  const fixture = await startQccFixture(t, { historyError: 300001 });
+  const id = await fixture.start();
+  await fixture.until(id, 'waiting');
+  await autoApprove(fixture.logs);
+  const result = await fixture.until(id, 'finished');
+  assert.equal(result.ok, false);
+  assert.equal(result.detail?.qccServices, undefined);
+  assert.equal(fixture.loader.entries.has('mcp-qcc-company-company'), false);
+});
+
 test('OAuth 一键连接：授权 → 挂载 mcp-client 条目 → 状态', { timeout: 30000 }, async () => {
   const oauth = await createMockQccServer({ tokenResources: ['company', 'risk'] });
   const { ctx, loader, tools, logs } = makePluginContext();
