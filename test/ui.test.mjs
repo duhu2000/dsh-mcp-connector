@@ -63,7 +63,11 @@ test('首次连接参数入口仅展示于无凭据 stdio；失败留在原表�
   const connectEnd = uiSource.indexOf('    confirmConnect()', connectStart);
   const connect = uiSource.slice(connectStart, connectEnd);
   assert.match(connect, /localOverrides \? \{ localOverrides \} : \{\}/);
-  assert.ok(connect.indexOf('if (r.ok) {') < connect.indexOf('closeModal();'));
+  // 连接成功才关闭弹窗并进入后续流程；失败必须留在原表单（复审 P1-3 新增的
+  // 「被门禁拦下 → 就地确认」分支会在成功重试后再关闭，语义不变）。
+  const okBranch = connect.indexOf('if (r.ok) {');
+  assert.ok(okBranch > 0, '连接流程必须保留 if (r.ok) 分支');
+  assert.ok(connect.indexOf('closeModal();', okBranch) > okBranch, '成功分支内必须先 closeModal 再继续');
 });
 
 test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍可选择始终注入', () => {

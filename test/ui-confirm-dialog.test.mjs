@@ -61,9 +61,10 @@ test('lib/client.js 不再出现原生 confirm/alert/prompt 调用', () => {
   assert.doesNotMatch(code, /window\.alert/);
 });
 
-test('13 处确认均使用 await confirmDialog，且脚本仍可解析（async 上下文正确）', () => {
+test('14 处确认均使用 await confirmDialog，且脚本仍可解析（async 上下文正确）', () => {
   const sites = [...scriptCode.matchAll(/await confirmDialog\(/g)];
-  assert.equal(sites.length, 13, '既有确认和 JSON 导入测试确认均使用内嵌对话框');
+  // 13 处既有确认（含 JSON 导入测试确认）+ 1 处 stdio 启动命令确认（复审 P1-3 抽出的公共流程）。
+  assert.equal(sites.length, 14, '既有确认 + stdio 启动命令确认均使用内嵌对话框');
   // node 解析阶段就会拒绝「非 async 函数里 await」，因此能构造出函数即证明每个
   // 调用点的 async 上下文都正确。
   assert.doesNotThrow(() => new Function(scriptCode), '内联脚本必须能被解析');
