@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "capture": {
     "locale": "en",
-    "capturedOn": "2026-12-03",
+    "capturedOn": "2026-12-04",
     "sourceVersion": "0.2.125",
-    "sourceFingerprint": "7946dcec50b76a25a16a5dbe2367d6374517d97e5be82e5c406508680bf56e07",
+    "sourceFingerprint": "5d9667d8c455dbabf65f45258726885074fe7a8f19503ba28869fa00f1c6f758",
     "browserViewport": {
       "width": 1280,
       "height": 720
@@ -17,63 +17,63 @@
   "screenshots": [
     {
       "path": "docs/screenshots/en/01-market-overview.jpg",
-      "sha256": "e5884e2be71725a868e9c1b3f389ad03880d85132977ae58aa15e31c1a051692",
+      "sha256": "72f19a6bba3c7864389113161477116aa3fe46720eb52325138bd40d9d3d4bf8",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/02-connector-detail.jpg",
-      "sha256": "d80615cc5728640fe281c82e01e1abd142fc8eca375e7e8c0534e823c9a02bf7",
+      "sha256": "06c08e32a493abc510de3744aa59d509e10d5af3c53b794bfb12951d58539415",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/03-tool-discovery.jpg",
-      "sha256": "c96017c0b42ca8058348701428417754f03e36aefec38ce5ee864e8003dba3fc",
+      "sha256": "d656e81ec879d50937d6dfae87b24d85198bd3ab8af6661f5076805f2905566b",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/04-json-import.jpg",
-      "sha256": "5e58d977888b58068f4358103f4cca48a6950a01a24d4b5207ef0de58be4f8d3",
+      "sha256": "f33f56895cd68d82aceed5d94f6f6d61876a19578777aa4ff4ee939537f80d2a",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/05-unified-tool-search.png",
-      "sha256": "fcdd947a1a7c935cf46773f66734684865ecf5ddf154788ceebbd7ff24a71526",
+      "sha256": "3ea20793734bb4ed0f9c900f70dbe69b254961234135ba9168611563c845de72",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/06-tool-parameters.png",
-      "sha256": "7b40e2f9c4bfc627a256f60a0fdff5c2065205b8311599dffbfd12ab2cf2559c",
+      "sha256": "578bcc9312adc9d6e5af76943e3c267a7280707b63b62390faa1ccdc756836d1",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/07-connection-diagnostics.png",
-      "sha256": "7d7e5fec979f4adcb1246e09d6e4015008dbbde1162dd049c1d202e195ac4beb",
+      "sha256": "d40ff5feb3efcf57a14fc2388904cd40b1aebbc8fd3a5a90ccf9ea2331218bf6",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     },
     {
       "path": "docs/screenshots/en/08-ten-recommendations.jpg",
-      "sha256": "0b2202c964965eec1505bf73043665b4a5466723c2239f8241b097c877747aaf",
+      "sha256": "bda6a13cada9f8e8cd5fbaa28fee80827b2000048f3f6bfa42ffb07b021c153e",
       "width": 1280,
       "height": 1400,
       "browserViewport": {
@@ -81,16 +81,16 @@
         "height": 1400
       },
       "panelHeight": 1280,
-      "capturedOn": "2026-12-03",
+      "capturedOn": "2026-12-04",
       "sourceVersion": "0.2.125"
     }
   ],
   "demo": {
     "path": "docs/screenshots/en/demo.gif",
-    "sha256": "f57122a65294d5a67d5d31a6109120bd4bc35be35e3aef4bfa7a52f24ec6ce4e",
+    "sha256": "f94b8413c4a7acb5fdc0a6837d6b98d1472f13e268d93c8c192e815066a64353",
     "width": 960,
     "height": 540,
-    "capturedOn": "2026-12-03",
+    "capturedOn": "2026-12-04",
     "sourceVersion": "0.2.125",
     "durationSeconds": 36
   }
