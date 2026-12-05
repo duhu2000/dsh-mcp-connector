@@ -1313,6 +1313,14 @@
       "仅在你信任该来源时才继续。确认后请到已安装页手动连接。": "Continue only if you trust the source. After confirming, connect manually from the Installed page.",
       "我已确认并安装": "Confirm and install",
       "连接器已安装但未确认启动命令；在确认前无法连接。如不再需要请在已安装页移除": "The connector is installed but its launch command is not confirmed, so it cannot connect yet. Remove it from the Installed page if you no longer need it",
+      "待确认启动命令": "Launch command pending confirmation",
+      "已停用：启动配置不可验证": "Disabled: launch configuration cannot be verified",
+      "该连接来自远端描述，尚未确认启动命令，因此保持未挂载。确认后即可连接。": "This connection comes from a remote description and its launch command is not confirmed yet, so it stays unmounted. Confirm it to connect.",
+      "目录中已找不到该连接对应的条目，无法校验启动配置，因此保持未挂载。待目录恢复后会自动重新判定。": "The catalog no longer contains an entry for this connection, so its launch configuration cannot be verified and it stays unmounted. It is re-evaluated automatically once the catalog is available again.",
+      "继续确认": "Continue confirming",
+      "无法定位该连接对应的连接器，请刷新后重试": "Cannot locate the connector for this connection; refresh and try again",
+      "无法取得待确认的启动命令，请稍后重试": "Cannot retrieve the launch command pending confirmation; try again later",
+      "该连接来自远端描述，连接时将在此机器执行以下命令：": "This connection comes from a remote description; connecting will run the following commands on this machine:",
   };
   // ── 国际化（i18n） ───────────────────────────────────────────────────────
   // 约定与 lib/i18n/index.js 完全一致：**msgid 就是中文原文**（gettext 风格）。
@@ -2694,10 +2702,14 @@
         showModalError(t('无法确定待确认的连接器，请刷新后重试'));
         return false;
       }
+      // 必须把「本次生效的本地覆盖」原样回传（复审 P1-1）：
+      // 服务端按「最终配置」复算指纹，前端只发卡片原参数会导致确认被误判 stale，
+      // 且确认过的追加参数不会落到记录与 Host 启动参数里。
       const result = await call('confirmStdioLaunch', {
         connectorId: targetConnectorId,
         serverKey: cmd.serverKey,
         acknowledgedFingerprint: cmd.fingerprint,
+        ...(cmd.localOverrides !== undefined ? { localOverrides: cmd.localOverrides } : {}),
       });
       if (!result.ok) { showModalError(result.message); return false; }
     }
@@ -2988,6 +3000,19 @@
     const scopeBadge = `<span class="badge">${esc(t(r.scope?.label || '全局'))}</span>`;
     const insecureNetworkBadge = r.insecurePrivateNetwork === true ? `<span class="badge partial">${t('局域网 HTTP 风险已确认')}</span>` : '';
     const enabled = r.enabled !== false;
+    // stdio 门禁状态（复审 P1-3）：必须区分「待确认」与「目录/端点不可验证」。
+    // 前者给继续确认入口，后者说明停用原因并保持未挂载。
+    const gateState = r.stdioGateState === 'pending' || r.stdioGateState === 'unverifiable' ? r.stdioGateState : null;
+    const gateBadge = gateState === 'pending'
+      ? `<span class="badge partial">${t('待确认启动命令')}</span>`
+      : gateState === 'unverifiable'
+        ? `<span class="badge fail">${t('已停用：启动配置不可验证')}</span>`
+        : '';
+    const gateHint = gateState === 'pending'
+      ? `<div class="rdiag">${t('该连接来自远端描述，尚未确认启动命令，因此保持未挂载。确认后即可连接。')}</div>`
+      : gateState === 'unverifiable'
+        ? `<div class="rdiag">${t('目录中已找不到该连接对应的条目，无法校验启动配置，因此保持未挂载。待目录恢复后会自动重新判定。')}</div>`
+        : '';
     const injectionMode = r.injectionMode === 'session' ? 'session' : 'always';
     const injectionIssue = sessionInjectionIssueText(r);
     const diagnostic = r.diagnostic
@@ -2995,8 +3020,9 @@
       : '';
     return `<div class="row" data-key="${key}">
       <div class="info">
-        <div class="rname"><span class="rtitle">${esc(r.name)}</span> ${authMode} ${healthBadge} ${scopeBadge} ${insecureNetworkBadge}</div>
+        <div class="rname"><span class="rtitle">${esc(r.name)}</span> ${authMode} ${healthBadge} ${scopeBadge} ${insecureNetworkBadge} ${gateBadge}</div>
         <div class="rmeta">${esc(r.serverName || '')} · ${esc(r.endpoint || r.url || '')}</div>
+        ${gateHint}
         ${diagnostic}
         ${injectionMode === 'session' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
       </div>
@@ -3011,6 +3037,7 @@
       ${canEditConfiguration ? `<button class="btn ghost" type="button" onclick="window.__mcp.openEditor(${keyJs})">${t('编辑配置')}</button>` : ''}
       ${r.canEditLocalOverrides ? `<button class="btn ghost" type="button" onclick="window.__mcp.openLocalEditor(${keyJs})">${t('本地参数')}</button>` : r.hasLocalOverrides ? `<button class="btn ghost" type="button" onclick="window.__mcp.submitLocalOverrides(${keyJs}, true)">${t('清除本地参数')}</button>` : ''}
       ${canRename ? `<button class="btn ghost" type="button" onclick="window.__mcp.openRename(${keyJs})">${t('重命名')}</button>` : ''}
+      ${gateState === 'pending' ? `<button class="btn" type="button" onclick="window.__mcp.confirmRecordLaunch(${keyJs})">${t('继续确认')}</button>` : ''}
       ${enabled ? `<button class="btn ghost" type="button" onclick="window.__mcp.showConnectionTools(${keyJs})">${t('工具')}</button>` : ''}
       ${r.customOAuth && (r.pendingAuthorization || r.connectionState === 'reauth') ? `<button class="btn" type="button" onclick="window.__mcp.authorizeCustom(${keyJs}, this)">${t('进行身份验证')}</button><button class="btn ghost" type="button" onclick="window.__mcp.cancelCustomAuthorization(${keyJs})">${t('取消授权')}</button>` : ''}
       ${r.diagnostic?.legacyConflict ? `<button class="btn status-bad" type="button" onclick="window.__mcp.showConnectionTools(${keyJs})">${t('查看处理步骤')}</button>`
@@ -3546,6 +3573,30 @@
     openRename(key) { openRenameConnection(key); },
     async openEditor(key) { await openConnectionEditor(key); },
     async openLocalEditor(key) { await openLocalEditor(key); },
+    /**
+     * 已安装页「继续确认」：对一条已存在的待确认连接补齐启动确认（复审 P1-3）。
+     *
+     * 数据来源是 status 记录级状态，因此即使远端卡片已整张下架也能说明原因；
+     * 这里只处理 pending（可验证、缺确认）——unverifiable 没有可展示的最终命令。
+     */
+    async confirmRecordLaunch(key) {
+      const item = installedItems.find((candidate) => candidate.key === key);
+      if (!item?.connectorId) { showModalError(t('无法定位该连接对应的连接器，请刷新后重试')); return; }
+      const detail = await call('stdioPendingLaunch', { key });
+      if (!detail.ok || !detail.detail?.launchCommands?.length) {
+        showModalError(detail.message || t('无法取得待确认的启动命令，请稍后重试'));
+        return;
+      }
+      const confirmed = await confirmStdioLaunchFlow({
+        connectorId: detail.detail.connectorId || item.connectorId,
+        launchCommands: detail.detail.launchCommands,
+        intro: t('该连接来自远端描述，连接时将在此机器执行以下命令：'),
+      });
+      if (!confirmed) { showToast(t('尚未确认启动命令，连接保持未挂载'), true); return; }
+      const retried = await call('reconnect', { key });
+      showToast(retried.message, retried.ok);
+      await loadInstalled();
+    },
     async submitLocalOverrides(key, reset = false) {
       if (reset && !await confirmDialog({ title: t('恢复市场参数'), message: t('清除本机追加参数、环境变量和工作目录覆盖；已启用连接将重新加载。'), confirmLabel: t('恢复') })) return;
       const json = $('#local-overrides-json')?.value || '{}';
