@@ -95,7 +95,9 @@ test('scheduleStatusRefresh 保留滚动，其余调用点保持默认归零', (
   const preservedCalls = uiSource.match(/loadInstalled\(\{ preserveScroll: true \}\)/g) ?? [];
   assert.equal(preservedCalls.length, 1, '只有 SSE 状态刷新走 preserveScroll');
   const bareAwaitCalls = uiSource.match(/await loadInstalled\(\);/g) ?? [];
-  assert.equal(bareAwaitCalls.length, 5, '编辑配置 / 本地参数 / 重命名 / 迁移两处仍不保留滚动');
+  // 6 = 编辑配置 / 本地参数 / 重命名 / 迁移两处 + 「继续确认启动命令」（复审 P1-3 新增）。
+  // 新增这条仍不保留滚动：补齐确认后回到列表顶部，用户能立刻看到连接状态变化。
+  assert.equal(bareAwaitCalls.length, 6, '编辑配置 / 本地参数 / 重命名 / 迁移两处 / 继续确认 仍不保留滚动');
   assert.match(uiSource, /function refresh\(\) \{ return view === 'tools' \? loadToolExplorer\(\) : view === 'market' \? loadMarket\(\) : loadInstalled\(\); \}/);
 });
 
