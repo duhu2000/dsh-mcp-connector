@@ -55,3 +55,91 @@ test('discovered cross-origin resource cannot create an OAuth draft', async (t) 
   assert.equal(result.ok, false);
   assert.equal(result.records[0].pendingAuthorization, false);
 });
+
+/* 私网明文 MCP 服务：仅在连接记录显式 allowInsecurePrivateNetwork=true 时放行 OAuth 发现。 */
+
+function privateRecord(url, { allow = true, name = 'lan' } = {}) {
+  return {
+    key: 'json-' + name,
+    connectorId: '__json__',
+    name,
+    transport: 'streamable-http',
+    url,
+    serverName: name,
+    headers: {},
+    auth: undefined,
+    authDetection: 'auto',
+    allowInsecurePrivateNetwork: allow,
+    enabled: true,
+  };
+}
+
+function mockPrivateLan(t, url, origin) {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (target) => {
+    requests.push(String(target));
+    if (target === url) {
+      return new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` } });
+    }
+    if (target.endsWith('/.well-known/oauth-protected-resource')) {
+      return Response.json({ resource: url, authorization_servers: [origin] });
+    }
+    if (target.includes('well-known')) {
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/oauth/authorize`,
+        token_endpoint: `${origin}/oauth/token`,
+        registration_endpoint: `${origin}/oauth/register`,
+      });
+    }
+    throw new Error(`unexpected request: ${target}`);
+  });
+  return requests;
+}
+
+test('lan plain-http MCP: explicit allowInsecurePrivateNetwork enables OAuth discovery', async (t) => {
+  const url = 'http://192.168.1.10/mcp';
+  mockPrivateLan(t, url, 'http://192.168.1.10');
+  const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
+  assert.equal(result.ok, true);
+  assert.equal(result.records[0].pendingAuthorization, true);
+  assert.equal(result.records[0].oauthDiscovery.issuer, 'http://192.168.1.10');
+  assert.equal(result.records[0].oauthDiscovery.resource, url);
+});
+
+test('lan plain-http MCP: without the explicit flag OAuth discovery still fails closed', async (t) => {
+  const url = 'http://192.168.1.10/mcp';
+  mockPrivateLan(t, url, 'http://192.168.1.10');
+  const result = await prepareCustomConnections([privateRecord(url, { allow: false })]);
+  assert.equal(result.ok, false);
+  assert.equal(result.records[0].pendingAuthorization, false);
+});
+
+test('public plain-http hosts stay rejected even with allowInsecurePrivateNetwork', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }));
+  for (const url of ['http://example.com/mcp', 'http://8.8.8.8/mcp']) {
+    const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
+    assert.equal(result.ok, false, url);
+    assert.equal(result.records[0].pendingAuthorization, false, url);
+  }
+});
+
+test('link-local and cloud metadata addresses stay rejected even with allowInsecurePrivateNetwork', async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => { requests++; return new Response(null, { status: 401 }); });
+  for (const url of ['http://169.254.169.254/mcp', 'http://0.0.0.0/mcp']) {
+    const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
+    assert.equal(result.ok, false, url);
+    assert.equal(result.records[0].pendingAuthorization, false, url);
+  }
+  // 两个地址都在放行前的守卫阶段被拒，不应发出任何网络请求。
+  assert.equal(requests, 2);
+});
+
+test('loopback plain http still works without the flag', async (t) => {
+  const url = 'http://127.0.0.1:8765/mcp';
+  mockPrivateLan(t, url, 'http://127.0.0.1:8765');
+  const result = await prepareCustomConnections([privateRecord(url, { allow: false })]);
+  assert.equal(result.ok, true);
+  assert.equal(result.records[0].pendingAuthorization, true);
+});
