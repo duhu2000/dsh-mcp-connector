@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
@@ -25,6 +28,9 @@ function makeHarness() {
   const guards = new Set();
   const agents = [];
   const currentDirectories = new WeakMap();
+  const recordedDirectories = new WeakMap();
+  let directoryServiceHidden = false;
+  let projectionsHidden = false;
   const workspaces = [
     { id: 'ws-a', title: 'Workspace A', path: PATH_A, sessionIds: ['sess-1'] },
     { id: 'ws-b', title: 'Workspace B', path: PATH_B, sessionIds: [] },
@@ -32,7 +38,23 @@ function makeHarness() {
   const toolNames = ['mcp__alpha__ping', 'mcp__beta__ping'];
   const ctx = {
     get(name) {
-      if (name === 'workingDirectory') return { get: (session) => currentDirectories.get(session) };
+      if (name === 'workingDirectory') {
+        return directoryServiceHidden ? undefined : { get: (session) => currentDirectories.get(session) };
+      }
+      // 宿主按持久化日志折出的会话目录投影，与 workingDirectory 服务相互独立。
+      if (name === 'sessionProjections') {
+        if (projectionsHidden) return undefined;
+        // 与宿主一致：只返回被请求的 client-visible 键。
+        return {
+          snapshot: (session, keys) => {
+            const values = {};
+            if (keys === undefined || [...keys].includes('workingDirectory')) {
+              values.workingDirectory = recordedDirectories.get(session) ?? null;
+            }
+            return { asOfSeq: 0, values };
+          },
+        };
+      }
     },
     on(event, fn) {
       if (!listeners.has(event)) listeners.set(event, new Set());
@@ -79,6 +101,8 @@ function makeHarness() {
         },
       },
     };
+    // 真实 workingDirectory 服务从 header.cwd 初始化并回答会话；最先读到的目录就是创建期目录。
+    currentDirectories.set(agent.session, headerCwd);
     agents.push(agent);
     return {
       agent,
@@ -91,7 +115,27 @@ function makeHarness() {
     currentDirectories.set(agent.session, cwd);
     emit('session/event', agent.session, { type: 'working-directory/change', data: { cwd } });
   }
-  return { ctx, agentCtx, emit, move, workspaces, guards, makeAgent };
+  return {
+    ctx,
+    agentCtx,
+    emit,
+    move,
+    workspaces,
+    guards,
+    makeAgent,
+    setDirectory(agent, cwd) {
+      currentDirectories.set(agent.session, cwd);
+    },
+    recordDirectory(agent, cwd) {
+      recordedDirectories.set(agent.session, cwd);
+    },
+    hideDirectoryService() {
+      directoryServiceHidden = true;
+    },
+    hideProjections() {
+      projectionsHidden = true;
+    },
+  };
 }
 
 test('working-directory/change overrides creation sessionIds and refreshes scopes + injection', () => {
@@ -306,5 +350,179 @@ test('workingDirectory read errors fail closed and later lookups recover', () =>
   assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces }), undefined);
   ready = true;
   assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces }), 'ws-b');
+  tracker.dispose();
+});
+
+test('a restored session stays closed when its live directory service disappears', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+
+  // 跟踪器创建前会话就已 cd 到 PATH_B（恢复的会话 / 插件重载）：没有事件可记录。
+  host.setDirectory(handle.agent, PATH_B);
+  host.recordDirectory(handle.agent, PATH_B);
+  assert.equal(workspace(handle.agent), 'ws-b');
+
+  // 服务随后不可用：创建期 sessionIds 仍说 ws-a，但不能因此重新授予旧项目的工具。
+  host.hideDirectoryService();
+  assert.equal(workspace(handle.agent), undefined);
+
+  tracker.dispose();
+});
+
+test('host projection keeps the scope closed when the directory service returns an empty path', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+
+  // 服务返回空目录，权威投影才是唯一事实：投影说在 PATH_B 就保持关闭。
+  host.recordDirectory(handle.agent, PATH_B);
+  host.setDirectory(handle.agent, '');
+  assert.equal(workspace(handle.agent), undefined);
+
+  // 投影确认目录仍是创建期的 PATH_A 时才允许回退创建期归属。
+  host.recordDirectory(handle.agent, PATH_A);
+  assert.equal(workspace(handle.agent), 'ws-a');
+
+  tracker.dispose();
+});
+
+test('reading a moved live directory records the move for a tracker that missed the event', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+
+  // 新跟踪器没有收到目录事件，只从宿主服务读到实时目录。
+  host.setDirectory(handle.agent, PATH_B);
+  assert.equal(workspace(handle.agent), 'ws-b');
+
+  // 之后服务读不到目录（也没有投影）时，不能退回创建期 sessionIds。
+  host.setDirectory(handle.agent, '');
+  assert.equal(workspace(handle.agent), undefined);
+
+  tracker.dispose();
+});
+
+test('a recreated tracker fails closed when neither the service nor the host can report a directory', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+
+  // 服务在，却答不出这个会话的目录；宿主投影也不可用（没有目录能力的旧构建）。
+  // 没有任何权威事实时不能退回创建期 sessionIds 重新授予旧项目的工具。
+  host.setDirectory(handle.agent, '');
+  host.hideProjections();
+  assert.equal(tracker.resolveWorkspaceId(handle.agent, { workspaces: host.workspaces }), undefined);
+
+  tracker.dispose();
+});
+
+test('an unavailable directory service keeps creation membership only when the host confirms it', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+
+  // 服务整个不可用，但权威投影确认目录仍是创建期的 PATH_A：读不到就一律关闭会误伤。
+  host.hideDirectoryService();
+  host.recordDirectory(handle.agent, PATH_A);
+  assert.equal(workspace(handle.agent), 'ws-a');
+
+  // 同一个跟踪器随后读到投影已经离开创建期目录：服务不可用时同样保持关闭。
+  host.recordDirectory(handle.agent, PATH_B);
+  assert.equal(workspace(handle.agent), undefined);
+
+  tracker.dispose();
+});
+
+test('filesystem identity joins two spellings of one directory on a case-insensitive volume', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-live-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lower = path.join(root, 'repo');
+  const upper = path.join(root, 'REPO');
+  await mkdir(path.join(lower, 'pkg'), { recursive: true });
+  // 用生产代码同一条路径（realpathSync.native）判定卷的大小写规则：
+  // 大小写不敏感卷上 REPO 与 repo 是同一个目录，大小写敏感卷上 REPO 根本不存在。
+  const canonical = realpathSync.native(lower);
+  let sameOnDisk = false;
+  try {
+    sameOnDisk = realpathSync.native(upper) === canonical;
+  } catch {
+    sameOnDisk = false;
+  }
+
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  // 注册用的是另一种大小写拼写（旧会话 / 旧注册留下的路径）。
+  const workspaces = [{ id: 'registered', path: upper, sessionIds: [] }];
+  const agent = host.makeAgent('sess-spelling', lower).agent;
+  const workspace = () => tracker.resolveWorkspaceId(agent, { workspaces });
+
+  // 同一目录的另一种拼写：必须认回同一个工作区，而不是因为字面不同就隐藏工具。
+  host.setDirectory(agent, lower);
+  assert.equal(workspace(), sameOnDisk ? 'registered' : undefined);
+
+  // 嵌套子目录同样按文件系统身份归属（前缀也要按身份比较）。
+  host.setDirectory(agent, path.join(lower, 'pkg'));
+  assert.equal(workspace(), sameOnDisk ? 'registered' : undefined);
+
+  tracker.dispose();
+});
+
+test('filesystem identity keeps distinct directories apart on a case-sensitive volume', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-live-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lower = path.join(root, 'repo');
+  const upper = path.join(root, 'REPO');
+  await mkdir(lower);
+  try {
+    await mkdir(upper);
+  } catch {
+    // 大小写不敏感卷上 REPO 就是 repo：这种行为由上一个测试覆盖。
+    t.skip('this volume is case-insensitive');
+    return;
+  }
+  await mkdir(path.join(upper, 'pkg'));
+
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const workspaces = [
+    { id: 'lower', path: lower, sessionIds: [] },
+    { id: 'upper', path: upper, sessionIds: [] },
+  ];
+  const agent = host.makeAgent('sess-distinct', lower).agent;
+
+  host.setDirectory(agent, lower);
+  assert.equal(tracker.resolveWorkspaceId(agent, { workspaces }), 'lower');
+  host.setDirectory(agent, path.join(upper, 'pkg'));
+  assert.equal(tracker.resolveWorkspaceId(agent, { workspaces }), 'upper');
+
+  tracker.dispose();
+});
+
+test('unresolvable paths keep literal identity without trimming or folding case', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'dsh-live-literal-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // 注册路径从未创建：文件系统身份取不到，只能按字面比较。
+  const registered = path.join(root, 'repo');
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const workspaces = [{ id: 'repo', path: registered, sessionIds: [] }];
+  const agent = host.makeAgent('sess-literal', registered).agent;
+  const workspace = () => tracker.resolveWorkspaceId(agent, { workspaces });
+
+  // 仅大小写不同不算同一个目录（大小写敏感卷上它们真的会并存）。
+  host.setDirectory(agent, path.join(root, 'Repo'));
+  assert.equal(workspace(), undefined);
+  // 不裁剪空白：多一个空格不是同一个路径。
+  host.setDirectory(agent, registered + ' ');
+  assert.equal(workspace(), undefined);
+  // 字面一致才归属，且不必触碰文件系统。
+  host.setDirectory(agent, registered);
+  assert.equal(workspace(), 'repo');
+
   tracker.dispose();
 });
