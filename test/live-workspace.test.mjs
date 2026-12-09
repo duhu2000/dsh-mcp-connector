@@ -31,6 +31,7 @@ function makeHarness() {
   const recordedDirectories = new WeakMap();
   let directoryServiceHidden = false;
   let projectionsHidden = false;
+  let directoryReadFails = false;
   const workspaces = [
     { id: 'ws-a', title: 'Workspace A', path: PATH_A, sessionIds: ['sess-1'] },
     { id: 'ws-b', title: 'Workspace B', path: PATH_B, sessionIds: [] },
@@ -39,7 +40,14 @@ function makeHarness() {
   const ctx = {
     get(name) {
       if (name === 'workingDirectory') {
-        return directoryServiceHidden ? undefined : { get: (session) => currentDirectories.get(session) };
+        if (directoryServiceHidden) return undefined;
+        return {
+          get: (session) => {
+            // 服务在，但这次读取失败（插件重载中的竞态 / 底层存储不可用）。
+            if (directoryReadFails) throw new Error('working directory unavailable');
+            return currentDirectories.get(session);
+          },
+        };
       }
       // 宿主按持久化日志折出的会话目录投影，与 workingDirectory 服务相互独立。
       if (name === 'sessionProjections') {
@@ -134,6 +142,9 @@ function makeHarness() {
     },
     hideProjections() {
       projectionsHidden = true;
+    },
+    failDirectoryRead() {
+      directoryReadFails = true;
     },
   };
 }
@@ -416,6 +427,24 @@ test('a recreated tracker fails closed when neither the service nor the host can
   host.setDirectory(handle.agent, '');
   host.hideProjections();
   assert.equal(tracker.resolveWorkspaceId(handle.agent, { workspaces: host.workspaces }), undefined);
+
+  tracker.dispose();
+});
+
+test('a throwing directory service keeps the scope closed only when the host cannot confirm the creation directory', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const handle = host.makeAgent('sess-1', PATH_A);
+  const workspace = (agent) => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+
+  // 服务还在，但这次读目录抛错；权威投影确认仍在创建期目录：创建期归属仍然成立。
+  host.failDirectoryRead();
+  host.recordDirectory(handle.agent, PATH_A);
+  assert.equal(workspace(handle.agent), 'ws-a');
+
+  // 投影显示已离开创建期目录：读取失败时保持关闭，绝不重新授予旧项目的工具。
+  host.recordDirectory(handle.agent, PATH_B);
+  assert.equal(workspace(handle.agent), undefined);
 
   tracker.dispose();
 });
