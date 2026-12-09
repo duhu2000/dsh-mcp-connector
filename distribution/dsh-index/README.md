@@ -14,6 +14,12 @@ It does not install or execute package code. Review the diff before publishing.
 A failure leaves the existing index unchanged. Refresh after npm publication,
 not before it; never infer availability from the Git tag alone.
 
+After the Release workflow verifies the npm archive and publishes or confirms
+the GitHub Release, it regenerates the index from main and opens or updates
+one PR on `automation/discover-index`. Review and merge that PR to update
+Discover. A verification-only recovery leaves the index alone. If npm metadata
+is unavailable or still behind, rerun the failed job after propagation.
+
 Package identities:
 
 - `dsh-mcp-connector`: professional data marketplace and connection management.

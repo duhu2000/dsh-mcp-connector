@@ -22,4 +22,19 @@ check(verify["needs"] == "publish" && verify["if"].include?("github.event_name =
 check(verify["permissions"] == { "contents" => "read", "actions" => "read" }, "Verification must be read-only")
 check(finish["needs"] == "verify" && finish["if"].include?("needs.verify.result == 'success'") &&
       finish["if"].include?("github.event_name == 'push' || inputs.create_release"), "Release creation requires successful verification and explicit selection for recovery")
+index = jobs.fetch("discover-index")
+check(index["needs"] == ["verify", "github-release"] && index.fetch("if").include?("needs.github-release.result == 'success'"),
+      "Do not propose an index for failed or verification-only releases")
+check(index["concurrency"] == { "group" => "discover-index-pr", "queue" => "max" }, "Serialize release index PR updates")
+steps = index.fetch("steps")
+check(steps.first.dig("with", "ref") == "main", "Generate from main instead of the release tag")
+generator = steps.index { |s| s["run"] == "node scripts/build-dsh-plugin-index.mjs" }
+guard = steps.index { |s| s["id"] == "eligible" }
+pr = steps.last
+check(generator && guard && generator < guard && steps[guard].dig("env", "VERIFIED_TAG") == '${{ needs.verify.outputs.tag }}',
+      "Check the generated index against the verified tag")
+check(pr["if"] == "steps.eligible.outputs.result == 'true'" && pr.fetch("uses").start_with?("peter-evans/create-pull-request@") &&
+      pr.dig("with", "base") == "main" && pr.dig("with", "branch") == '${{ env.INDEX_BRANCH }}' &&
+      index.dig("env", "INDEX_BRANCH") == "automation/discover-index" && pr.dig("with", "add-paths") == "distribution/dsh-index/index.json",
+      "Only propose the index on one review branch")
 puts "Release workflow routing and permissions verified"

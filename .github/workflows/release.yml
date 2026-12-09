@@ -133,3 +133,47 @@ jobs:
           script: |
             const { ensureRelease } = require('./scripts/release-recovery.cjs');
             core.info(await ensureRelease(github, context.repo, process.env.TAG, process.env.SHA));
+
+  discover-index:
+    needs: [verify, github-release]
+    if: ${{ !cancelled() && needs.github-release.result == 'success' }}
+    concurrency:
+      group: discover-index-pr
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      INDEX_BRANCH: automation/discover-index
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Regenerate Discover index from npm
+        run: node scripts/build-dsh-plugin-index.mjs
+      - name: Check verified release against npm, main and the pending index
+        id: eligible
+        uses: actions/github-script@v7
+        env:
+          VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        with:
+          script: |
+            const { checkDiscoverRelease } = await import(process.env.GITHUB_WORKSPACE + '/scripts/check-discover-release.mjs');
+            return await checkDiscoverRelease(github, context.repo, process.env.VERIFIED_TAG, process.env.INDEX_BRANCH);
+      - name: Create or update the Discover index PR
+        if: steps.eligible.outputs.result == 'true'
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
+        with:
+          token: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
+          base: main
+          branch: ${{ env.INDEX_BRANCH }}
+          add-paths: distribution/dsh-index/index.json
+          commit-message: 'Refresh the Discover index from published npm bundles'
+          title: 'Sync the Discover index with published npm bundles'
+          body: |
+            Regenerated the Discover index from public npm metadata after release verification.
+            Review the pinned versions, publication timestamps and install sources before merging.
