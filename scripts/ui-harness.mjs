@@ -12,6 +12,24 @@ import { ConnectionScopeService, bindingForConnection, scopeLabel } from '../lib
 import { browseToolCatalog, createToolCatalogRecord } from '../lib/tool-catalog-cache.js';
 import { jsonImportTarget, previewJsonEntries } from '../lib/connectors/json-import-preview.js';
 import { createTranslator } from '../lib/i18n/index.js';
+import { EN_DICTIONARY } from '../lib/i18n/locales/en.js';
+
+// Translate fixture-owned labels; catalog and provider content retain their original language.
+const t = createTranslator(process.env.MCP_CONNECTOR_UI_CAPTURE_LOCALE, { en: {
+  ...EN_DICTIONARY,
+  '无凭据验收项目': 'Demo workspace',
+  '第二验收项目': 'Second demo workspace',
+  '模拟连接超时（非真实服务故障）': 'Simulated connection timeout',
+  '检查网络后重新发现工具': 'Check the network connection, then rediscover tools.',
+  '本机无凭据模拟连接': 'Local demo connections',
+  'Mock 工具 {number}': 'Mock tool {number}',
+  '本机无凭据测试数据，不执行真实工具。': 'Local demo data. No tools are executed.',
+  '本地无凭据 UI 验收数据：用于验证分批渲染与搜索的第 {number} 个工具。': 'Demo tool {number} for testing paginated rendering and search.',
+  '本地无凭据 UI 验收数据：第 {number} 个工具。': 'Demo tool {number} for UI testing.',
+  '本地无凭据 UI 验收数据；不会执行真实 MCP 工具。': 'Local demo data. No MCP tools are executed.',
+  '公开检索词': 'Public search term',
+  '返回详细程度': 'Response detail level',
+} });
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
@@ -41,8 +59,8 @@ const scopeService = new ConnectionScopeService({
   async put(value) { persistedScopes = structuredClone(value); },
 });
 await scopeService.load();
-const mockWorkspace = { workspaceId: 'workspace-mock', title: '无凭据验收项目' };
-const mockWorkspaces = [mockWorkspace, { workspaceId: 'workspace-second', title: '第二验收项目' }];
+const mockWorkspace = { workspaceId: 'workspace-mock', title: t('无凭据验收项目') };
+const mockWorkspaces = [mockWorkspace, { workspaceId: 'workspace-second', title: t('第二验收项目') }];
 const bundledAssets = new Map([
   ['qcc-logo.svg', 'image/svg+xml'],
   ['pkulaw-logo.png', 'image/png'],
@@ -265,7 +283,7 @@ const server = createServer(async (req, res) => {
       credentialHelpLabel: item.auth.credentialHelpLabel,
       connected: connected.has(item.id) ? [`${item.id}-main`] : [],
       connectionState: connected.has(item.id) ? (healthStates.get(item.id) ?? 'configured') : 'disconnected',
-      connectionLabel: healthStates.get(item.id) === 'healthy' ? '已连接' : connected.has(item.id) ? '已配置' : '未连接',
+      connectionLabel: t(healthStates.get(item.id) === 'healthy' ? '已连接' : connected.has(item.id) ? '已配置' : '未连接'),
     })) } }); return;
   }
   if (method === 'status') {
@@ -429,16 +447,20 @@ const server = createServer(async (req, res) => {
       const failed = index === 1 && !mockExplorerRecovered.has(key);
       return { connectionKey: key, connectorId: item.id, connectorName: item.name, connectionName: `${item.name} · ${server.serverKey}`,
         serverName: server.serverName, status: failed ? 'failed' : 'success', checkedAt: mockObservedAt, observedAt: mockObservedAt,
-        toolCount: 125, diagnostic: failed ? { stageLabel: '网络与传输', message: '模拟连接超时（非真实服务故障）', action: '检查网络后重新发现工具' } : null };
+        toolCount: 125, diagnostic: failed ? {
+          stageLabel: t('网络与传输'),
+          message: t('模拟连接超时（非真实服务故障）'),
+          action: t('检查网络后重新发现工具'),
+        } : null };
     }));
     const selectedConnections = connections.filter((c) => (!params.connectionKey || c.connectionKey === params.connectionKey)
       && (!params.serverName || c.serverName === params.serverName) && (!params.status || c.status === params.status));
     const entries = selectedConnections.map((c) => createToolCatalogRecord({ key: c.connectionKey, connectorId: c.connectorId, serverName: c.serverName, transport: 'stdio' },
-      Array.from({ length: 125 }, (_, i) => ({ name: `mock_tool_${String(i + 1).padStart(3, '0')}`, title: `Mock 工具 ${i + 1}`, description: '本机无凭据测试数据，不执行真实工具。' })), mockObservedAt));
+      Array.from({ length: 125 }, (_, i) => ({ name: `mock_tool_${String(i + 1).padStart(3, '0')}`, title: t('Mock 工具 {number}', { number: i + 1 }), description: t('本机无凭据测试数据，不执行真实工具。') })), mockObservedAt));
     const result = browseToolCatalog(entries, params);
     json(res, { ok: true, message: 'Mock 工具浏览', detail: { ...result,
       items: result.items.map((item) => ({ ...item, connection: connections.find((c) => c.connectionKey === item.connectionKey) })),
-      connections, selectedConnections, scopeLabel: '本机无凭据模拟连接' } }); return;
+      connections, selectedConnections, scopeLabel: t('本机无凭据模拟连接') } }); return;
   }
   if (method === 'toolExplorerAction') {
     mockExplorerRecovered.add(params.connectionKey);
@@ -457,12 +479,12 @@ const server = createServer(async (req, res) => {
         toolName: name,
         publicName,
         connectionEnabled: true,
-      }, governanceRules);
+      }, governanceRules, { t });
       return {
         name,
         publicName,
-        title: `Mock 工具 ${index + 1}`,
-        description: `本地无凭据 UI 验收数据：用于验证分批渲染与搜索的第 ${index + 1} 个工具。`,
+        title: t('Mock 工具 {number}', { number: index + 1 }),
+        description: t('本地无凭据 UI 验收数据：用于验证分批渲染与搜索的第 {number} 个工具。', { number: index + 1 }),
         policy: {
           configuredEffect: directEffect('tool', params.connectorId, server.serverName, name),
           desiredEffect: resolved.effect,
@@ -474,7 +496,7 @@ const server = createServer(async (req, res) => {
         },
       };
     });
-    const serverResolved = resolveGovernancePolicy({ connectorId: params.connectorId, serverName: server.serverName, connectionEnabled: true }, governanceRules);
+    const serverResolved = resolveGovernancePolicy({ connectorId: params.connectorId, serverName: server.serverName, connectionEnabled: true }, governanceRules, { t });
     healthStates.set(params.connectorId, 'healthy');
     json(res, { ok: true, detail: {
       totalTools: tools.length,
@@ -482,7 +504,7 @@ const server = createServer(async (req, res) => {
       governance: {
         revision: governanceRevision,
         connectionPolicy: directEffect('connection', params.connectorId),
-        precedenceLabel: 'Tool > Server > Connection > 默认允许',
+        precedenceLabel: t('Tool > Server > Connection > 默认允许'),
         capabilities: governanceCapabilities,
       },
       servers: [{
@@ -508,8 +530,8 @@ const server = createServer(async (req, res) => {
         connectorId: params.connectorId || 'mock-connector',
         serverName: catalog.find((item) => item.id === params.connectorId)?.servers?.[0]?.serverName ?? 'mock-server',
         name,
-        title: `Mock 工具 ${index + 1}`,
-        description: `本地无凭据 UI 验收数据：第 ${index + 1} 个工具。`,
+        title: t('Mock 工具 {number}', { number: index + 1 }),
+        description: t('本地无凭据 UI 验收数据：第 {number} 个工具。', { number: index + 1 }),
         observedAt: Date.now(),
         stale: false,
       };
@@ -522,9 +544,9 @@ const server = createServer(async (req, res) => {
       serverName: params.serverName,
       name: params.toolName,
       title: params.toolName,
-      description: '本地无凭据 UI 验收数据；不会执行真实 MCP 工具。',
-      inputSchema: { type: 'object', properties: { query: { type: 'string', description: '公开检索词', minLength: 1 },
-        mode: { type: 'string', enum: ['basic', 'full'], description: '返回详细程度' },
+      description: t('本地无凭据 UI 验收数据；不会执行真实 MCP 工具。'),
+      inputSchema: { type: 'object', properties: { query: { type: 'string', description: t('公开检索词'), minLength: 1 },
+        mode: { type: 'string', enum: ['basic', 'full'], description: t('返回详细程度') },
         filters: { type: 'object', properties: { regions: { type: 'array', items: { type: 'string' } } } },
         target: { oneOf: [{ type: 'string' }, { type: 'number' }] } }, required: ['query'] },
       observedAt: Date.now(),

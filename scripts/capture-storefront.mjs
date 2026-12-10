@@ -49,7 +49,17 @@ try {
   // Connect only to the local mock endpoint, never to a provider.
   await page.request.post(base+'/mcp-connector/api',{data:{method:'connect',params:{connectorId:'qcc-company'}}});
   await home();await frame().getByRole('button',{name:english ? 'Details' : '详情',exact:true}).first().click();await frame().locator('#detail-overlay.active').waitFor();await frame().locator('#tools-summary').waitFor();await frame().locator('#tools-summary').click();await frame().locator('.tool-item').first().scrollIntoViewIfNeeded();await shot(2);
-  await home();await frame().locator('#add-connection').click();await frame().locator('#modalMask.show').waitFor();await shot(3);
+  await home();
+  await frame().locator('#add-connection').click();
+  const scope = frame().locator('#modalMask.show #cfg-scope');
+  await scope.evaluate(select => {
+    const modal = select.closest('.modal');
+    const footer = modal.querySelector('.m-actions');
+    const overlap = select.getBoundingClientRect().bottom - footer.getBoundingClientRect().top;
+    if (overlap >= 0) modal.scrollTop += overlap + 8;
+  });
+  await scope.click({trial: true});
+  await shot(3);
   await home();await frame().locator('[data-view="tools"]').click();await frame().locator('[data-explorer-detail]').first().waitFor();await shot(4);
   await frame().locator('[data-explorer-detail]').first().click();await frame().locator('#modalMask.show').waitFor();await shot(5);
   await home();await frame().locator('[data-view="tools"]').click();await frame().locator('#explorer-status').selectOption('failed');await page.waitForTimeout(1000);await frame().locator('#explorer-connections details:not([open]) summary').click();await frame().locator('#explorer-connections details[open]').waitFor();await shot(6);
