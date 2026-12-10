@@ -33,15 +33,16 @@ jobs:
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Require automatic PR credential
+      - name: Authenticate automatic PR credential
         if: steps.freshness.outputs.needed == 'true'
         env:
-          AUTO_PR_PUBLIC_REPO_PAT: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
+          GH_TOKEN: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
         run: |
-          if [ -z "$AUTO_PR_PUBLIC_REPO_PAT" ]; then
+          if [ -z "$GH_TOKEN" ]; then
             echo '::error::Configure the AUTO_PR_PUBLIC_REPO_PAT repository secret before publishing automated PRs.'
             exit 1
           fi
+          gh api user --silent
       - if: steps.freshness.outputs.needed == 'true'
         run: |
           npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund

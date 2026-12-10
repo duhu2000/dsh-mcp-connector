@@ -13,14 +13,15 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
-      - name: Require automatic PR credential
+      - name: Authenticate automatic PR credential
         env:
-          AUTO_PR_PUBLIC_REPO_PAT: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
+          GH_TOKEN: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
         run: |
-          if [ -z "$AUTO_PR_PUBLIC_REPO_PAT" ]; then
+          if [ -z "$GH_TOKEN" ]; then
             echo '::error::Configure the AUTO_PR_PUBLIC_REPO_PAT repository secret before publishing automated PRs.'
             exit 1
           fi
+          gh api user --silent
       - uses: actions/checkout@v4
         with:
           ref: main
