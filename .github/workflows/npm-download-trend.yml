@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   refresh:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/verify-automatic-pr-git-auth')
     runs-on: ubuntu-latest
     steps:
       - name: Require automatic PR credential
@@ -21,6 +21,10 @@ jobs:
             echo '::error::Configure the AUTO_PR_PUBLIC_REPO_PAT repository secret before publishing automated PRs.'
             exit 1
           fi
+      - name: Verify automatic PR token with GitHub
+        env:
+          GH_TOKEN: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
+        run: gh api user --silent
       - uses: actions/checkout@v4
         with:
           ref: main
