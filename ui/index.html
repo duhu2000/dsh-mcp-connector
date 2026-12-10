@@ -1510,6 +1510,7 @@
   let pendingViewScroll = null;
   let relocalizeView = null;
   let renderedMarket = null;
+  let installedRender = null;
 
   function normalizeViewState(value) {
     const text = (s) => typeof s === 'string' ? s.slice(0, 500) : '';
@@ -1547,10 +1548,10 @@
     syncTabs();
   }
 
-  function beginViewRender() {
-    relocalizeView = null;
+  function beginViewRender(keepContent = false) {
+    if (!keepContent) relocalizeView = null;
     if (pendingViewScroll === null) saveViewState();
-    viewStateLoading = true;
+    viewStateLoading = !keepContent;
     return { sequence: ++viewRenderSequence, workspace: viewStateKey(), view };
   }
 
@@ -2896,17 +2897,19 @@
   });
 
   async function loadInstalled({ preserveScroll = false } = {}) {
-    const render = beginViewRender();
+    const keepList = preserveScroll && installedRender !== null
+      && isViewRenderCurrent(installedRender) && relocalizeView !== null;
+    const render = beginViewRender(keepList);
+    installedRender = render;
     try {
     const previousScrollTop = preserveScroll ? main.scrollTop : 0;
     syncMarketNav();
-    main.innerHTML = `<div class="empty">${t('加载中…')}</div>`;
+    if (!keepList) main.innerHTML = `<div class="empty">${t('加载中…')}</div>`;
     const [r, migration] = await Promise.all([call('status', workspaceParams()), call('migrationPreview', { scanStored: false })]);
     if (!isViewRenderCurrent(render)) return;
     relocalizeView = () => {
     if (!r.ok) {
       main.innerHTML = `<div class="empty">${esc(r.message)}</div>`;
-      if (preserveScroll) main.scrollTop = previousScrollTop;
       return;
     }
     updateAvailableWorkspaces(r.detail?.scope?.workspaces);
@@ -2919,7 +2922,6 @@
     const migrationHtml = pendingMigration > 0 ? `<div class="migration-banner"><div class="copy"><strong>${t('发现旧企查查 MCP 授权')}</strong>${t('可安全复制 {count} 组授权到 MCP连接器；不会删除旧插件或原凭据。', { count: pendingMigration })}</div><button class="btn" type="button" onclick="window.__mcp.migrateLegacy()">${t('迁移')}</button></div>` : '';
     if (!items.length) {
       main.innerHTML = `${migrationHtml}<div class="stats"><span class="count">${t('可从旧企查查 OAuth 插件复制已有授权')}</span><button class="btn ghost" type="button" onclick="window.__mcp.openConnectionStatistics()">${t('本机连接统计')}</button><button class="btn ghost" id="config-backup" type="button" onclick="window.__mcp.openConfigBackup()">${t('配置备份')}</button><button class="btn ghost" type="button" title="${t('扫描企查查旧 OAuth 插件；不会删除旧插件或原凭据')}" onclick="window.__mcp.scanLegacy()">${t('检测企查查旧授权')}</button></div>${installedEmptyHtml()}`;
-      if (preserveScroll) main.scrollTop = previousScrollTop;
       return;
     }
     markCommunityCtaEligible();
@@ -2927,8 +2929,9 @@
     const rollbackDisabled = scopeRollbackRevision === null ? 'disabled' : '';
     main.innerHTML = `${migrationHtml}<div class="stats"><span class="count">${t('共')} <strong>${filtered.length}</strong> ${t('条连接')}${searchQuery ? ` · ${t('搜索「{query}」', { query: esc(searchQuery) })}` : ''} · ${t('作用域 revision={revision}', { revision: scopeRevision })}</span><button class="btn ghost" id="scope-rollback" type="button" ${rollbackDisabled} onclick="window.__mcp.rollbackScope()">${t('回滚上次范围变更')}</button><button class="btn ghost" type="button" onclick="window.__mcp.openConnectionStatistics()">${t('本机连接统计')}</button><button class="btn ghost" id="config-backup" type="button" onclick="window.__mcp.openConfigBackup()">${t('配置备份')}</button><button class="btn ghost" type="button" title="${t('扫描企查查旧 OAuth 插件；不会删除旧插件或原凭据')}" onclick="window.__mcp.scanLegacy()">${t('检测企查查旧授权')}</button></div><div class="rows">${filtered.map(rowHtml).join('')}</div>${communityCtaHtml()}`;
     };
+    const scrollTop = keepList ? main.scrollTop : previousScrollTop;
     relocalizeView();
-    if (preserveScroll) main.scrollTop = previousScrollTop;
+    if (preserveScroll) main.scrollTop = scrollTop;
     } finally { finishViewRender(render); }
   }
 
