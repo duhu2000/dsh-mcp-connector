@@ -57,6 +57,7 @@ function panel({ hidden = false, supportsEvents = true } = {}) {
     async loadMarket({ checkHealth, background }) { refreshes.push({ checkHealth, background }); },
     async refreshOpenToolDetail() {},
     saveViewState() { lifecycleCalls.push('save'); },
+    explorerDetailSequence: 0,
     notifyDetailState(open) { lifecycleCalls.push(open); },
   });
   vm.runInContext(section('  let statusEventSource =', '  async function refreshOpenToolDetail('), context);

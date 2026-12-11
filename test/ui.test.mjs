@@ -29,7 +29,7 @@ test('统计仅在已安装页展示本机卡片口径，无社区上报或热�
 });
 
 test('已安装工具详情保留实际传输类型，stdio 不误标远程服务', () => {
-  const start = uiSource.indexOf('    async showConnectionTools(key) {');
+  const start = uiSource.indexOf('    async showConnectionTools(');
   const end = uiSource.indexOf('    async showDetail(', start);
   assert.match(uiSource.slice(start, end), /servers: \[\{ transport: record\.transport \}\]/);
   const labelStart = uiSource.indexOf('  function connectionLabels(d) {');
@@ -81,7 +81,7 @@ test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍�
   assert.match(english(record), /missing Agent session service \/ tools\.guard\(\)/);
   assert.doesNotMatch(english(record), /\p{Script=Han}/u);
   assert.match(format(tZh)(record), /缺少 Agent 会话服务 \/ tools\.guard\(\)/);
-  const start = uiSource.indexOf('    async showConnectionTools(key) {');
+  const start = uiSource.indexOf('    async showConnectionTools(');
   const end = uiSource.indexOf('    async showDetail(', start);
   assert.match(uiSource.slice(start, end), /sessionInjectionIssue: sessionInjectionIssueText\(record\)/);
   assert.match(uiSource, /sessionInjectionIssue\.textContent = d\.sessionInjectionIssue \|\| ''/);
@@ -424,7 +424,7 @@ test('未连接且无工具快照的市场卡片不误报连接异常', () => {
   assert.match(uiSource, /连接后查看工具/);
   assert.match(uiSource, /连接后可读取服务端工具清单/);
   assert.ok(
-    uiSource.indexOf('if (!d.connected?.length && !d.toolsSnapshot?.length)') < uiSource.indexOf("call('toolsList', { connectorId, connectionKey: d.connectionKey, ...workspaceParams() })"),
+    uiSource.indexOf('if (!d.connected?.length && !d.toolsSnapshot?.length)') < uiSource.indexOf("call('toolsList', { connectorId, connectionKey: d.connectionKey"),
   );
 });
 

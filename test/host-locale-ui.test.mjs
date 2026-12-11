@@ -111,7 +111,7 @@ test('rapid Host switches preserve loaded list scroll without requests or loadin
       rowHtml: () => `<div class="row">${p.context.t.locale}</div>`, communityCtaHtml: () => '',
       firstUseBannerHtml: () => '', installedEmptyHtml: () => '', esc: String,
       viewStateKey: () => view, saveViewState() {}, viewRenderSequence: 0, viewStateLoading: false,
-      renderedMarket: null, installedRender: null,
+      renderedMarket: null, installedRender: null, pendingToolRestore: false,
       call: async method => { calls.push(method); return { ok: true, detail: { items: [{ id: 'fixture' }] } }; },
       main: {
         get scrollTop() { return scrollTop; }, set scrollTop(value) { scrollTop = value; },
@@ -190,7 +190,7 @@ test('out-of-order Explorer searches translate reused filters and retain the new
       },
     };
     Object.assign(p.context, {
-      $: node, main, view: 'tools', viewRenderSequence: 0, viewStateLoading: false,
+      $: node, main, view: 'tools', viewRenderSequence: 0, viewStateLoading: false, pendingToolRestore: false,
       viewStateKey: () => 'fixture', saveViewState() {}, currentWorkspace: null,
       explorerSequence: 0, explorerOffset: 0, explorerData: {}, explorerBusy: new Set(),
       explorerFilter: { connectionKey: 'fixture', serverName: 'server', status: 'success' },
