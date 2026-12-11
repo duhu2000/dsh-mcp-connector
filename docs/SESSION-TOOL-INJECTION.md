@@ -15,11 +15,13 @@
 
 对话元工具 `mcp_connector_session_tools` 支持：
 
-1. `status`：查看当前会话的 revision、激活工具和到期时间。
-2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；不会执行业务工具。
+1. `status`：查看当前会话的 revision、激活工具和到期时间，以及当前工作区可见的会话连接目录（`connectionKey`、显示名、描述、工具计数）。
+2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；只给 `connectionKey` 即可浏览该连接的全部工具，不必依赖可能重复或已改名的显示名；不会执行业务工具。
 3. `preview-activate`：预览精确工具集、TTL 和 `baseRevision`，不改变状态。
 4. `activate`：在用户已明确确认后，携带预览返回的 `expectedRevision`、精确 `publicNames` 和 `confirmed=true` 提交。
 5. `deactivate`：停用指定工具、某条连接的工具，或清空当前会话。
+
+插件在系统提示中只写入一条固定的发现提示（指向 `status` 的实时目录与 `connectionKey` 浏览），不写入任何工作区、连接或工具数据。Host 会把注册的段落作为 system 消息保留在会话历史中，因此动态目录只经 `status` 按请求返回：切换工作区或重命名连接后，历史里不会残留上一份目录文本。
 
 激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。TTL 为 1–30 分钟，默认 30 分钟。
 

@@ -3877,3 +3877,198 @@ test('HTTP market card binds both credentials, validates before request, and red
     assert.doesNotMatch(JSON.stringify({ result, catalog, status, logs: host.logs, backup: exportRedactedConnections(records) }), /synthetic-(id|secret)/);
   } finally { for (const dispose of host.disposers.reverse()) await dispose(); }
 });
+
+test('会话目录只经 session_tools status 实时返回，systemPrompt 保持固定发现提示，并可用 connectionKey 单独浏览 (#320/#329)', async (t) => {
+  mockDiscoveryFetch(t, () => {});
+  const host = makePluginContext({
+    withWeb: true,
+    workspaces: [
+      { id: 'workspace-1', title: 'WS 1', path: process.cwd(), sessionIds: ['a1'] },
+      { id: 'workspace-2', title: 'WS 2', path: join(process.cwd(), 'ws-2'), sessionIds: ['a2'] },
+    ],
+  });
+  const registeredSections = new Map();
+  const sectionsDisposed = [];
+  const agents = [];
+  const baseInject = host.ctx.inject;
+  host.ctx.inject = (dependencies, callback) => {
+    if (dependencies.includes('systemPrompt')) {
+      const inner = {
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') host.disposers.push(d);
+        },
+        systemPrompt: {
+          getSectionOrder: (name) => (name === 'MCP_SERVERS' ? 3100 : 9999),
+          section(def) {
+            registeredSections.set(def.name, def);
+            return () => {
+              registeredSections.delete(def.name);
+              sectionsDisposed.push(def.name);
+            };
+          },
+        },
+      };
+      callback(inner);
+      return;
+    }
+    if (dependencies.includes('agents')) {
+      callback({
+        agents: { list: () => agents },
+        on: () => () => {},
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') host.disposers.push(d);
+        },
+      });
+      return;
+    }
+    return baseInject?.(dependencies, callback);
+  };
+
+  // 注册业务工具到 Host tools registry（测试工具计数与不泄漏 schema）。
+  host.tools.restrict = () => () => {};
+  const sensitiveSchema = {
+    type: 'object',
+    properties: { secretFieldNameMustNotLeak: { type: 'string', description: 'UNIQUE_SCHEMA_LEAK_MARKER' } },
+  };
+  for (const name of ['mcp__crm__read', 'mcp__crm__write', 'mcp__crm__denied', 'mcp__notes__list', 'mcp__ws2__query']) {
+    host.tools.defs.set(name, { name, description: 'biz', parameters: sensitiveSchema });
+  }
+  const makeAgent = (id, workspaceId) => {
+    const a = {
+      id,
+      workspaceId,
+      sessionId: id === 'a1' ? 's1' : 's2',
+      ctx: { tools: { restrict: () => () => {} } },
+    };
+    agents.push(a);
+    return a;
+  };
+  const agent1 = makeAgent('a1', 'workspace-1');
+  const agent2 = makeAgent('a2', 'workspace-2');
+
+  const connectors = [
+    {
+      id: 'conn-summary',
+      name: 'CRM\nINJECTED',
+      summary: '  Short\n\tsummary   from   catalog  ',
+      description: 'Longer fallback description',
+      auth: { mode: 'none' },
+      servers: [{ serverKey: 'main', serverName: 'crm', url: 'https://crm.example/mcp' }],
+    },
+    {
+      id: 'conn-desc-only',
+      name: 'Notes',
+      description: `First line\r\nSecond line\u0007 {{unsafe_var}} ${'x'.repeat(240)}`,
+      auth: { mode: 'none' },
+      servers: [{ serverKey: 'main', serverName: 'notes', url: 'https://notes.example/mcp' }],
+    },
+  ];
+  const { apply, SESSION_CATALOG_HINT } = await import('../lib/index.js');
+  const execute = (name, args = {}, exec = {}) => host.tools.defs.get(`mcp_connector_${name}`).execute(args, exec);
+  try {
+    await apply(host.ctx, baseConfig({ connectors }));
+    const section = registeredSections.get('mcp-connector:session-catalog');
+    assert.ok(section, 'registers the fixed systemPrompt section');
+    assert.equal(section.order, 3100);
+    assert.equal(section.interpolate, false);
+
+    // 固定发现提示：逐字等于导出的常量，不含任何工作区/连接/工具数据 (#329 P1)。
+    // Host 会把段落作为 system 消息写进历史，动态目录会在切换工作区后残留旧文本。
+    assert.equal(section.text(), SESSION_CATALOG_HINT);
+    assert.equal(section.text({}), SESSION_CATALOG_HINT);
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+    assert.equal(section.text({ scope: agent2 }), SESSION_CATALOG_HINT);
+    assert.match(SESSION_CATALOG_HINT, /mcp_connector_session_tools/);
+    assert.match(SESSION_CATALOG_HINT, /action=status/);
+    assert.match(SESSION_CATALOG_HINT, /connectionKey/);
+
+    // 配置两个 session 连接与一个 ws2 专属连接 + 治理拒绝条
+    const connectCrm = await host.webCall('connect', { connectorId: 'conn-summary' });
+    assert.equal(connectCrm.ok, true, connectCrm.message);
+    const crmKey = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'crm').key;
+    const modeCrm = await host.webCall('setInjectionMode', { key: crmKey, mode: 'session' });
+    assert.equal(modeCrm.ok, true, modeCrm.message);
+
+    const connectNotes = await host.webCall('connect', { connectorId: 'conn-desc-only' });
+    assert.equal(connectNotes.ok, true, connectNotes.message);
+    const notesKey = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'notes').key;
+    const modeNotes = await host.webCall('setInjectionMode', { key: notesKey, mode: 'session' });
+    assert.equal(modeNotes.ok, true, modeNotes.message);
+
+    const cfgWs2 = await execute('configure', {
+      name: 'Custom WS2', serverName: 'ws2', url: 'https://ws2.example/mcp',
+      description: '  Custom   purpose\nline2  ', injectionMode: 'session',
+    });
+    assert.equal(cfgWs2.ok, true, cfgWs2.message);
+    const ws2Key = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'ws2').key;
+    const previewScope = await execute('scope', {
+      action: 'preview', key: ws2Key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'workspace-2',
+    });
+    assert.equal((await execute('scope', {
+      action: 'apply', key: ws2Key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'workspace-2',
+      expectedRevision: previewScope.detail.baseRevision,
+    })).ok, true);
+
+    const govPreview = await execute('policy', {
+      action: 'preview', scope: 'tool', connectorId: 'conn-summary', serverName: 'crm', toolName: 'denied', effect: 'deny',
+    });
+    assert.equal((await execute('policy', {
+      action: 'apply', scope: 'tool', connectorId: 'conn-summary', serverName: 'crm', toolName: 'denied', effect: 'deny',
+      expectedRevision: govPreview.detail.baseRevision,
+    })).ok, true);
+
+    // 实时目录只经 status 返回：净化后的描述、真实工具计数、稳定 connectionKey。
+    const sessStatus = await execute('session_tools', { action: 'status' }, { agent: agent1 });
+    assert.equal(sessStatus.ok, true, sessStatus.message);
+    const crmEntry = sessStatus.detail.connections.find((item) => item.connectionKey === crmKey);
+    assert.equal(crmEntry.description, 'Short summary from catalog');
+    assert.equal(crmEntry.toolCount, 2);
+    assert.equal(Object.hasOwn(crmEntry, 'key'), false, '目录条目只暴露 connectionKey，不再复制 key');
+    const notesEntry = sessStatus.detail.connections.find((item) => item.connectionKey === notesKey);
+    assert.equal(notesEntry.toolCount, 1);
+    assert.equal(notesEntry.description.length, 200, '描述在 status 里仍按单行截断');
+    // 工作区 2 的 Agent 看到全局 CRM/Notes 与工作区 2 专属 WS2。
+    const sessStatusWs2 = await execute('session_tools', { action: 'status' }, { agent: agent2 });
+    assert.deepEqual(sessStatusWs2.detail.connections.map((item) => item.connectionKey).sort(), [crmKey, notesKey, ws2Key].sort());
+    // 提示文本在任何工作区、任何 Agent 下都不含这些目录内容。
+    for (const text of [section.text({ agent: agent1 }), section.text({ agent: agent2 })]) {
+      assert.doesNotMatch(text, /CRM|Notes|Custom WS2|probe_echo/);
+    }
+
+    // mcp_connector_status 仍展示连接用途摘要（工具结果，不进入 system prompt）。
+    const statusRes = await execute('status');
+    assert.equal(statusRes.detail.items.find((it) => it.key === crmKey).description, 'Short summary from catalog');
+
+    // 只给 connectionKey 就能浏览该连接的工具：显示名可改可重名，复制它匹配不到工具 (#329 P2)。
+    await waitFor(() => [...host.tables.get('tool_catalog').entries()].length >= 2);
+    const browseNotes = await execute('session_tools', { action: 'search', connectionKey: notesKey }, { agent: agent1 });
+    assert.equal(browseNotes.ok, true, browseNotes.message);
+    assert.ok(browseNotes.detail.items.length >= 1, 'connectionKey 单独即可浏览该连接的工具');
+    assert.ok(browseNotes.detail.items.every((item) => item.connectionKey === notesKey));
+    assert.equal(browseNotes.detail.items[0].injectionMode, 'session');
+    const byDisplayName = await execute('session_tools', { action: 'search', query: 'Notes' }, { agent: agent1 });
+    assert.equal(byDisplayName.detail.items.length, 0, '显示名不是工具关键词');
+    const emptySearch = await execute('session_tools', { action: 'search' }, { agent: agent1 });
+    assert.equal(emptySearch.ok, false);
+    assert.match(emptySearch.message, /connectionKey/);
+    const unknownKey = await execute('session_tools', { action: 'search', connectionKey: 'missing-connection' }, { agent: agent1 });
+    assert.equal(unknownKey.ok, false);
+
+    // 切换注入模式 always -> 实时目录立即移除该连接，但提示文本保持逐字不变。
+    assert.equal((await host.webCall('setInjectionMode', { key: crmKey, mode: 'always' })).ok, true);
+    const afterMode = await execute('session_tools', { action: 'status' }, { agent: agent1 });
+    assert.equal(afterMode.detail.connections.some((item) => item.connectionKey === crmKey), false);
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+
+    // 提示文本不读 Host 工具注册表：注册表读取失败时仍稳定、不抛错。
+    const origDefs = host.tools.definitions;
+    host.tools.definitions = () => { throw new Error('definitions down'); };
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+    host.tools.definitions = origDefs;
+  } finally {
+    for (const dispose of host.disposers.reverse()) await dispose();
+  }
+  assert.ok(sectionsDisposed.includes('mcp-connector:session-catalog'));
+});

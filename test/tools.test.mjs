@@ -395,3 +395,85 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(done, /不要再次 search/);
   assert.match(done, /revision=8/);
 });
+
+test('mcp_connector_status 与 session_tools render 展示连接描述与会话目录，目录行用稳定 connectionKey (#320/#329)', () => {
+  const { tools } = captureTools();
+  const statusTool = tools.get('mcp_connector_status');
+  const statusText = statusTool.output.render({}, {
+    ok: true,
+    message: 'status',
+    detail: {
+      items: [
+        {
+          key: 'crm', name: 'CRM', serverName: 'crm', kind: 'http', authMode: 'none', transport: 'http',
+          enabled: true, connectionState: 'healthy', injectionMode: 'session', url: 'https://crm.example/mcp',
+          description: 'Query customer orders',
+        },
+        {
+          key: 'bare', name: 'Bare', serverName: 'bare', kind: 'http', authMode: 'none', transport: 'http',
+          enabled: true, connectionState: 'healthy', injectionMode: 'always', url: 'https://bare.example/mcp',
+          description: '',
+        },
+      ],
+    },
+  })[0].text;
+  assert.match(statusText, /Query customer orders/);
+
+  const sessionTool = tools.get('mcp_connector_session_tools');
+  const sessionStatusText = sessionTool.output.render({ action: 'status' }, {
+    ok: true,
+    message: 'session status',
+    detail: {
+      revision: 0,
+      connections: [
+        { connectionKey: 'crm', name: 'CRM', description: 'Query customer orders', toolCount: 3 },
+        { connectionKey: 'nodup', name: 'EmptyDesc', description: '', toolCount: 1 },
+      ],
+      active: [],
+    },
+  })[0].text;
+  assert.match(sessionStatusText, /- \[crm\] CRM: Query customer orders \(3 tools\)/);
+  assert.match(sessionStatusText, /- \[nodup\] EmptyDesc \(1 tools\)/);
+
+  const searchText = sessionTool.output.render({ action: 'search' }, {
+    ok: true,
+    message: 'found',
+    detail: {
+      items: [],
+      session: {
+        connections: [{ connectionKey: 'crm', name: 'CRM', description: 'Query customer orders', toolCount: 3 }],
+        active: [],
+      },
+    },
+  })[0].text;
+  assert.match(searchText, /- \[crm\] CRM: Query customer orders \(3 tools\)/);
+});
+
+test('tool_search 与 session_tools 把 connectionKey 作为稳定选择器（query 可省略）(#329 P2)', async () => {
+  const { tools } = captureTools();
+  // 显示名可改可重名，schema 必须允许只给 connectionKey 浏览。
+  const toolSearch = tools.get('mcp_connector_tool_search');
+  assert.equal(toolSearch.parameters.required, undefined, 'query 不再是必填参数');
+  assert.match(toolSearch.parameters.properties.query.description, /connectionKey/);
+  const sessionTools = tools.get('mcp_connector_session_tools');
+  assert.match(sessionTools.parameters.properties.connectionKey.description, /search 时可单独使用/);
+  // 描述本身也指向 status 的实时目录，便于没有 systemPrompt 段落时仍能发现目录 (#329 P1)。
+  assert.match(sessionTools.description, /status 返回当前工作区的实时会话连接目录/);
+  assert.match(sessionTools.description, /connectionKey/);
+  assert.match(sessionTools.parameters.properties.query.description, /connectionKey 时可省略/);
+
+  // 只给 connectionKey 浏览：原样透传，不伪造空关键词。
+  const calls = [];
+  const api = { toolSearch: async (args) => { calls.push(args); return { ok: true, message: 'found', detail: { items: [] } }; } };
+  const compact = captureTools(api, { compact: true });
+  const discover = compact.tools.get('mcp_connector_discover');
+  const browsed = await discover.execute({ action: 'search', connectionKey: 'crm' });
+  assert.equal(browsed.ok, true);
+  assert.deepEqual(calls, [{ connectionKey: 'crm' }]);
+  // 关键词与 key 都没有时不打 API，直接拒绝并提示可以用 connectionKey。
+  const rejected = await discover.execute({ action: 'search', query: '  ' });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.message, /connectionKey/);
+  assert.equal(calls.length, 1);
+  compact.dispose();
+});
