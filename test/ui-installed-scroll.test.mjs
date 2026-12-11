@@ -2,14 +2,8 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-// 回归守护：issue #135 问题 2 —— 启停连接后 SSE 触发 scheduleStatusRefresh() → loadInstalled()
-// 会整体重写 main.innerHTML，滚动容器 main（overflow-y:auto）被压回顶部。
-// 本文件同时做两件事：① 源码结构断言（三个 return 出口都必须还原滚动位置）；
-// ② 用替身 main/call 真执行 loadInstalled，断言 preserveScroll 语义与默认语义。
 const normalizeLineEndings = (source) => source.replace(/\r\n?/g, '\n');
 const uiSource = normalizeLineEndings(await readFile(new URL('../ui/index.html', import.meta.url), 'utf8'));
-
-const RESTORE_LINE = 'if (preserveScroll) main.scrollTop = previousScrollTop;';
 
 function loadInstalledSource() {
   const start = uiSource.indexOf('  async function loadInstalled(');
@@ -40,55 +34,32 @@ function createLoadInstalled({ main, status, migration = { ok: true, detail: {} 
   const tabs = [];
   const call = async (method) => {
     calls.push(method);
-    return method === 'status' ? status : migration;
+    return method === 'status' ? (typeof status === 'function' ? status() : status) : migration;
   };
   const make = new Function(
     'syncMarketNav', 'main', 'call', 'workspaceParams', 'esc', 'updateAvailableWorkspaces', 'installedItems',
     'scopeRevision', 'scopeRollbackRevision', 'setTabCount', 'markCommunityCtaEligible', 'matchesSearch',
-    'searchQuery', 'rowHtml', 'communityCtaHtml', 'beginViewRender', 'isViewRenderCurrent', 'finishViewRender',
+    'searchQuery', 'rowHtml', 'communityCtaHtml',
     'installedEmptyHtml', 't',
-    `${loadInstalledSource()}; return loadInstalled;`,
+    `let installedRender = null, relocalizeView = null, viewRenderSequence = 0, viewStateLoading = false;
+     let pendingViewScroll = null, view = 'installed', workspace = 'A';
+     const viewStateKey = () => workspace, saveViewState = () => {};
+     ${uiSource.slice(uiSource.indexOf('  function beginViewRender('), uiSource.indexOf('  async function call('))}
+     ${loadInstalledSource()}
+     return { loadInstalled, setWorkspace(value) { workspace = value; } };`,
   );
-  const loadInstalled = make(
+  const panel = make(
     () => {}, main, call, () => ({}), (value) => String(value ?? ''), () => {}, [],
     0, null, (tab, count) => tabs.push({ tab, count }), () => {}, () => true, '',
-    () => '<div class="row">row</div>', () => '', () => ({}), () => true, () => {},
+    (item) => `<div class="row">${item.name}</div>`, () => '',
     () => '<section class="empty-action-card">empty</section>',
     // i18n 改造后 loadInstalled 的文案走 t()；默认语言中文时它是恒等函数（docs/I18N.md §7）。
     (message) => message,
   );
-  return { loadInstalled, calls, tabs };
+  return { ...panel, calls, tabs };
 }
 
 const installedStatus = (items) => ({ ok: true, detail: { items, scope: { revision: 1 } } });
-
-test('loadInstalled 声明 preserveScroll，并在改动 DOM 之前捕获滚动位置', () => {
-  const source = loadInstalledSource();
-  assert.match(source, /async function loadInstalled\(\{ preserveScroll = false \} = \{\}\)/);
-  const capture = source.indexOf('const previousScrollTop = preserveScroll ? main.scrollTop : 0;');
-  const firstDomWrite = source.indexOf('main.innerHTML =');
-  assert.notEqual(capture, -1, '必须捕获 previousScrollTop');
-  assert.notEqual(firstDomWrite, -1, 'loadInstalled 仍会重写 main.innerHTML');
-  assert.ok(capture < firstDomWrite, '捕获必须发生在任何 DOM 写入之前');
-});
-
-test('loadInstalled 的三个 return 出口都还原滚动位置', () => {
-  const source = loadInstalledSource();
-  const restores = source.match(/if \(preserveScroll\) main\.scrollTop = previousScrollTop;/g) ?? [];
-  assert.equal(restores.length, 3, '错误出口、空列表出口、正常出口各一次还原');
-
-  const lines = source.replace(/\s+$/, '').split('\n');
-  const explicitReturns = lines.map((line, index) => [line.trim(), index]).filter(([line]) => line === 'return;');
-  assert.equal(explicitReturns.length, 2, '错误出口与空列表出口是唯一的两个显式 return');
-  for (const [, index] of explicitReturns) {
-    assert.equal(lines[index - 1]?.trim(), RESTORE_LINE, `第 ${index + 1} 行 return 之前必须还原滚动位置`);
-  }
-
-  assert.equal(lines.at(-1)?.trim(), '}', '抽取到的源码应以 loadInstalled 的收尾大括号结束');
-  const tail = lines.slice(0, -1).filter((line) => line.trim() !== '');
-  assert.equal(tail.at(-2)?.trim(), RESTORE_LINE, '正常出口在 finally 之前还原滚动位置');
-  assert.equal(tail.at(-1)?.trim(), '} finally { finishViewRender(render); }');
-});
 
 test('scheduleStatusRefresh 保留滚动，其余调用点保持默认归零', () => {
   assert.match(uiSource, /else await loadInstalled\(\{ preserveScroll: true \}\);/);
@@ -118,4 +89,41 @@ test('默认调用（切 tab / refresh()）不还原，依旧被内容重写带�
   const { loadInstalled } = createLoadInstalled({ main, status: installedStatus([{ key: 'a', name: 'a' }]) });
   await loadInstalled();
   assert.equal(main.scrollTop, 0, '未显式要求保留时必须维持原有归零行为');
+});
+
+test('a pending status refresh keeps visible rows and commits at the current scroll position', async () => {
+  let response = installedStatus([{ name: 'old' }]);
+  const main = createMain(0);
+  const panel = createLoadInstalled({ main, status: () => response });
+  await panel.loadInstalled();
+  main.scrollTop = 310;
+  let resolveStatus;
+  response = new Promise(resolve => { resolveStatus = resolve; });
+  const refresh = panel.loadInstalled({ preserveScroll: true });
+  assert.match(main.innerHTML, />old</);
+  assert.equal(main.scrollTop, 310);
+  main.scrollTop = 480;
+  resolveStatus(installedStatus([{ name: 'updated' }]));
+  await refresh;
+  assert.match(main.innerHTML, />updated</);
+  assert.equal(main.scrollTop, 480);
+});
+
+test('loading another workspace clears old rows and ignores a late response', async () => {
+  let response = installedStatus([{ name: 'workspace A' }]);
+  const main = createMain(0);
+  const panel = createLoadInstalled({ main, status: () => response });
+  await panel.loadInstalled();
+  let resolveOld;
+  response = new Promise(resolve => { resolveOld = resolve; });
+  const stale = panel.loadInstalled({ preserveScroll: true });
+  panel.setWorkspace('B');
+  response = installedStatus([{ name: 'workspace B' }]);
+  const current = panel.loadInstalled({ preserveScroll: true });
+  assert.match(main.innerHTML, /加载中/);
+  await current;
+  resolveOld(installedStatus([{ name: 'stale' }]));
+  await stale;
+  assert.match(main.innerHTML, />workspace B</);
+  assert.doesNotMatch(main.innerHTML, /stale/);
 });
