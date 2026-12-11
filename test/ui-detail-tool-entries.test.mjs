@@ -52,6 +52,7 @@ function panel(servers = fixture()) {
     call: async (method, args) => { calls.push({ method, ...args }); return { ok: true }; },
   });
   vm.runInContext([
+    'let explorerDetailSequence = 0;',
     section('  let detailConnector =', '  const MARKET_SECTION_PREVIEW_LIMIT'),
     declaration('interpolate'), 'const t = interpolate;', declaration('esc'),
     section('  function resetDetailTools()', '  function openModal('),

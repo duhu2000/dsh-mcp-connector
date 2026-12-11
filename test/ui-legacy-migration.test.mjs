@@ -38,6 +38,7 @@ function panel(respond) {
     let legacyGuidePluginIds = [], detailConnector, detailFailureState, detailNeedsReconfigure,
       detailReconnectKey, detailPrompts, promptPage, detailToolServers, detailGovernance, toolRenderLimit;
     let detailLoadId = 0;
+    function cancelToolParameters() {}
     ${helpers.map(declaration).join('\n')}
     window.__mcp = { ${handlers.map(method).join('\n')} };
   `);
