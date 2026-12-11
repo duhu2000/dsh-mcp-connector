@@ -541,6 +541,7 @@ const server = createServer(async (req, res) => {
   if (method === 'toolDetail' || method === 'toolExplorerDetail') {
     json(res, { ok: true, message: `Mock 工具详情：${params.toolName}`, detail: { tool: {
       connectorId: params.connectorId,
+      connectionKey: params.connectionKey,
       serverName: params.serverName,
       name: params.toolName,
       title: params.toolName,

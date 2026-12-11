@@ -1511,6 +1511,29 @@
   let relocalizeView = null;
   let renderedMarket = null;
   let installedRender = null;
+  let toolDetailTarget = null;
+  let pendingToolRestore = false;
+
+  function normalizeToolTarget(target, view) {
+    if (view !== 'installed' && view !== 'tools') return null;
+    const fields = ['connectionKey', 'serverName', 'toolName'];
+    if (!fields.every((key) => typeof target?.[key] === 'string' && target[key].length > 0 && target[key].length <= 500)) return null;
+    return { connectionKey: target.connectionKey, serverName: target.serverName, toolName: target.toolName };
+  }
+
+  function rememberToolTarget(target) {
+    pendingToolRestore = false;
+    toolDetailTarget = normalizeToolTarget(target, view);
+    // A close during a background render must also clear the saved selection.
+    const state = viewStateReady && viewStateMemory.get(viewStateKey());
+    if (state) state.tool = toolDetailTarget;
+    saveViewState();
+  }
+
+  function cancelToolParameters() {
+    explorerDetailSequence++;
+    if (toolDetailTarget) rememberToolTarget(null);
+  }
 
   function normalizeViewState(value) {
     const text = (s) => typeof s === 'string' ? s.slice(0, 500) : '';
@@ -1518,6 +1541,7 @@
     return {
       view: ['market', 'installed', 'tools'].includes(value?.view) ? value.view : 'market',
       search: text(value?.search),
+      tool: normalizeToolTarget(value?.tool, value?.view),
       category: category(value?.category),
       expanded: Array.isArray(value?.expanded) ? [...new Set(value.expanded.map(category).filter(Boolean))] : [],
       filter: { connectionKey: text(value?.filter?.connectionKey), serverName: text(value?.filter?.serverName),
@@ -1533,7 +1557,7 @@
     if (!viewStateReady || viewStateLoading) return;
     const key = viewStateKey();
     viewStateMemory.delete(key);
-    viewStateMemory.set(key, normalizeViewState({ view, search: searchQuery, category: marketCategory,
+    viewStateMemory.set(key, normalizeViewState({ view, search: searchQuery, category: marketCategory, tool: toolDetailTarget,
       expanded: [...expandedMarketSections], filter: explorerFilter, offset: explorerOffset, scroll: main.scrollTop }));
     while (viewStateMemory.size > 32) viewStateMemory.delete(viewStateMemory.keys().next().value);
   }
@@ -1544,6 +1568,8 @@
     marketCategory = state.category;
     expandedMarketSections.clear(); state.expanded.forEach((value) => expandedMarketSections.add(value));
     explorerFilter = state.filter; explorerOffset = state.offset;
+    toolDetailTarget = state.tool;
+    pendingToolRestore = !!state.tool;
     pendingViewScroll = state.scroll;
     syncTabs();
   }
@@ -1563,6 +1589,10 @@
     if (!isViewRenderCurrent(render)) return;
     if (pendingViewScroll !== null) { main.scrollTop = pendingViewScroll; pendingViewScroll = null; }
     viewStateLoading = false;
+    if (pendingToolRestore) {
+      pendingToolRestore = false;
+      void openVisibleToolParameters(toolDetailTarget, true);
+    }
   }
 
   async function call(method, params, { timeoutMs: timeoutOverride } = {}) {
@@ -1803,6 +1833,8 @@
       updateAvailableWorkspaces(event.data.workspaces);
       if (firstContext || (currentWorkspace?.workspaceId ?? null) !== previousWorkspaceId || JSON.stringify(availableWorkspaces) !== previousWorkspaceOptions) {
         explorerSequence++; explorerDetailSequence++;
+        toolDetailTarget = null; pendingToolRestore = false;
+        installedItems = [];
         explorerData = null; explorerOffset = 0;
         explorerFilter = { connectionKey: '', serverName: '', status: '' };
         closeModal(); closeDetail();
@@ -1868,6 +1900,7 @@
 
   function closeDetail() {
     detailLoadId += 1;
+    explorerDetailSequence++;
     setDetailOpen(false);
   }
 
@@ -2312,6 +2345,7 @@
   }
 
   function openModal(title, bodyHtml) {
+    cancelToolParameters();
     sharingSequence++;
     if (sharingDispose) { sharingDispose(); sharingDispose = null; }
     lastModalFocus = document.activeElement;
@@ -2323,6 +2357,8 @@
 
   async function openToolDetail(serverName, toolName) {
     if (!detailConnector || !toolName) return;
+    const requestId = ++explorerDetailSequence;
+    const connectionKey = detailConnector.connectionKey;
     const result = await call('toolDetail', {
       connectionKey: detailConnector.connectionKey,
       connectorId: detailConnector.id,
@@ -2330,12 +2366,36 @@
       toolName,
       ...workspaceParams(),
     });
+    if (requestId !== explorerDetailSequence) return;
     if (!result.ok) {
       showToast(result.message, false);
       return;
     }
     const tool = result.detail?.tool || {};
     showToolParameters(tool, toolName, serverName);
+    if (connectionKey && view === 'installed') rememberToolTarget({ connectionKey, serverName, toolName });
+  }
+
+  async function openVisibleToolParameters(target, restoring = false) {
+    const requestId = ++explorerDetailSequence;
+    const source = view;
+    const workspace = viewStateKey();
+    const result = await call('toolExplorerDetail', { ...target, ...workspaceParams() });
+    if (requestId !== explorerDetailSequence || source !== view || workspace !== viewStateKey()) return;
+    const tool = result.detail?.tool;
+    if (!result.ok || tool?.connectionKey !== target.connectionKey || tool.serverName !== target.serverName || tool.name !== target.toolName) {
+      rememberToolTarget(null);
+      if (!restoring) showToast(result.message, false);
+      return;
+    }
+    if (restoring && source === 'installed') {
+      const record = installedItems.find((item) => item.key === target.connectionKey);
+      if (!record || record.enabled === false || record.diagnostic?.legacyConflict) { rememberToolTarget(null); return; }
+      void window.__mcp.showConnectionTools(record.key, { cachedOnly: true });
+      $('#tools-disclosure').open = true;
+    }
+    showToolParameters(tool, target.toolName, target.serverName);
+    rememberToolTarget(target);
   }
 
   function schemaSummary(schema, depth = 0, budget = { remaining: 150 }) {
@@ -2407,10 +2467,10 @@
       <div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('知道了')}</button></div>`);
   }
   function closeModal() {
+    cancelToolParameters();
     sharingSequence++;
     if (sharingDispose) { sharingDispose(); sharingDispose = null; }
     firstUseSequence++;
-    explorerDetailSequence++;
     $('#modalMask').classList.remove('show');
     $('#modalMask').setAttribute('aria-hidden', 'true');
     pendingPrompt = null;
@@ -2866,6 +2926,7 @@
     const fields = { 'explorer-connection': 'connectionKey', 'explorer-server': 'serverName', 'explorer-status': 'status' };
     const field = fields[event.target.id];
     if (!field) return;
+    cancelToolParameters();
     explorerFilter[field] = event.target.value;
     if (field === 'connectionKey') explorerFilter.serverName = '';
     explorerOffset = 0; void loadToolExplorer();
@@ -2875,17 +2936,15 @@
     const button = event.target.closest('button');
     if (!button || view !== 'tools') return;
     if (button.hasAttribute('data-explorer-clear')) {
+      cancelToolParameters();
       explorerFilter = { connectionKey: '', serverName: '', status: '' }; explorerOffset = 0; await loadToolExplorer();
     } else if (button.dataset.explorerPage) {
+      cancelToolParameters();
       explorerOffset = Math.max(0, explorerOffset + (button.dataset.explorerPage === 'next' ? 20 : -20)); await loadToolExplorer();
     } else if (button.dataset.explorerDetail !== undefined) {
       const item = explorerData?.items[Number(button.dataset.explorerDetail)];
       if (!item) return;
-      const requestId = ++explorerDetailSequence;
-      const result = await call('toolExplorerDetail', { connectionKey: item.connectionKey, serverName: item.serverName, toolName: item.name, ...workspaceParams() });
-      if (requestId !== explorerDetailSequence || view !== 'tools') return;
-      if (result.ok) showToolParameters(result.detail.tool, item.name, item.serverName);
-      else showToast(result.message, false);
+      await openVisibleToolParameters({ connectionKey: item.connectionKey, serverName: item.serverName, toolName: item.name });
     } else if (button.dataset.explorerAction) {
       const key = button.dataset.key;
       if (explorerBusy.has(key)) return;
@@ -3941,7 +4000,7 @@
       if (result.ok && result.detail?.pendingLegacyDisable?.restartRequired) showLegacyDisableGuide(result.detail.pendingLegacyDisable, { copied: !!result.detail.migrated?.length });
       else showToast(result.message, result.ok);
     },
-    async showConnectionTools(key) {
+    async showConnectionTools(key, options) {
       const record = installedItems.find((item) => item.key === key);
       if (!record) return;
       await window.__mcp.showDetail(record.connectorId, {
@@ -3950,11 +4009,12 @@
         sessionInjectionIssue: sessionInjectionIssueText(record),
         servers: [{ transport: record.transport }],
         description: t('本机连接的工具发现与参数详情；不会执行工具。'),
-      });
+      }, options);
     },
-    async showDetail(connectorId, connectionDescriptor) {
+    async showDetail(connectorId, connectionDescriptor, { cachedOnly = false } = {}) {
       const d = connectionDescriptor || marketItems[connectorId];
       if (!d) return;
+      cancelToolParameters();
       if (d.diagnostic?.legacyConflict) { showLegacyDisableGuide({ conflicts: [d.diagnostic.legacyConflict] }); return; }
       detailConnector = d;
       const oauthReauth = d.connectionState === 'reauth' && d.authMode === 'oauth2-pkce';
@@ -4005,7 +4065,7 @@
         return;
       }
       const [toolsResult, governanceResult] = await Promise.all([
-        call('toolsList', { connectorId, connectionKey: d.connectionKey, ...workspaceParams() }),
+        call('toolsList', { connectorId, connectionKey: d.connectionKey, ...workspaceParams(), cachedOnly }),
         call('governance', {}),
       ]);
       if (loadId !== detailLoadId || !$('#detail-overlay').classList.contains('active')) return;
@@ -4327,6 +4387,7 @@
     else connectStatusEvents({ refreshOnResume: true });
   });
   window.addEventListener('pagehide', () => {
+    explorerDetailSequence++;
     saveViewState();
     notifyDetailState(false);
     pauseStatusEvents();
@@ -4414,13 +4475,15 @@
     const btn = e.target.closest('button[data-view]');
     if (!btn) return;
     view = btn.dataset.view;
+    cancelToolParameters();
     pendingViewScroll = null; main.scrollTop = 0;
-    explorerSequence++; explorerDetailSequence++;
+    explorerSequence++;
     syncTabs();
     refresh();
   });
 
   searchInput.addEventListener('input', (e) => {
+    cancelToolParameters();
     searchQuery = e.target.value.trim();
     pendingViewScroll = null; main.scrollTop = 0;
     explorerSequence++; explorerOffset = 0;

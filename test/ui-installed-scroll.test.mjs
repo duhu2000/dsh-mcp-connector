@@ -42,7 +42,7 @@ function createLoadInstalled({ main, status, migration = { ok: true, detail: {} 
     'searchQuery', 'rowHtml', 'communityCtaHtml',
     'installedEmptyHtml', 't',
     `let installedRender = null, relocalizeView = null, viewRenderSequence = 0, viewStateLoading = false;
-     let pendingViewScroll = null, view = 'installed', workspace = 'A';
+     let pendingViewScroll = null, pendingToolRestore = false, view = 'installed', workspace = 'A';
      const viewStateKey = () => workspace, saveViewState = () => {};
      ${uiSource.slice(uiSource.indexOf('  function beginViewRender('), uiSource.indexOf('  async function call('))}
      ${loadInstalledSource()}
