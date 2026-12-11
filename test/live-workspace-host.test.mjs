@@ -155,3 +155,78 @@ test('real DSH resumes saved sessions using the host interpretation of old direc
     assert.equal(f.denied(agent, toolB), workspace !== 'b');
   }
 });
+
+test('real DSH keeps a resumed workspace closed when the live directory service is unavailable', options, async (t) => {
+  const f = await fixture(t);
+  const id = 'resumed-moved-directory';
+  const seed = f.ctx.sessions.prepare(id, { meta: { cwd: f.a } });
+  const writer = await f.ctx.sessionPersistence.create(seed.header);
+  try {
+    await writer.append([{ type: 'workspace-root/change', data: { cwd: f.b }, seq: 0, time: 1 }]);
+  } finally {
+    await writer.close();
+  }
+  f.workspaces[0].sessionIds.push(id);
+  const handle = await f.ctx.agents.resume({ resumeSessionId: id });
+  const agent = handle.agent;
+  assert.equal(f.ctx.workingDirectory.get(agent.session), f.b);
+  assert.equal(f.workspaceIdForAgent(agent), 'b');
+
+  // 插件重载后的新跟踪器没有目录事件可依，只剩宿主投影；服务不可用时
+  // 创建期 sessionIds（a）不能重新授予工作区 a 的工具。
+  const tracker = createLiveWorkspaceTracker({
+    get: (name) => (name === 'workingDirectory' ? undefined : f.ctx.get(name)),
+    on: f.ctx.on.bind(f.ctx),
+  });
+  try {
+    assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: f.workspaces }), undefined);
+  } finally {
+    tracker.dispose();
+  }
+});
+
+test('real DSH keeps a resumed workspace closed when the directory service reports an empty directory', options, async (t) => {
+  const f = await fixture(t);
+  const id = 'resumed-empty-directory';
+  const seed = f.ctx.sessions.prepare(id, { meta: { cwd: f.a } });
+  const writer = await f.ctx.sessionPersistence.create(seed.header);
+  try {
+    await writer.append([{ type: 'workspace-root/change', data: { cwd: f.b }, seq: 0, time: 1 }]);
+  } finally {
+    await writer.close();
+  }
+  f.workspaces[0].sessionIds.push(id);
+  const handle = await f.ctx.agents.resume({ resumeSessionId: id });
+  const agent = handle.agent;
+  assert.equal(agent.session.header.cwd, f.a);
+
+  // 目录服务还在，却对这个会话返回空目录；sessionProjections 仍是真实宿主投影。
+  // 服务可用期间读到过实时目录、插件重载后读到空目录，都不能退回创建期 sessionIds（a）。
+  const tracker = createLiveWorkspaceTracker({
+    get: (name) => (name === 'workingDirectory' ? { get: () => '' } : f.ctx.get(name)),
+    on: f.ctx.on.bind(f.ctx),
+  });
+  try {
+    assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: f.workspaces }), undefined);
+  } finally {
+    tracker.dispose();
+  }
+});
+
+test('real DSH keeps creation membership when the host confirms the original directory', options, async (t) => {
+  const f = await fixture(t);
+  const agent = await f.harness.create('empty-directory-same-root', {}, { cwd: f.a });
+  f.workspaces[0].sessionIds.push(agent.id);
+
+  // 目录服务返回空目录，但权威投影确认会话仍在创建期目录 a：此时创建期归属仍然成立，
+  // 不能因为一次读不到就把工作区 a 的工具也藏起来。
+  const tracker = createLiveWorkspaceTracker({
+    get: (name) => (name === 'workingDirectory' ? { get: () => '' } : f.ctx.get(name)),
+    on: f.ctx.on.bind(f.ctx),
+  });
+  try {
+    assert.equal(tracker.resolveWorkspaceId(agent, { workspaces: f.workspaces }), 'a');
+  } finally {
+    tracker.dispose();
+  }
+});
