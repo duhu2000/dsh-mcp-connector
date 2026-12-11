@@ -122,3 +122,64 @@ test('late tool lookup cannot open a detail after workspace navigation', async (
   resolve({ok:true,detail:{tool:{connectionKey:'key',serverName:'srv',name:'read'}}});
   await result;
 });
+
+
+function nativePanel() {
+  const fixture = create(host());
+  const { context, run } = fixture;
+  const masks = new Set();
+  const events = [];
+  Object.assign(context, {
+    $: selector => ({
+      classList: { contains: () => masks.has(selector) },
+      replaceChildren() { events.push('clear modal'); },
+    }),
+    pauseStatusEvents() { events.push('pause'); },
+    connectStatusEvents({ refreshOnResume }) { events.push(refreshOnResume ? 'resume' : 'connect'); },
+    closeModal() { run('rememberToolTarget(null)'); events.push('close modal'); },
+    closeDetail() { events.push('close detail'); },
+    promptRequestId: null,
+  });
+  const start = script.indexOf('    suspendNativePanel()');
+  const end = script.indexOf('    },', script.indexOf('    resumeNativePanel()', start));
+  assert.ok(start > 0 && end > start);
+  run('window.__mcp = { ' + script.slice(start, end + 5) + ' }');
+  run("currentWorkspace = { workspaceId: 'A' }; view = 'installed'; main.scrollTop = 643");
+  return { ...fixture, masks, events, panel: context.window.__mcp };
+}
+
+test('parking keeps scroll scoped to its confirmed workspace and resumes a single subscription', () => {
+  const { panel, context, run, events } = nativePanel();
+  assert.equal(panel.suspendNativePanel(), true);
+  context.main.scrollTop = 0;
+  run('saveViewState()');
+  assert.equal(run('viewStateMemory.get(viewStateKey()).scroll'), 643);
+  assert.equal(panel.canResumeNativePanel(undefined), false);
+  assert.equal(panel.canResumeNativePanel('B'), false);
+  assert.equal(panel.canResumeNativePanel('A'), true);
+  panel.resumeNativePanel();
+  assert.equal(context.main.scrollTop, 643);
+  assert.deepEqual(events, ['clear modal', 'pause', 'resume']);
+});
+
+test('open forms, confirmations and unfinished requests follow the normal unload path', () => {
+  const { panel, masks, events, run } = nativePanel();
+  for (const selector of ['#modalMask', '#confirmMask', '#detail-overlay']) {
+    masks.add(selector);
+    assert.equal(panel.suspendNativePanel(), false);
+    masks.delete(selector);
+  }
+  run('activeApiCalls++');
+  assert.equal(panel.suspendNativePanel(), false);
+  assert.deepEqual(events, []);
+});
+
+test('parking a parameter dialog hides it and queues its identity for fresh visibility validation', () => {
+  const { panel, run, masks, events } = nativePanel();
+  run("rememberToolTarget({connectionKey: 'one', serverName: 'srv', toolName: 'read'})");
+  masks.add('#modalMask');
+  assert.equal(panel.suspendNativePanel(), true);
+  assert.deepEqual(events, ['close modal', 'close detail', 'clear modal', 'pause']);
+  assert.equal(run('pendingToolRestore'), true);
+  assert.equal(run('toolDetailTarget.connectionKey'), 'one');
+});
