@@ -46,7 +46,7 @@ function panel({ hidden = false, supportsEvents = true } = {}) {
   }
 
   const context = vm.createContext({
-    document, window, view: 'market',
+    document, window, view: 'market', nativePanelScroll: null,
     EventSource: supportsEvents ? MockEventSource : undefined,
     setTimeout(callback, delay) {
       const id = ++nextTimer;

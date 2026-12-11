@@ -1504,6 +1504,7 @@
       return host[key];
     } catch { return new Map(); }
   })();
+  let nativePanelScroll = null;
   let viewStateReady = window.parent === window;
   let viewRenderSequence = 0;
   let viewStateLoading = false;
@@ -1554,7 +1555,7 @@
   function viewStateKey() { return JSON.stringify([currentWorkspace?.workspaceId ?? null]); }
 
   function saveViewState() {
-    if (!viewStateReady || viewStateLoading) return;
+    if (!viewStateReady || viewStateLoading || nativePanelScroll !== null) return;
     const key = viewStateKey();
     viewStateMemory.delete(key);
     viewStateMemory.set(key, normalizeViewState({ view, search: searchQuery, category: marketCategory, tool: toolDetailTarget,
@@ -1595,10 +1596,12 @@
     }
   }
 
+  let activeApiCalls = 0;
   async function call(method, params, { timeoutMs: timeoutOverride } = {}) {
     const controller = new AbortController();
     const timeoutMs = timeoutOverride || API_TIMEOUTS[method] || DEFAULT_API_TIMEOUT_MS;
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    activeApiCalls++;
     try {
       const res = await fetch(API, {
         method: 'POST',
@@ -1619,6 +1622,7 @@
       }
       return { ok: false, message: t('无法连接 MCP 连接器服务：{error}', { error: error?.message || error }) };
     } finally {
+      activeApiCalls--;
       clearTimeout(timer);
     }
   }
@@ -3466,6 +3470,33 @@
   }
 
   window.__mcp = {
+    suspendNativePanel() {
+      if (!viewStateReady || !currentWorkspace?.workspaceId || activeApiCalls || viewStateLoading
+        || $('#confirmMask').classList.contains('show') || promptRequestId
+        || (!toolDetailTarget && ($('#modalMask').classList.contains('show') || $('#detail-overlay').classList.contains('active')))) return false;
+      const target = toolDetailTarget;
+      const scroll = main.scrollTop;
+      if (target) {
+        closeModal();
+        closeDetail();
+        rememberToolTarget(target);
+        pendingToolRestore = true;
+      }
+      // Closed configuration dialogs can still contain input values.
+      $('#modal').replaceChildren();
+      saveViewState();
+      nativePanelScroll = scroll;
+      pauseStatusEvents();
+      return true;
+    },
+    canResumeNativePanel(workspaceId) {
+      return nativePanelScroll !== null && !!workspaceId && currentWorkspace?.workspaceId === workspaceId;
+    },
+    resumeNativePanel() {
+      main.scrollTop = nativePanelScroll;
+      nativePanelScroll = null;
+      connectStatusEvents({ refreshOnResume: true });
+    },
     async authorizeCustom(key, button) {
       button.disabled = true;
       button.textContent = t('正在授权…');
@@ -4320,20 +4351,20 @@
   }
 
   function scheduleStatusRefresh() {
-    if (document.hidden) return;
+    if (document.hidden || nativePanelScroll !== null) return;
     statusRefreshPending = true;
     if (statusRefreshRunning) return;
     clearTimeout(statusRefreshTimer);
     statusRefreshTimer = setTimeout(async () => {
       statusRefreshTimer = null;
       statusRefreshPending = false;
-      if (document.hidden) return;
+      if (document.hidden || nativePanelScroll !== null) return;
       statusRefreshRunning = true;
       try {
         if (view === 'tools') await loadToolExplorer();
         else if (view === 'market') await loadMarket({ checkHealth: false, background: true });
         else await loadInstalled({ preserveScroll: true });
-        if (!document.hidden) await refreshOpenToolDetail();
+        if (!document.hidden && nativePanelScroll === null) await refreshOpenToolDetail();
       } finally {
         statusRefreshRunning = false;
         if (statusRefreshPending) scheduleStatusRefresh();
@@ -4342,7 +4373,7 @@
   }
 
   function connectStatusEvents({ refreshOnResume = false } = {}) {
-    if (document.hidden || statusEventSource) return;
+    if (document.hidden || nativePanelScroll !== null || statusEventSource) return;
     if (typeof EventSource !== 'function') {
       if (refreshOnResume) scheduleStatusRefresh();
       return;
