@@ -111,6 +111,8 @@ dsh plugin --profile web add dsh-mcp-connector
 
 Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 进程再启动，只刷新网页不会重新加载后端插件。
 
+在「市场」搜索问题关键词，或在「已安装」找到对应连接器。若有「查看 N 个使用场景」入口，可筛选该连接器的问题，选题后查看详情。按需连接并回到所选场景，填写参数、预览草稿，再自行发送。可在「工具」核对来源和参数。
+
 **先完成一件事：**[查询一家企业的简介](docs/tutorials/ONE-SUCCESS-CASE.md)，按步骤核对授权、工具来源和真实返回。想写体验文章？使用[社区分享素材包](docs/tutorials/SHARING-KIT.md)，包含演示素材、文章提纲和脱敏记录模板。
 
 首次使用建议依次确认：连接已保存且范围正确 → “工具”页能找到预期工具与来源 → 在正常 DSH 会话中通过 Host 审批链完成一次服务商许可的只读调用。缓存可见不等于当前服务可调用。
@@ -177,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.126（2026-12-11）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.127（2026-12-14）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -217,6 +219,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 - [用户手册：安装、授权、诊断、兼容性与故障排查](docs/USER-GUIDE.md)
 - [首次成功入口：安装、连接、找工具和首次只读调用](docs/tutorials/README.md)
 - [任务教程：JSON 迁移、OAuth 诊断、跨连接找工具与恢复](docs/USER-GUIDE.md#按任务开始)
+- [企查查使用场景](docs/tutorials/QCC-SCENARIOS.md) · [工商变更与报道日期](docs/tutorials/QCC-SCENARIOS.md#changes) · [直接持股与认缴出资](docs/tutorials/QCC-SCENARIOS.md#shares) · [同名企业与曾用名](docs/tutorials/QCC-SCENARIOS.md#identity)
 - [配置备份：脱敏导出、快照与恢复边界](docs/CONFIG-BACKUP.md)
 - [连接作用域：project/global 继承、复制、移动与回滚](docs/CONNECTION-SCOPES.md)
 - [连接、Server 与 Tool 治理](docs/TOOL-GOVERNANCE.md)
@@ -311,7 +314,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.126`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.126](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.126)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.127`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.127](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.127)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。

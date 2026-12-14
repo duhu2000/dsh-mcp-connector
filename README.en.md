@@ -99,6 +99,8 @@ Fully restart DeepSeek Harness Desktop or `dsh web` after installation or upgrad
 
 For Desktop, fully quit and relaunch the application. For Web, stop the existing `dsh web` process and start it again; refreshing the browser does not reload backend plugins.
 
+Search **Market** with keywords from your question or find the connector in **Installed**. If the connector offers use cases, open its list, filter the questions, then choose one to see the details. Connect if needed, return to the selected use case, and preview your draft before you send it. Check the tool source and parameters in **Tools**.
+
 **Complete one task first:** [look up one company's profile](docs/tutorials/ONE-SUCCESS-CASE.md) (Chinese), checking authorization, tool source, and the actual result. For an independent review, use the [community sharing kit](docs/tutorials/SHARING-KIT.md) (Chinese): demo assets, an article outline, and a redacted evidence template.
 
 For a first successful use, confirm the connection and scope in Installed, find the expected tool and source in Tools, then complete one provider-permitted read-only call through the normal DSH Host approval flow. Cached visibility alone does not prove that a service is currently callable.
@@ -163,7 +165,7 @@ As of 2026-12-02, the public Registry publishes 145 connector descriptors. After
 | Connection diagnostics and last-success cache |  |
 | ![Connection diagnostics](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/en/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.126 (2026-12-11), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
+<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.127 (2026-12-14), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
 
 ## Installation
 
@@ -203,6 +205,7 @@ The detailed [Chinese user guide](docs/USER-GUIDE.md) covers category browsing, 
 - [User guide: installation, authorization, diagnostics, compatibility, and troubleshooting](docs/USER-GUIDE.md)
 - [First-success guide: install, connect, find a tool, and make a read-only call (Chinese)](docs/tutorials/README.md)
 - [Task guides: JSON migration, OAuth diagnostics, and cross-connection tool recovery](docs/USER-GUIDE.md#按任务开始)
+- [QCC use cases (Chinese)](docs/tutorials/QCC-SCENARIOS.md) · [Registration changes and news dates](docs/tutorials/QCC-SCENARIOS.md#changes) · [Direct ownership and subscribed capital](docs/tutorials/QCC-SCENARIOS.md#shares) · [Companies with the same name and former names](docs/tutorials/QCC-SCENARIOS.md#identity)
 - [Connection scopes: project/global inheritance, copy, move, and rollback](docs/CONNECTION-SCOPES.md)
 - [Connection, Server, and Tool governance](docs/TOOL-GOVERNANCE.md)
 - [Per-session tool activation, TTL, and Host safety boundary](docs/SESSION-TOOL-INJECTION.md)
@@ -304,7 +307,7 @@ npm run dev:ui
 
 Every Registry merge regenerates `catalog-stats.json`; an hourly workflow in this repository synchronizes the Chinese and English product copy plus a local stats snapshot. The static npm README updates with package releases, while the live badges above read the Registry directly and therefore stay current without another npm release.
 
-<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.126`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.126](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.126).<!-- /generated:version -->
+<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.127`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.127](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.127).<!-- /generated:version -->
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md) for the Desktop release checklist.
 
