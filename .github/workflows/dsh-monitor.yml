@@ -1,0 +1,71 @@
+name: DSH host and market monitoring
+
+on:
+  schedule:
+    - cron: '19 * * * *'
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  push:
+    branches: [main]
+    paths:
+      - package.json
+      - .github/workflows/dsh-monitor.yml
+      - scripts/check-dsh-hosts.mjs
+      - scripts/check-market-visibility.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-host-and-market-monitor
+  cancel-in-progress: false
+
+jobs:
+  hosts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Compare DSH channels with CI, checkout and published connector
+        run: npm run host:check
+
+  visibility:
+    name: Default dsh-market search (DSH ${{ matrix.host }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0.3.0-rc.1, 0.3.0-rc.2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Install tested DSH and pinned market backend in separate directories
+        run: |
+          npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
+          npm install --prefix .market-runtime --ignore-scripts --legacy-peer-deps --no-audit --no-fund dshmarket@1.88.2 react@18.3.1
+      - name: Get matching public search code from dsh-market v1.88.2
+        uses: actions/checkout@v7
+        with:
+          repository: dsh-market/dsh-market
+          ref: 57aca961c8ace7115f7913b8ae0e7a3aadd66c9d
+          path: .market-runtime/market-source
+          persist-credentials: false
+          sparse-checkout: src
+      - name: Check global and China catalogs using the default host filter
+        env:
+          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
+        run: npm run market:visibility
