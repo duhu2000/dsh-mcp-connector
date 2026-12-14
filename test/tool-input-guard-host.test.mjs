@@ -17,6 +17,8 @@ if (process.env.DSH_HOST_INTEGRATION_ANCHOR) {
   if (typeof host.ToolRuntime.prototype.selectExecutor === 'function') {
     const executorRequire = createRequire(require.resolve('@deepseek-ai/dsh-agent-loop'));
     host.native = await import(pathToFileURL(executorRequire.resolve('@deepseek-ai/dsh-tool-executor-native')).href);
+  } else if (typeof host.ToolRuntime.prototype.setRoot === 'function') {
+    host.native = await load('@deepseek-ai/dsh-tool-registry-native');
   }
 }
 

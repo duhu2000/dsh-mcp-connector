@@ -119,6 +119,29 @@ jobs:
           DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
         run: node --test test/session-injection-host.test.mjs
 
+  host-03:
+    name: DSH 0.3.0-rc.1 bundle and MCP (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Install isolated DSH runtime
+        run: npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.1
+      - name: Bundle admission, session isolation, stdio and loopback HTTP
+        env:
+          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+          DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+          DSH_SESSION_HOST_VERSION: 0.3.0-rc.1
+        run: >-
+          node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
+          test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs
+
   smart-host:
     name: Smart mode Host (${{ matrix.os }}, 0.2.2-rc.1)
     runs-on: ${{ matrix.os }}
@@ -190,7 +213,7 @@ jobs:
   pr-package:
     name: PR test package
     if: github.event_name == 'pull_request'
-    needs: [test, windows, zod-compat, host-visibility, smart-host, fresh-install]
+    needs: [test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
