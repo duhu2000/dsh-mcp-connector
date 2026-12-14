@@ -99,11 +99,7 @@ Fully restart DeepSeek Harness Desktop or `dsh web` after installation or upgrad
 
 For Desktop, fully quit and relaunch the application. For Web, stop the existing `dsh web` process and start it again; refreshing the browser does not reload backend plugins.
 
-**Verify a Chinese company** · Examples in Chinese
-
-[Registration changes and news dates](docs/tutorials/QCC-SCENARIOS.md#changes) · [Direct ownership and subscribed capital](docs/tutorials/QCC-SCENARIOS.md#shares) · [Namesakes and former company names](docs/tutorials/QCC-SCENARIOS.md#identity)
-
-In versions with **QCC scenarios**, select a question card on the Market home page or open the top-level tab to browse by category or search by keyword. Enter the company name, optionally include your original question, and preview the draft. You choose when to send it. Previewing runs no query. If the tab is missing, use the [QCC task templates (Chinese)](docs/tutorials/QCC-SCENARIOS.md).
+Search **Market** with keywords from your question or find the connector in **Installed**. If the connector offers use cases, open its list, filter the questions, then choose one to see the details. Connect if needed, return to the selected use case, and preview your draft before you send it. Check the tool source and parameters in **Tools**.
 
 **Complete one task first:** [look up one company's profile](docs/tutorials/ONE-SUCCESS-CASE.md) (Chinese), checking authorization, tool source, and the actual result. For an independent review, use the [community sharing kit](docs/tutorials/SHARING-KIT.md) (Chinese): demo assets, an article outline, and a redacted evidence template.
 
@@ -209,6 +205,7 @@ The detailed [Chinese user guide](docs/USER-GUIDE.md) covers category browsing, 
 - [User guide: installation, authorization, diagnostics, compatibility, and troubleshooting](docs/USER-GUIDE.md)
 - [First-success guide: install, connect, find a tool, and make a read-only call (Chinese)](docs/tutorials/README.md)
 - [Task guides: JSON migration, OAuth diagnostics, and cross-connection tool recovery](docs/USER-GUIDE.md#按任务开始)
+- [QCC use cases (Chinese)](docs/tutorials/QCC-SCENARIOS.md) · [Registration changes and news dates](docs/tutorials/QCC-SCENARIOS.md#changes) · [Direct ownership and subscribed capital](docs/tutorials/QCC-SCENARIOS.md#shares) · [Companies with the same name and former names](docs/tutorials/QCC-SCENARIOS.md#identity)
 - [Connection scopes: project/global inheritance, copy, move, and rollback](docs/CONNECTION-SCOPES.md)
 - [Connection, Server, and Tool governance](docs/TOOL-GOVERNANCE.md)
 - [Per-session tool activation, TTL, and Host safety boundary](docs/SESSION-TOOL-INJECTION.md)

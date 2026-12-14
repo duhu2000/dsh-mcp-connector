@@ -26,22 +26,34 @@ try {
   const frame = page.frameLocator('iframe');
   await frame.locator('.card').first().waitFor();
   assert.equal(await frame.locator('#tab-market').innerText(), '市场');
-  // In the mock, navigating a task must not launch a draft or request any business tool.
-  await frame.locator('[data-qcc-pick="P01"]').click();
-  await frame.locator('.qcc-recipe[data-scenario="P01"][open]').waitFor();
-  await frame.locator('.qcc-recipe[data-scenario="P02"] summary').click();
-  assert.equal(await frame.locator('.qcc-recipe[open]').count(), 1);
+  // The generic tabs and unrelated cards stay independent of scenario discovery.
+  assert.deepEqual(await frame.locator('#tabs [data-view]').evaluateAll(nodes => nodes.map(n => n.dataset.view)),
+    ['market', 'installed', 'tools']);
+  assert.equal(await frame.locator('.card[data-id="wind-stock-data"] [data-scenarios]').count(), 0);
+  const company = frame.locator('.card[data-id="qcc-company"] [data-scenarios]').first();
+  await company.focus();
+  await page.keyboard.press('Enter');
+  await frame.locator('#scenario-browser').waitFor();
+  assert.equal(await frame.locator('[data-scenario-pick]').count(), 27);
+  assert.equal(await frame.locator('#detail-overlay.active').count(), 0);
+  await frame.locator('#scenario-search').fill('本机文件');
+  assert.equal(await frame.locator('[data-scenario-pick]').count(), 0);
+  await frame.locator('#scenario-clear').click();
+  await frame.locator('[data-scenario-pick="P01"]').click();
+  await frame.locator('.scenario-recipe[data-scenario="P01"][open]').waitFor();
+  await frame.locator('.scenario-recipe[data-scenario="P02"] summary').click();
+  assert.equal(await frame.locator('.scenario-recipe[open]').count(), 1);
   await frame.locator('#detail-try-btn').click();
   await frame.locator('#prompt-company').fill('示例甲公司');
   assert.match(await frame.locator('#scenario-preview').innerText(), /股东/);
   assert.equal(await page.locator('#mock-draft').isVisible(), false);
   await frame.locator('#modalMask').click({ position: { x: 2, y: 80 } });
   await frame.locator('#detail-close').click();
-  await frame.locator('[data-qcc-all]').click();
-  await frame.locator('[data-qcc-filter="qcc-document"]').click();
-  assert.equal(await frame.locator('[data-qcc-pick]').count(), 3);
-  await frame.locator('[data-qcc-clear]').click();
-  assert.equal(await frame.locator('[data-qcc-pick]').count(), 37);
+  await frame.locator('#tab-installed').click();
+  await frame.locator('[data-scenarios="qcc-company:history"]').click();
+  assert.deepEqual(await frame.locator('[data-scenario-pick]').evaluateAll(nodes => nodes.map(n => n.dataset.scenarioPick)),
+    ['P19','P20','P21','P22']);
+  await page.keyboard.press('Escape');
   await frame.locator('#tab-market').click();
   await frame.locator('.card').first().waitFor();
   await frame.getByRole('button', { name: 'English', exact: true }).waitFor();
@@ -49,7 +61,7 @@ try {
   await page.keyboard.press('Enter');
   await frame.locator('#tab-market').filter({ hasText: 'Market' }).waitFor();
   assert.equal(await frame.locator('html').getAttribute('lang'), 'en');
-  assert.equal(await frame.locator('#tab-scenarios').innerText(), 'QCC scenarios');
+  assert.match(await company.innerText(), /Browse scenarios/);
   const rail = frame.locator('.category-chips');
   // Let a smooth scroll finish before deciding whether another click is needed.
   const scrollCategories = async button => {

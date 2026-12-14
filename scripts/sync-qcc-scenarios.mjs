@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { loadBundledCatalog } from '../lib/catalog.js';
+import { loadBundledCatalog, scenarioGuideUrl } from '../lib/catalog.js';
 
 export function renderScenarioGuide(existing) {
   const eol = existing.includes('\r\n') ? '\r\n' : '\n';
@@ -9,18 +9,15 @@ export function renderScenarioGuide(existing) {
   const lines = [marker];
   const code = value => '`' + value + '`';
   for (const card of loadBundledCatalog()) {
-    const prompts = card.prompts.filter(p => p.qccCase);
+    const prompts = card.prompts.filter(p => p.scenario && card.auth.issuer === 'https://agent.qcc.com');
     if (!prompts.length) continue;
     lines.push('', '<a id="' + card.id + '"></a>', '## ' + card.name, '');
     for (const p of prompts) {
-      const r = p.qccCase;
-      const server = card.servers.find(s => s.serverKey === p.server).serverName;
-      const url = new URL('https://agent.qcc.com' + r.path);
-      url.search = new URLSearchParams({ utm_source: 'github', utm_medium: 'referral',
-        utm_campaign: 'qcc_scenarios', utm_content: r.id });
+      const r = p.scenario;
+      const url = scenarioGuideUrl(card, r, 'github');
       lines.push('<a id="' + r.id.toLowerCase() + '"></a>', '### ' + r.id + ' · ' + p.title,
         '', r.question, '', '> ' + p.text, '',
-        '- **工具** ' + code(server) + ' / ' + r.tools.map(code).join(' → ') + ' · [查看企查查说明](' + url.href + ')',
+        '- **工具** ' + code(r.serverName) + ' / ' + r.tools.map(code).join(' → ') + ' · [查看企查查说明](' + url + ')',
         '- **输入** ' + r.input, '- **核验** ' + r.success, '');
     }
   }

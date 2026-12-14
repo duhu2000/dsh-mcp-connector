@@ -111,11 +111,7 @@ dsh plugin --profile web add dsh-mcp-connector
 
 Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 进程再启动，只刷新网页不会重新加载后端插件。
 
-**按问题查企业**
-
-[工商变更与报道日期怎么区分？](docs/tutorials/QCC-SCENARIOS.md#changes) · [直接持股和认缴出资怎么核对？](docs/tutorials/QCC-SCENARIOS.md#shares) · [同名企业和曾用名怎么区分？](docs/tutorials/QCC-SCENARIOS.md#identity)
-
-在支持此功能的版本中，点击市场首页的问题卡，或打开顶部「企查查场景」按类别和关键词查找。填写企业名称，可附上原问题，预览后带入会话草稿。由你核对并发送，预览不会发起查询。若未看到入口，可直接使用[企查查场景手册](docs/tutorials/QCC-SCENARIOS.md)中的提问模板。
+在「市场」搜索问题关键词，或在「已安装」找到对应连接器。若有「查看 N 个使用场景」入口，可筛选该连接器的问题，选题后查看详情。按需连接并回到所选场景，填写参数、预览草稿，再自行发送。可在「工具」核对来源和参数。
 
 **先完成一件事：**[查询一家企业的简介](docs/tutorials/ONE-SUCCESS-CASE.md)，按步骤核对授权、工具来源和真实返回。想写体验文章？使用[社区分享素材包](docs/tutorials/SHARING-KIT.md)，包含演示素材、文章提纲和脱敏记录模板。
 
@@ -223,6 +219,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 - [用户手册：安装、授权、诊断、兼容性与故障排查](docs/USER-GUIDE.md)
 - [首次成功入口：安装、连接、找工具和首次只读调用](docs/tutorials/README.md)
 - [任务教程：JSON 迁移、OAuth 诊断、跨连接找工具与恢复](docs/USER-GUIDE.md#按任务开始)
+- [企查查使用场景](docs/tutorials/QCC-SCENARIOS.md) · [工商变更与报道日期](docs/tutorials/QCC-SCENARIOS.md#changes) · [直接持股与认缴出资](docs/tutorials/QCC-SCENARIOS.md#shares) · [同名企业与曾用名](docs/tutorials/QCC-SCENARIOS.md#identity)
 - [配置备份：脱敏导出、快照与恢复边界](docs/CONFIG-BACKUP.md)
 - [连接作用域：project/global 继承、复制、移动与回滚](docs/CONNECTION-SCOPES.md)
 - [连接、Server 与 Tool 治理](docs/TOOL-GOVERNANCE.md)

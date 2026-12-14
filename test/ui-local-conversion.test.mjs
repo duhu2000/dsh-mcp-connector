@@ -30,7 +30,7 @@ test('本机引导路径只保存聚合计数和去重后的公开连接器 ID',
   assert.deepEqual(f.localConversionSnapshot(), {
     quickStartOpened: 2,
     recommendedOpened: 1,
-    qccHome: 0, qccLibrary: 0, qccPreview: 0, qccGuide: 0,
+    scenarioMarket: 0, scenarioInstalled: 0, scenarioPick: 0, scenarioPreview: 0, scenarioGuide: 0,
     connectedConnectors: 1,
     discoveredConnectors: 1,
   });
@@ -43,7 +43,7 @@ test('损坏或不可用的 localStorage 安全降级，不影响连接流程', 
   assert.deepEqual(corrupt.localConversionSnapshot(), {
     quickStartOpened: 0,
     recommendedOpened: 0,
-    qccHome: 0, qccLibrary: 0, qccPreview: 0, qccGuide: 0,
+    scenarioMarket: 0, scenarioInstalled: 0, scenarioPick: 0, scenarioPreview: 0, scenarioGuide: 0,
     connectedConnectors: 0,
     discoveredConnectors: 0,
   });
@@ -61,9 +61,9 @@ test('本机引导路径有固定上限，不接受空或超长连接器 ID', ()
   assert.equal(f.recordLocalConversion('connectionSucceeded', 'x'.repeat(257)), false);
 });
 
-test('QCC counter events never retain a task, company, search, or URL', () => {
+test('Scenario counter events never retain a task, company, search, or URL', () => {
   const f = fixture();
-  for (const key of ['qccHome', 'qccLibrary', 'qccPreview', 'qccGuide']) {
+  for (const key of ['scenarioMarket', 'scenarioInstalled', 'scenarioPick', 'scenarioPreview', 'scenarioGuide']) {
     assert.equal(f.recordLocalConversion(key, 'private-subject'), true);
     assert.equal(f.localConversionSnapshot()[key], 1);
   }

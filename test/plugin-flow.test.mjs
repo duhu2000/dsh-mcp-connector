@@ -2291,6 +2291,8 @@ test('旧插件交接期间不刷新；重启按最后轮换的工商与法律�
   assert.deepEqual(company.diagnostic.legacyConflict.serverNames, ['qcc-company', 'qcc-risk']);
   const installed = await first.webCall('status');
   for (const item of installed.detail.items) assert.deepEqual(item.diagnostic.legacyConflict.serverNames, [item.serverName]);
+  const blocked = await first.webCall('status', { includeScenarios: true });
+  assert.ok(blocked.detail.items.every(item => !item.prompts), 'do not offer scenarios for conflicting providers');
   assert.equal(first.loader.entries.size, 2);
   assert.deepEqual((await first.webCall('migrationPreview', { scanStored: true })).detail.pendingLegacyDisable.pluginIds,
     ['qcc-mcp-oauth', 'qcc-legal-mcp-oauth']);
@@ -2308,6 +2310,12 @@ test('旧插件交接期间不刷新；重启按最后轮换的工商与法律�
   assert.equal(clean.loader.entries.get('mcp-qcc-legal-case').disabled, false);
   assert.equal(clean.loader.entries.get('mcp-qcc-legal-case').options.config.serverName, 'qcc-case');
   assert.deepEqual((await clean.webCall('migrationPreview', { scanStored: true })).detail.pendingLegacyDisable.conflicts, []);
+  assert.ok((await clean.webCall('status')).detail.items.every(item => !item.prompts));
+  const scoped = await clean.webCall('status', { includeScenarios: true });
+  const scenarios = Object.fromEntries(scoped.detail.items.map(item => [item.serverName, item.prompts?.map(p => p.scenario.id)]));
+  assert.deepEqual(scenarios['qcc-company'], ['P01','P02','P03','P04','P05','P06','X01']);
+  assert.deepEqual(scenarios['qcc-risk'], ['P07','P08','P09','P10']);
+  assert.deepEqual(scenarios['qcc-case'], ['P29','P30']);
 });
 
 test('升级前已停用旧插件时，旧格式连接采用较新授权并保留已轮换的新凭据', async () => {

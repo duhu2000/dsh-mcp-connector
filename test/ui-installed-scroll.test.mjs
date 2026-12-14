@@ -67,15 +67,7 @@ test('scheduleStatusRefresh 保留滚动，其余调用点保持默认归零', (
   assert.equal(preservedCalls.length, 1, '只有 SSE 状态刷新走 preserveScroll');
   const bareAwaitCalls = uiSource.match(/await loadInstalled\(\);/g) ?? [];
   assert.equal(bareAwaitCalls.length, 5, '编辑配置 / 本地参数 / 重命名 / 迁移两处仍不保留滚动');
-  const refresh = new Function('view', 'loadToolExplorer', 'loadMarket', 'loadInstalled',
-    uiSource.slice(uiSource.indexOf('  function refresh()'), uiSource.indexOf('  function syncTabs()')) + '; return refresh();');
-  for (const view of ['market', 'scenarios', 'installed', 'tools']) {
-    const called = refresh(view, () => 'tools', () => 'market', (...args) => {
-      assert.deepEqual(args, [], '普通刷新已安装列表时仍默认归零');
-      return 'installed';
-    });
-    assert.equal(called, view === 'scenarios' ? 'market' : view);
-  }
+  assert.match(uiSource, /function refresh\(\) \{ return view === 'tools' \? loadToolExplorer\(\) : view === 'market' \? loadMarket\(\) : loadInstalled\(\); \}/);
 });
 
 test('preserveScroll: true 时三个出口都把滚动位置还原', async () => {

@@ -6,9 +6,9 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeConnectorDescriptor } from '../lib/schema.js';
-import { loadBundledCatalog, auditDescriptor, auditRawDescriptor, mergeCatalog, bundledTemplateReferences } from '../lib/catalog.js';
+import { loadBundledCatalog, installedScenarioFields, auditDescriptor, auditRawDescriptor, mergeCatalog, bundledTemplateReferences } from '../lib/catalog.js';
 import { normalizeGovernanceMutation, publicToolName, resolveGovernancePolicy } from '../lib/governance.js';
-import { ConnectionScopeService, bindingForConnection, scopeLabel } from '../lib/connection-scopes.js';
+import { ConnectionScopeService, bindingForConnection, connectionVisibleInWorkspace, scopeLabel } from '../lib/connection-scopes.js';
 import { browseToolCatalog, createToolCatalogRecord } from '../lib/tool-catalog-cache.js';
 import { jsonImportTarget, previewJsonEntries } from '../lib/connectors/json-import-preview.js';
 import { createTranslator } from '../lib/i18n/index.js';
@@ -287,20 +287,26 @@ const server = createServer(async (req, res) => {
     })) } }); return;
   }
   if (method === 'status') {
-    const items = catalog.filter((item) => connected.has(item.id)).flatMap((item) => item.servers.map((server) => ({
-      key: `${item.id}:${server.serverKey}`,
-      connectorId: item.id,
-      name: item.name,
-      serverName: server.serverName,
-      endpoint: server.url || server.command || '本地 Mock',
-      authMode: item.auth.mode === 'oauth2-pkce' ? 'oauth' : item.auth.mode,
-      enabled: true,
-      connectionState: healthStates.get(item.id) ?? 'configured',
-      scope: {
-        binding: scopeService.binding(`${item.id}:${server.serverKey}`),
-        label: scopeLabel(scopeService.binding(`${item.id}:${server.serverKey}`), new Map([[mockWorkspace.workspaceId, mockWorkspace.title]])),
-      },
-    })));
+    const names = new Map(mockWorkspaces.map(w => [w.workspaceId, w.title]));
+    const items = catalog.filter(item => connected.has(item.id)).flatMap(item => item.servers.map(server => {
+      const key = `${item.id}:${server.serverKey}`;
+      const binding = scopeService.binding(key);
+      const visibleInWorkspace = connectionVisibleInWorkspace(binding, params.workspaceId);
+      const authMode = item.auth.mode === 'oauth2-pkce' ? 'oauth' : item.auth.mode;
+      const kind = authMode === 'oauth' ? 'oauth' : 'manual';
+      return {
+        key, kind, connectorId: item.id, name: item.name,
+        serverName: server.serverName, transport: server.transport,
+        endpoint: server.url || server.command || '本地 Mock',
+        authMode, enabled: true,
+        connectionState: healthStates.get(item.id) ?? 'configured',
+        scope: { binding, label: scopeLabel(binding, names), visibleInWorkspace },
+        ...installedScenarioFields(item, { ...server, connectorId: item.id, kind, auth: { mode: authMode } }, {
+          includeScenarios: params.includeScenarios, visibleInWorkspace, issuer: item.auth.issuer,
+          authorizedResources: [server.oauthResource ?? server.url],
+        }),
+      };
+    }));
     const scopeDocument = scopeService.snapshot();
     json(res, { ok: true, detail: { items, scope: {
       revision: scopeDocument.revision,
@@ -469,7 +475,15 @@ const server = createServer(async (req, res) => {
   }
   if (method === 'toolsList') {
     const connector = catalog.find((item) => item.id === params.connectorId);
-    const server = connector?.servers?.[0] ?? { serverKey: 'mock', serverName: 'mock-server' };
+    const selected = connector?.servers.find(entry =>
+      (!params.connectionKey || params.connectionKey === `${connector.id}:${entry.serverKey}`)
+      && (!params.serverName || params.serverName === entry.serverName));
+    if ((params.connectionKey && (!connected.has(params.connectorId)
+      || !connectionVisibleInWorkspace(scopeService.binding(params.connectionKey), params.workspaceId)))
+      || (!selected && (params.connectionKey || params.serverName))) {
+      json(res, { ok: false, message: 'Mock connection unavailable in this workspace' }); return;
+    }
+    const server = selected ?? { serverKey: 'mock', serverName: 'mock-server' };
     const tools = Array.from({ length: 125 }, (_, index) => {
       const name = `mock_tool_${String(index + 1).padStart(3, '0')}`;
       const publicName = publicToolName(server.serverName, name);
