@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { listCatalog, loadBundledCatalog } from '../lib/catalog.js';
 import { normalizeConnectorDescriptor } from '../lib/schema.js';
+import { renderScenarioGuide } from '../scripts/sync-qcc-scenarios.mjs';
 import { listPromptVariables } from '../lib/prompts.js';
 
 const bundled = loadBundledCatalog();
@@ -104,4 +105,14 @@ test('Document templates name the right service even for identical tool names', 
   assert.match(names[1], /^qcc-document-mcp \/ parse_document/);
   assert.equal(names[1], names[2]);
   assert.match(docs, /原会话附件不会随草稿带入/);
+});
+
+test('The generated guide preserves LF and CRLF and still detects stale scenario content', () => {
+  for (const eol of ['\n', '\r\n']) {
+    const expected = docs.replace(/\r?\n/g, eol);
+    const stale = expected.replace('### P01 · 企业最新工商变更', '### P01 · stale');
+    assert.notEqual(stale, expected);
+    assert.equal(renderScenarioGuide(expected), expected);
+    assert.equal(renderScenarioGuide(stale), expected);
+  }
 });
