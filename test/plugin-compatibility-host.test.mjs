@@ -9,18 +9,19 @@ import { pathToFileURL } from 'node:url';
 // Use the published Host's preflight and bundle loader with a disposable profile.
 // No plugin code, credentials or user profile are needed to reproduce #352.
 const anchor = process.env.DSH_HOST_INTEGRATION_ANCHOR;
-test('DSH 0.3.0-rc.1 composes the connector bundle without a version exemption', {
-  skip: !anchor || process.env.DSH_SESSION_HOST_VERSION !== '0.3.0-rc.1',
+const hostVersion = process.env.DSH_SESSION_HOST_VERSION;
+test('DSH 0.3 composes the connector bundle without a version exemption', {
+  skip: !anchor || !hostVersion,
 }, async (t) => {
   const require = createRequire(anchor);
   const { evaluatePluginCompatibility, loadProfileDirectory } =
     await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')).href);
-  assert.equal(require('@deepseek-ai/dsh-app-boot/package.json').version, '0.3.0-rc.1');
+  assert.equal(require('@deepseek-ai/dsh-app-boot/package.json').version, hostVersion);
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  for (const version of ['0.1.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1']) {
+  for (const version of ['0.1.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version);
   }
-  for (const version of ['0.3.0-alpha.1', '0.3.0-rc.2', '0.3.0', '0.4.0-rc.1']) {
+  for (const version of ['0.3.0-alpha.1', '0.3.0-beta.1', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
     const issue = evaluatePluginCompatibility(manifest, {}, version);
     assert.deepEqual(Object.keys(issue.requirements), ['@deepseek-ai/dsh-mcp-client'], version);
   }

@@ -120,10 +120,12 @@ jobs:
         run: node --test test/session-injection-host.test.mjs
 
   host-03:
-    name: DSH 0.3.0-rc.1 bundle and MCP (${{ matrix.os }})
+    name: DSH ${{ matrix.host }} bundle and MCP (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        host: [0.3.0-rc.1, 0.3.0-rc.2]
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
@@ -132,12 +134,12 @@ jobs:
           node-version: 24
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
       - name: Install isolated DSH runtime
-        run: npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@0.3.0-rc.1
+        run: npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
       - name: Bundle admission, session isolation, stdio and loopback HTTP
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
           DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-          DSH_SESSION_HOST_VERSION: 0.3.0-rc.1
+          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
         run: >-
           node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
           test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs

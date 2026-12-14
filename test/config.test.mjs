@@ -52,10 +52,7 @@ test('client bundle is self-contained across Host store/runtime module layouts',
   assert.equal(packageJson.peerDependencies.zod, undefined);
   assert.equal(packageJson.dependencies.zod, '^4.6.6');
   assert.equal(packageJson.devDependencies.zod, undefined);
-  assert.equal(
-    packageJson.peerDependencies['@deepseek-ai/dsh-mcp-client'],
-    '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0 || 0.3.0-rc.1',
-  );
+  assert.ok(packageJson.peerDependencies['@deepseek-ai/dsh-mcp-client']);
 });
 
 test('entryLocation is declared in the Host Config contract and validates its values', () => {

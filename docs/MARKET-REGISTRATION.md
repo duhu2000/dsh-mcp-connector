@@ -36,7 +36,15 @@ Bearer/API Key 型连接器可在卡片上点「配置」，一次填写凭据�
 3. 继续检查 DSH Market 实际使用的 `https://awesome-dsh-plugin.com/plugins.json`；
 4. YAML 与线上目录均生效后状态为 `accepted`，否则在合并后明确报告目录同步未完成。
 
-本地可运行 `npm run market:check`查看状态；CI 使用 `--strict-after-merge` 让“已合并但尚未可搜索”成为可见的验收信号。此检查仅需 GitHub Actions 默认的只读 `GITHUB_TOKEN`，不需要新增长期密钥。
+本地运行 `npm run market:check` 可核对注册状态。目录中存在条目时，宿主兼容性筛选仍可能隐藏它。原有关键词排名检查单独衡量相关度。
+
+### 宿主版本与默认搜索
+
+`.github/workflows/dsh-monitor.yml` 每小时、发布流程结束后及相关检查代码进入 main 时运行，也可手动触发。检查只读，异常会让对应作业失败，详情可在 GitHub Actions 摘要查看。
+
+- `npm run host:check` 核对官方 DSH 的 latest、next、alpha、超出测试矩阵的新版本，以及源码和 npm 已发布包的声明。已评估的 0.3.0-alpha.1 单独标记为排除。发现新版本时即使版本范围允许，也需补做真实宿主回归。发布准备可用 `npm run host:check -- --candidate` 单独判断候选包。
+- `npm run market:visibility` 使用工作流准备的 Node.js 24、隔离宿主、固定版本的 dsh-market 后端和对应客户端源码。分别通过全球和中国区的目录读取逻辑搜索完整包名，核对仓库地址，并用目录指定的 npm 版本检查默认筛选后的可见性。候选版结果仅供模拟对照。插件被隐藏、目录落后、身份冲突、数据不可用或市场版本变更都会提示复查。
+- 出现隐藏时，在 dsh-market 的“筛选 → 宿主版本 → 显示全部”中对照查看。先核实第三方目录版本，再判断是否需要修复依赖范围。更新本仓库的 Discover 自定义索引不会刷新第三方目录。
 
 ## 5. OAuth 一键授权要求
 
