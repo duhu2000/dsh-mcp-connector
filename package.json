@@ -83,7 +83,7 @@
     "distribution:check:live": "node scripts/check-distribution-sync.mjs --strict-sync",
     "registry:stats:sync": "node scripts/sync-registry-stats.mjs",
     "docs:check": "node scripts/check-readme-version.mjs && node scripts/sync-product-docs.mjs --check",
-    "docs:first-use:check": "node scripts/check-first-use-docs.mjs",
+    "docs:first-use:check": "node scripts/check-first-use-docs.mjs && node scripts/sync-qcc-scenarios.mjs --check",
     "marketing:check": "node scripts/check-marketing-metadata.mjs",
     "marketing:check:github": "node scripts/check-marketing-metadata.mjs --live-github",
     "marketing:check:npm": "node scripts/check-marketing-metadata.mjs --live-npm",

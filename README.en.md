@@ -99,6 +99,12 @@ Fully restart DeepSeek Harness Desktop or `dsh web` after installation or upgrad
 
 For Desktop, fully quit and relaunch the application. For Web, stop the existing `dsh web` process and start it again; refreshing the browser does not reload backend plugins.
 
+**Verify a Chinese company** · Examples in Chinese
+
+[Registration changes and news dates](docs/tutorials/QCC-SCENARIOS.md#changes) · [Direct ownership and subscribed capital](docs/tutorials/QCC-SCENARIOS.md#shares) · [Namesakes and former company names](docs/tutorials/QCC-SCENARIOS.md#identity)
+
+In versions with **QCC scenarios**, select a question card on the Market home page or open the top-level tab to browse by category or search by keyword. Enter the company name, optionally include your original question, and preview the draft. You choose when to send it. Previewing runs no query. If the tab is missing, use the [QCC task templates (Chinese)](docs/tutorials/QCC-SCENARIOS.md).
+
 **Complete one task first:** [look up one company's profile](docs/tutorials/ONE-SUCCESS-CASE.md) (Chinese), checking authorization, tool source, and the actual result. For an independent review, use the [community sharing kit](docs/tutorials/SHARING-KIT.md) (Chinese): demo assets, an article outline, and a redacted evidence template.
 
 For a first successful use, confirm the connection and scope in Installed, find the expected tool and source in Tools, then complete one provider-permitted read-only call through the normal DSH Host approval flow. Cached visibility alone does not prove that a service is currently callable.

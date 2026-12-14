@@ -26,28 +26,56 @@ try {
   const frame = page.frameLocator('iframe');
   await frame.locator('.card').first().waitFor();
   assert.equal(await frame.locator('#tab-market').innerText(), '市场');
+  // In the mock, navigating a task must not launch a draft or request any business tool.
+  await frame.locator('[data-qcc-pick="P01"]').click();
+  await frame.locator('.qcc-recipe[data-scenario="P01"][open]').waitFor();
+  await frame.locator('.qcc-recipe[data-scenario="P02"] summary').click();
+  assert.equal(await frame.locator('.qcc-recipe[open]').count(), 1);
+  await frame.locator('#detail-try-btn').click();
+  await frame.locator('#prompt-company').fill('示例甲公司');
+  assert.match(await frame.locator('#scenario-preview').innerText(), /股东/);
+  assert.equal(await page.locator('#mock-draft').isVisible(), false);
+  await frame.locator('#modalMask').click({ position: { x: 2, y: 80 } });
+  await frame.locator('#detail-close').click();
+  await frame.locator('[data-qcc-all]').click();
+  await frame.locator('[data-qcc-filter="qcc-document"]').click();
+  assert.equal(await frame.locator('[data-qcc-pick]').count(), 3);
+  await frame.locator('[data-qcc-clear]').click();
+  assert.equal(await frame.locator('[data-qcc-pick]').count(), 37);
+  await frame.locator('#tab-market').click();
+  await frame.locator('.card').first().waitFor();
   await frame.getByRole('button', { name: 'English', exact: true }).waitFor();
   await frame.locator('[data-locale="en"]').focus();
   await page.keyboard.press('Enter');
   await frame.locator('#tab-market').filter({ hasText: 'Market' }).waitFor();
   assert.equal(await frame.locator('html').getAttribute('lang'), 'en');
+  assert.equal(await frame.locator('#tab-scenarios').innerText(), 'QCC scenarios');
   const rail = frame.locator('.category-chips');
+  // Let a smooth scroll finish before deciding whether another click is needed.
+  const scrollCategories = async button => {
+    await rail.evaluate(el => {
+      el.scrollFinished = new Promise(resolve => {
+        el.addEventListener('scrollend', () => resolve(true), { once: true });
+        setTimeout(() => resolve(false), 1500);
+      });
+    });
+    await button.click();
+    await rail.evaluate(el => el.scrollFinished);
+  };
   const nextCategory = frame.getByRole('button', {name: 'Show more categories', exact: true});
   const previousCategory = frame.getByRole('button', {name: 'Show previous categories', exact: true});
   await nextCategory.waitFor();
   assert.equal(await previousCategory.isDisabled(), true);
   assert.ok(await frame.locator('html').evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'English categories must not widen the page');
   for (let step = 0; step < 12 && await nextCategory.isEnabled(); step++) {
-    await nextCategory.click();
-    await page.waitForTimeout(350);
+    await scrollCategories(nextCategory);
   }
   assert.equal(await nextCategory.isDisabled(), true, 'end of category rail');
   assert.ok(await rail.evaluate(el => el.scrollLeft > 0));
   await frame.locator('[data-category-filter]').last().click();
   assert.equal(await frame.locator('[data-category-filter]').last().getAttribute('aria-pressed'), 'true');
   for (let step = 0; step < 12 && await previousCategory.isEnabled(); step++) {
-    await previousCategory.click();
-    await page.waitForTimeout(350);
+    await scrollCategories(previousCategory);
   }
   assert.equal(await previousCategory.isDisabled(), true, 'return to start');
   await frame.locator('[data-category-filter=""]').click();

@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { normalizeConnectorDescriptor } from '../lib/schema.js';
-import { auditDescriptor, auditRawDescriptor, mergeCatalog, bundledTemplateReferences } from '../lib/catalog.js';
+import { loadBundledCatalog, auditDescriptor, auditRawDescriptor, mergeCatalog, bundledTemplateReferences } from '../lib/catalog.js';
 import { normalizeGovernanceMutation, publicToolName, resolveGovernancePolicy } from '../lib/governance.js';
 import { ConnectionScopeService, bindingForConnection, scopeLabel } from '../lib/connection-scopes.js';
 import { browseToolCatalog, createToolCatalogRecord } from '../lib/tool-catalog-cache.js';
@@ -40,7 +40,7 @@ async function loadCatalogFile(path) {
   return items.map((item) => auditDescriptor(normalizeConnectorDescriptor(auditRawDescriptor(item))));
 }
 
-const catalogSources = [await loadCatalogFile(join(root, 'catalog/catalog.json'))];
+const catalogSources = [loadBundledCatalog().map(item => auditDescriptor(auditRawDescriptor(item)))];
 if (process.env.MCP_CONNECTOR_UI_CATALOG_PATH) {
   catalogSources.push(await loadCatalogFile(process.env.MCP_CONNECTOR_UI_CATALOG_PATH));
 }

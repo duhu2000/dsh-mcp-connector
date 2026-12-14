@@ -111,6 +111,12 @@ dsh plugin --profile web add dsh-mcp-connector
 
 Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 进程再启动，只刷新网页不会重新加载后端插件。
 
+**按问题查企业**
+
+[工商变更与报道日期怎么区分？](docs/tutorials/QCC-SCENARIOS.md#changes) · [直接持股和认缴出资怎么核对？](docs/tutorials/QCC-SCENARIOS.md#shares) · [同名企业和曾用名怎么区分？](docs/tutorials/QCC-SCENARIOS.md#identity)
+
+在支持此功能的版本中，点击市场首页的问题卡，或打开顶部「企查查场景」按类别和关键词查找。填写企业名称，可附上原问题，预览后带入会话草稿。由你核对并发送，预览不会发起查询。若未看到入口，可直接使用[企查查场景手册](docs/tutorials/QCC-SCENARIOS.md)中的提问模板。
+
 **先完成一件事：**[查询一家企业的简介](docs/tutorials/ONE-SUCCESS-CASE.md)，按步骤核对授权、工具来源和真实返回。想写体验文章？使用[社区分享素材包](docs/tutorials/SHARING-KIT.md)，包含演示素材、文章提纲和脱敏记录模板。
 
 首次使用建议依次确认：连接已保存且范围正确 → “工具”页能找到预期工具与来源 → 在正常 DSH 会话中通过 Host 审批链完成一次服务商许可的只读调用。缓存可见不等于当前服务可调用。
