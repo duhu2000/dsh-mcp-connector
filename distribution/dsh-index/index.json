@@ -18,8 +18,8 @@
       "description": "MCP Connector for DeepSeek Harness: a data marketplace connecting enterprise, financial, legal, patent and research data. Manage authorization, search tools and troubleshoot MCP connections. Supports OAuth, API keys and HTTP/stdio.",
       "versions": [
         {
-          "version": "0.2.127",
-          "publishTimestamp": 1797237531,
+          "version": "0.2.128",
+          "publishTimestamp": 1797238601,
           "source": {
             "type": "npm",
             "registry": "https://registry.npmjs.org/"
