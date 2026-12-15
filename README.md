@@ -179,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.129（2026-12-14）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.130（2026-12-15）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -292,7 +292,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 项目 | 当前边界 |
 |---|---|
 | 宿主与运行时 | DSH Desktop / `web` profile，Node.js 20+ |
-| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。当前源码在原有范围上单独支持 `0.3.0-alpha.1`，已发布的 `0.2.129` 在 0.3 系列中从 `0.3.0-rc.1` 起支持。 |
+| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。在 0.3 系列中，支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio；原生导入 `type: "sse"`，插件自动适配宿主 |
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
@@ -316,7 +316,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.129`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.129](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.129)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.130`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.130](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.130)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。

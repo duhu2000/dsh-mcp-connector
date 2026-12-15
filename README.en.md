@@ -165,7 +165,7 @@ As of 2026-12-02, the public Registry publishes 145 connector descriptors. After
 | Connection diagnostics and last-success cache |  |
 | ![Connection diagnostics](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/en/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.129 (2026-12-14), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
+<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.130 (2026-12-15), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
 
 ## Installation
 
@@ -285,7 +285,7 @@ This is a deliberate security trade-off, not an oversight: `frame-ancestors` can
 | Area | Current boundary |
 |---|---|
 | Host and runtime | DSH Desktop / `web` profile; Node.js 20+ |
-| MCP client | Official `@deepseek-ai/dsh-mcp-client`. See [package.json](package.json) for the full range. The source also supports the exact build `0.3.0-alpha.1`. The published `0.2.129` release supports the 0.3 line starting at `0.3.0-rc.1`. |
+| MCP client | Official `@deepseek-ai/dsh-mcp-client`. Within the 0.3 line, the connector supports `0.3.0-alpha.1` and versions starting at `0.3.0-rc.1`. See [package.json](package.json) for the full range. |
 | Transports | Streamable HTTP, legacy HTTP + SSE and stdio; explicit `sse` uses the bundled adapter |
 | Configuration scope | Workspace project / profile global, with Host enforcement, impact preview, copy/move, and revision rollback |
 | Configuration exchange | JSON import, redacted export, up to 20 local snapshots, preview, and atomic restore |
@@ -309,7 +309,7 @@ npm run dev:ui
 
 Every Registry merge regenerates `catalog-stats.json`; an hourly workflow in this repository synchronizes the Chinese and English product copy plus a local stats snapshot. The static npm README updates with package releases, while the live badges above read the Registry directly and therefore stay current without another npm release.
 
-<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.129`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.129](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.129).<!-- /generated:version -->
+<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.130`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.130](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.130).<!-- /generated:version -->
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md) for the Desktop release checklist.
 
