@@ -217,6 +217,8 @@ The detailed [Chinese user guide](docs/USER-GUIDE.md) covers category browsing, 
 - [First contribution: from a good first issue to your first PR](docs/FIRST-CONTRIBUTION.md)
 - [Development, forks, and contributions](CONTRIBUTING.md)
 
+This project authorizes [DSH Plugin](https://dsh-plugin.org/) to list this repository and display its plugin information.
+
 ## Connector catalog
 
 The package contains a bundled fallback catalog. By default, it refreshes the public [dsh-mcp-connector-registry](https://github.com/duhu2000/dsh-mcp-connector-registry) through jsDelivr, then tries GitHub raw if the primary source fails; cached or bundled data remains available if neither remote source can be reached. jsDelivr branch URLs can lag behind a newly merged registry commit, so new cards may not appear immediately.
