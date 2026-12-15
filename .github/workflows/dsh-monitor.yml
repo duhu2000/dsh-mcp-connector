@@ -44,29 +44,50 @@ jobs:
       contents: read
       actions: read
     outputs:
-      run: ${{ steps.plan.outputs.run }}
-      timing: ${{ steps.plan.outputs.timing }}
+      host: ${{ steps.plan.outputs.host }}
+      market: ${{ steps.plan.outputs.market }}
+      signal: ${{ steps.plan.outputs.signal }}
+      previous: ${{ steps.plan.outputs.previous }}
+      started: ${{ steps.plan.outputs.started }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/github-script@v8
-        id: plan
+        id: history
         with:
           script: |
             const { pathToFileURL } = require('node:url')
-            const { planMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            const plan = await planMonitor({ github, repo: context.repo, event: context.eventName,
+            const { findHistory } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const history = await findHistory({ github, repo: context.repo, repositoryId: context.payload.repository.id })
+            core.setOutput('run', history.runId || '')
+            return history
+      - uses: actions/download-artifact@v8
+        if: steps.history.outputs.run != ''
+        continue-on-error: true
+        with:
+          name: dsh-monitor-state-v2
+          path: ${{ runner.temp }}/previous
+          run-id: ${{ steps.history.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/github-script@v8
+        id: plan
+        env:
+          HISTORY: ${{ steps.history.outputs.result }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { prepareMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            prepareMonitor({ core, history: JSON.parse(process.env.HISTORY),
+              path: process.env.RUNNER_TEMP + '/previous/state.json', event: context.eventName,
               upstream: context.payload.workflow_run?.name })
-            core.info(JSON.stringify(plan))
-            core.setOutput('run', String(plan.run))
-            core.setOutput('timing', plan.timing)
 
   hosts:
     needs: plan
-    if: needs.plan.outputs.run == 'true'
+    if: needs.plan.outputs.host == 'true'
     outputs:
       snapshot: ${{ steps.check.outputs.snapshot }}
+      signal: ${{ steps.check.outputs.signal }}
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -76,14 +97,20 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Install only the pinned version parser for the host probe
+        run: |
+          version=$(node -p "require('./package.json').devDependencies.semver")
+          npm install --prefix scripts --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "semver@$version"
       - name: Compare DSH channels with CI, checkout and published connector
         id: check
         run: npm run host:check
 
   visibility:
-    needs: plan
-    if: needs.plan.outputs.run == 'true'
+    needs: [plan, hosts]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.market == 'true' ||
+       (needs.hosts.outputs.signal != '' && needs.hosts.outputs.signal != needs.plan.outputs.signal))
     name: Default dsh-market search (DSH ${{ matrix.host }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -112,15 +139,81 @@ jobs:
           persist-credentials: false
           sparse-checkout: src
       - name: Check global and China catalogs using the default host filter
+        id: search
         env:
+          DSH_MARKET_OBSERVATION: ${{ runner.temp }}/observation.json
           DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
         run: npm run market:visibility
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.search.outcome != 'skipped'"
+        with:
+          name: dsh-market-${{ matrix.host }}
+          path: ${{ runner.temp }}/observation.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
 
+  record:
+    needs: [plan, hosts, visibility]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.hosts.result != 'skipped' || needs.visibility.result != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      market: ${{ steps.record.outputs.market }}
+      since: ${{ steps.record.outputs.since }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: needs.visibility.result != 'skipped'
+        continue-on-error: true
+        with:
+          pattern: dsh-market-*
+          path: ${{ runner.temp }}/observations
+      - uses: actions/github-script@v8
+        id: record
+        env:
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          STARTED: ${{ needs.plan.outputs.started }}
+          HOST_RESULT: ${{ needs.hosts.result }}
+          HOST_SNAPSHOT: ${{ needs.hosts.outputs.snapshot }}
+          MARKET_RESULT: ${{ needs.visibility.result }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { recordMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const state = recordMonitor({ env: process.env, directory: process.env.RUNNER_TEMP + '/observations' })
+            core.setOutput('market', JSON.stringify(state.market))
+            core.setOutput('since', String(state.since))
+            core.setOutput('incomplete', String(state.host.failed || state.market.failed))
+            require('node:fs').writeFileSync(process.env.RUNNER_TEMP + '/state.json', JSON.stringify(state))
+            for (const key of ['host', 'market']) {
+              const { at, failed } = state[key]
+              core.summary.addRaw(key + ' · last valid: ' + (at ? new Date(at).toISOString() : 'none') +
+                (failed ? ' · retry pending' : ''), true).addEOL()
+            }
+            await core.summary.write()
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dsh-monitor-state-v2
+          path: ${{ runner.temp }}/state.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Preserve incomplete observation failures
+        if: steps.record.outputs.incomplete == 'true'
+        run: exit 1
+
+  # Notify without waiting for the market matrix. Neither writer downloads
+  # artifacts or installs dependencies; only validated facts reach Issue text.
   notify:
     needs: [plan, hosts]
     if: >-
       always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
-      github.ref == 'refs/heads/main' && needs.plan.outputs.run == 'true'
+      github.ref == 'refs/heads/main' && needs.plan.outputs.host == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -132,13 +225,39 @@ jobs:
           persist-credentials: false
       - uses: actions/github-script@v8
         env:
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          STARTED: ${{ needs.plan.outputs.started }}
           HOST_SNAPSHOT: ${{ needs.hosts.outputs.snapshot }}
           HOST_RESULT: ${{ needs.hosts.result }}
-          TIMING: ${{ needs.plan.outputs.timing }}
         with:
           script: |
             const { pathToFileURL } = require('node:url')
-            const { reconcileHostAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            const state = { snapshot: process.env.HOST_SNAPSHOT, timing: process.env.TIMING,
-              result: process.env.HOST_RESULT }
-            core.info(await reconcileHostAlert({ github, repo: context.repo, state, runId: context.runId }))
+            const { hostEntry, reconcileAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const since = JSON.parse(process.env.PREVIOUS || 'null')?.since ?? Number(process.env.STARTED)
+            core.info(await reconcileAlert({ github, repo: context.repo, kind: 'host',
+              entry: hostEntry(process.env), since, runId: context.runId }))
+
+  notify-market:
+    needs: [record, visibility]
+    if: >-
+      always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
+      github.ref == 'refs/heads/main' && needs.visibility.result != 'skipped' && needs.record.outputs.market != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        env:
+          MARKET: ${{ needs.record.outputs.market }}
+          SINCE: ${{ needs.record.outputs.since }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { reconcileAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            core.info(await reconcileAlert({ github, repo: context.repo, kind: 'market',
+              entry: JSON.parse(process.env.MARKET), since: Number(process.env.SINCE), runId: context.runId }))

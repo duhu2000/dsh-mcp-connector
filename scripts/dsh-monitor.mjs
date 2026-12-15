@@ -1,47 +1,27 @@
-// No npm imports here. The notification job never installs or runs market code.
+// This module also runs in the notification jobs. Use only built-ins, validated
+// version facts and fixed result codes; never load packages or market code there.
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+// Real host coverage must match both the CI and the search matrices.
+export const testedHosts = ['0.3.0-rc.1', '0.3.0-rc.2'];
+const regions = ['global', 'china'];
 const hour = 3600_000;
 const monitor = 'dsh-monitor.yml';
-const marker = '<!-- dsh-connector-host-alert-v1 -->';
-const title = 'DSH 宿主版本或监测状态需要复核';
 const bot = 'github-actions[bot]';
-
-// Only completed observations count for throttling. A red market job can be a
-// perfectly valid measurement. A skipped run, missing host result or timeout cannot.
-export async function planMonitor({ github, repo, event, upstream, now = Date.now() }) {
-  const fallback = event === 'workflow_run' && upstream !== 'Release';
-  const actions = github.rest.actions;
-  const scope = { ...repo, workflow_id: monitor };
-  try {
-    const scheduled = (await actions.listWorkflowRuns({
-      ...scope, event: 'schedule', per_page: 1,
-    })).data.workflow_runs[0];
-    const baseline = scheduled?.created_at ?? (await actions.getWorkflow(scope)).data.created_at;
-    const age = now - Date.parse(baseline);
-    if (!Number.isFinite(age)) throw new Error('Missing trigger timestamp');
-    // This health indicator describes trigger delivery only.
-    const timing = event !== 'schedule' && age >= 3 * hour ? 'late' : 'ok';
-    if (fallback) {
-      const recent = (await actions.listWorkflowRuns({
-        ...scope, branch: 'main', status: 'completed',
-        created: '>=' + new Date(now - hour).toISOString(), per_page: 20,
-      })).data.workflow_runs;
-      for (const run of recent.slice(0, 5)) {
-        if (now - Date.parse(run.created_at) >= hour) continue;
-        const jobs = (await actions.listJobsForWorkflowRun({ ...repo, run_id: run.id })).data.jobs;
-        if (jobs.some(job => job.name === 'hosts' && job.conclusion === 'success') &&
-            jobs.filter(job => job.name.startsWith('Default dsh-market search') &&
-              job.steps?.some(step => step.name === 'Check global and China catalogs using the default host filter' &&
-                ['success', 'failure'].includes(step.conclusion))).length >= 2) {
-          return { run: false, timing };
-        }
-      }
-    }
-    return { run: true, timing };
-  } catch {
-    // Do not disable real probes when the Actions history API fails.
-    return { run: true, timing: 'unknown' };
-  }
-}
+const artifact = 'dsh-monitor-state-v2';
+const messages = {
+  missing: '目录条目缺失或身份不唯一',
+  invalid: '目录版本无效',
+  stale: '目录版本与 npm 不一致',
+  hidden: '默认兼容筛选隐藏插件',
+  absent: '未在搜索首页找到插件',
+  rank: '默认排名未达目标',
+  incompatible: '目录版本兼容性异常',
+  preview: '候选版本模拟检查异常',
+  filter: '市场默认筛选未启用',
+  backend: '市场后端版本需要复核',
+};
 
 function version(value) {
   if (typeof value !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(value)
@@ -49,36 +29,227 @@ function version(value) {
   return value;
 }
 
-export function hostAlerts({ snapshot, timing, result }) {
-  const lines = [];
-  if (timing === 'late') lines.push('GitHub 定时触发已超过 3 小时没有新记录。请核对调度历史与补跑结果。');
-  else if (timing !== 'ok') lines.push('无法核对 GitHub 定时运行记录。');
+function hostFacts(snapshot) {
+  const { changes, review, local, live } = snapshot;
+  if (!Array.isArray(changes) || changes.length > 3) throw new Error('Invalid channels');
+  const facts = changes.map(({ channel, from, to }) => {
+    if (!['latest', 'next', 'alpha'].includes(channel)) throw new Error('Invalid channel');
+    return channel + ' 与已核对基线不同，' + version(from) + ' → ' + (to === null ? '已移除' : version(to));
+  });
+  for (const [label, values] of [['待跑真实宿主回归', review], ['主分支拒绝加载', local], ['npm 正式包拒绝加载', live]]) {
+    if (!Array.isArray(values)) throw new Error('Invalid versions');
+    const items = values.map(version);
+    if (items.length) facts.push(label + ' ' + items.slice(-12).join('、') + (items.length > 12 ? ' 等共 ' + items.length + ' 项' : ''));
+  }
+  return facts;
+}
+
+// Compare against the previous observation, not just the reviewed baseline.
+// A pending version should not force a new search on every poll.
+export function hostSignal(snapshot) {
+  if (!snapshot) return '';
+  hostFacts(snapshot);
+  return createHash('sha256').update(JSON.stringify([snapshot.changes, snapshot.review])).digest('hex');
+}
+
+// Only select checkpoints produced by this repository's own main workflow.
+// The artifact is downloaded by the read-only planner, never by an Issue writer.
+export async function findHistory({ github, repo, repositoryId, now = Date.now() }) {
+  const actions = github.rest.actions;
+  const scope = { ...repo, workflow_id: monitor };
+  let timing = 'unknown';
   try {
-    const { changes, review, local, live } = JSON.parse(snapshot);
-    const facts = [];
-    for (const { channel, from, to } of changes) {
-      if (!['latest', 'next', 'alpha'].includes(channel)) throw new Error('Invalid channel');
-      facts.push(channel + ' 与已核对基线不同，' + version(from) + ' → ' + (to === null ? '已移除' : version(to)));
+    const [{ data: workflow }, { data: runs }] = await Promise.all([
+      actions.getWorkflow(scope),
+      actions.listWorkflowRuns({ ...scope, event: 'schedule', per_page: 1 }),
+    ]);
+    const baseline = Date.parse(runs.workflow_runs[0]?.created_at ?? workflow.created_at);
+    if (Number.isFinite(baseline)) timing = now - baseline >= 3 * hour ? 'late' : 'ok';
+    const { data } = await actions.listArtifactsForRepo({ ...repo, name: artifact, per_page: 100 });
+    const matches = data.artifacts.filter(a => !a.expired && a.name === artifact &&
+      a.workflow_run?.head_branch === 'main' && a.workflow_run.repository_id === repositoryId &&
+      a.workflow_run.head_repository_id === repositoryId);
+    matches.sort((a, b) => b.id - a.id);
+    for (const a of matches.slice(0, 3)) {
+      const { data: run } = await actions.getWorkflowRun({ ...repo, run_id: a.workflow_run.id });
+      if (run.workflow_id === workflow.id && run.head_branch === 'main' &&
+          ['schedule', 'workflow_run', 'push', 'workflow_dispatch'].includes(run.event)) {
+        return { timing, runId: run.id };
+      }
     }
-    for (const [label, values] of [['待跑真实宿主回归', review], ['主分支拒绝加载', local], ['npm 正式包拒绝加载', live]]) {
-      if (!Array.isArray(values)) throw new Error('Invalid versions');
-      const items = values.map(version);
-      if (items.length) facts.push(label + ' ' + items.slice(-12).join('、') + (items.length > 12 ? ' 等共 ' + items.length + ' 项' : ''));
-    }
-    if (result !== 'success' && !review.length && !local.length && !live.length) throw new Error('Incomplete run');
-    lines.push(...facts);
+    return { timing };
   } catch {
-    lines.push('本次未获得有效宿主检查结果，请检查 npm 数据和 Actions 日志。');
+    return { timing, unavailable: true };
+  }
+}
+
+function checkCodes(codes) {
+  if (!Array.isArray(codes) || codes.some(code => typeof code !== 'string' || !Object.hasOwn(messages, code))) {
+    throw new Error('Invalid market result');
+  }
+}
+
+const slots = testedHosts.flatMap(host => regions.map(region => host + '/' + region));
+
+export function readCheckpoint(path, now = Date.now()) {
+  const state = JSON.parse(readFileSync(path, 'utf8'));
+  if (state.schema !== 2 || !Number.isSafeInteger(state.since) || state.since <= 0 || state.since > now) {
+    throw new Error('Invalid monitor state');
+  }
+  for (const entry of [state.host, state.market]) {
+    if (typeof entry.failed !== 'boolean' || !Number.isSafeInteger(entry.at) ||
+        (entry.at !== 0 && (entry.at < state.since || entry.at > now))) throw new Error('Invalid timestamp');
+    if (!entry.at && !entry.failed) throw new Error('Missing observation');
+  }
+  if (state.host.at) {
+    hostFacts(state.host.snapshot);
+    if (state.host.at !== state.host.snapshot.at) throw new Error('Mismatched host observation');
+  } else if (state.host.snapshot !== null) throw new Error('Unexpected host snapshot');
+  for (const key of slots) checkCodes(state.market.issues[key]);
+  return state;
+}
+
+export function planMonitor({ previous, event, upstream, now = Date.now() }) {
+  const force = event === 'push' || event === 'workflow_dispatch' || upstream === 'Release';
+  const due = (entry, hours) => force || !entry?.at || entry.failed || now - entry.at >= hours * hour;
+  return {
+    // Keep every native hourly opportunity, even when the previous probe
+    // finished a few seconds after its scheduled minute.
+    host: event === 'schedule' || due(previous?.host, 1),
+    market: due(previous?.market, 6),
+    signal: hostSignal(previous?.host.snapshot),
+  };
+}
+
+function validTime(at, since, now) {
+  return Number.isSafeInteger(at) && at >= since && at <= now;
+}
+
+export function observeHost({ previous, snapshot, result, since, now = Date.now() }) {
+  try {
+    const data = JSON.parse(snapshot);
+    hostFacts(data);
+    const rejected = data.review.length || data.local.length || data.live.length;
+    if (!validTime(data.at, since, now) || result !== (rejected ? 'failure' : 'success')) {
+      throw new Error('Incomplete host observation');
+    }
+    return { at: data.at, failed: false, snapshot: data };
+  } catch {
+    return { at: previous?.at ?? 0, failed: true, snapshot: previous?.snapshot ?? null };
+  }
+}
+
+// An observed negative result counts. Missing data never resets the clock
+// or resolves an outstanding finding in that host/region.
+export function observeMarket({ previous, reports, since, now = Date.now() }) {
+  const issues = {};
+  let failed = false;
+  let at = now;
+  for (const key of slots) {
+    const [host, region] = key.split('/');
+    const report = reports[host];
+    try {
+      const row = report[region];
+      if (report.host !== host || !validTime(report.at, since, now) || typeof row.complete !== 'boolean') {
+        throw new Error('Invalid report');
+      }
+      checkCodes(row.codes);
+      if (!row.complete) failed = true;
+      const unresolved = !row.complete ? previous?.issues[key] ?? [] : [];
+      issues[key] = [...new Set([...row.codes, ...unresolved])].sort();
+      at = Math.min(at, report.at);
+    } catch {
+      failed = true;
+      issues[key] = previous?.issues[key] ?? [];
+    }
+  }
+  return { at: failed ? previous?.at ?? 0 : at, failed, issues };
+}
+
+export function ageWarning(kind, entry, since, now = Date.now()) {
+  const elapsed = now - (entry?.at || since);
+  if (elapsed >= 24 * hour) return '重要提醒：已至少 24 小时没有有效' + (kind === 'host' ? '宿主检查' : '市场检查') + '。';
+  if (kind === 'host' && elapsed >= 12 * hour) return '已至少 12 小时没有有效宿主检查。';
+  return '';
+}
+
+export function alertLines(kind, entry, since, now = Date.now()) {
+  const host = kind === 'host';
+  const lines = [];
+  if (entry.failed) lines.push(host ? '本次未获得有效宿主检查结果。' : '本次市场检查数据不完整，等待补查。');
+  const stale = ageWarning(kind, entry, since, now);
+  if (stale) lines.push(stale);
+  if (host) {
+    if (entry.snapshot) lines.push(...hostFacts(entry.snapshot));
+  } else {
+    for (const key of slots) {
+      const codes = entry.issues[key];
+      checkCodes(codes);
+      if (codes.length) lines.push('DSH ' + key + ' · ' + codes.map(code => messages[code]).join('、'));
+    }
   }
   return lines;
 }
 
-// Use one bot-owned issue. Repeated identical failures stay quiet. A comment
-// on a change also reaches subscribers when the issue is already open.
-export async function reconcileHostAlert({ github, repo, state, runId }) {
-  if (!/^\d+$/.test(String(runId))) throw new Error('Invalid run ID');
+
+export function prepareMonitor({ core, history, path, event, upstream, now = Date.now() }) {
+  let previous;
+  if (history.runId) {
+    try {
+      previous = readCheckpoint(path, now);
+    } catch {
+      core.warning('Previous observation unreadable. Running both checks.');
+    }
+  }
+  if (history.unavailable) core.warning('Actions history unavailable. Running both checks.');
+  core.info('Native schedule delivery (3h diagnostic): ' + history.timing);
+  const since = previous?.since ?? now;
+  for (const kind of ['host', 'market']) {
+    const gap = ageWarning(kind, previous?.[kind], since, now);
+    if (gap) core.warning('补查前：' + gap);
+  }
+  const plan = planMonitor({ previous, event, upstream, now });
+  core.info(JSON.stringify({ host: plan.host, market: plan.market, lastHost: previous?.host.at, lastMarket: previous?.market.at }));
+  core.setOutput('previous', previous ? JSON.stringify(previous) : '');
+  core.setOutput('started', String(now));
+  for (const [key, value] of Object.entries(plan)) core.setOutput(key, String(value));
+}
+
+export function hostEntry(env, now = Date.now()) {
+  const previous = JSON.parse(env.PREVIOUS || 'null');
+  if (env.HOST_RESULT === 'skipped') return previous?.host;
+  return observeHost({ previous: previous?.host, result: env.HOST_RESULT,
+    snapshot: env.HOST_SNAPSHOT, since: Number(env.STARTED), now });
+}
+
+export function recordMonitor({ env, directory, now = Date.now() }) {
+  const previous = JSON.parse(env.PREVIOUS || 'null');
+  const started = Number(env.STARTED);
+  const state = { schema: 2, since: previous?.since ?? started, host: hostEntry(env, now), market: previous?.market };
+  if (env.MARKET_RESULT !== 'skipped') {
+    const reports = {};
+    for (const host of testedHosts) {
+      try {
+        reports[host] = JSON.parse(readFileSync(directory + '/dsh-market-' + host + '/observation.json', 'utf8'));
+      } catch {
+        // A failed install, timeout or missing artifact is an incomplete probe.
+      }
+    }
+    state.market = observeMarket({ previous: previous?.market, reports, since: started, now });
+  }
+  if (!state.host || !state.market) throw new Error('Missing initial probe');
+  return state;
+}
+
+// Separate bot-owned issues. Keep the original host marker so existing
+// subscribers see the transition without a duplicate issue.
+export async function reconcileAlert({ github, repo, kind, entry, since, runId, now = Date.now() }) {
+  if (!/^\d+$/.test(String(runId)) || !['host', 'market'].includes(kind)) throw new Error('Invalid alert');
+  const host = kind === 'host';
+  const marker = host ? '<!-- dsh-connector-host-alert-v1 -->' : '<!-- dsh-connector-market-alert-v1 -->';
+  const title = host ? 'DSH 宿主版本或监测状态需要复核' : 'DSH 市场默认搜索或监测状态需要复核';
   const issues = github.rest.issues;
-  const lines = hostAlerts(state);
+  const lines = alertLines(kind, entry, since, now);
   const list = await github.paginate(issues.listForRepo, {
     ...repo, creator: bot, state: 'all', per_page: 100,
   });
@@ -87,13 +258,16 @@ export async function reconcileHostAlert({ github, repo, state, runId }) {
   const issue = { ...repo, issue_number: existing?.number };
   if (!lines.length) {
     if (existing?.state !== 'open') return 'quiet';
-    await issues.createComment({ ...issue, body: '宿主与调度检查已恢复正常。' + link });
+    const recovery = host ? '宿主检查正常。原生定时记录单独诊断，补跑也计入有效检查。' : '市场默认搜索检查已恢复正常。';
+    await issues.createComment({ ...issue, body: recovery + link });
     await issues.update({ ...issue, state: 'closed' });
     return 'closed';
   }
   const heading = marker + '\n' + lines.map(line => '- ' + line).join('\n') + '\n\n';
   if (existing?.state === 'open' && existing.body.startsWith(heading)) return 'quiet';
-  const body = heading + link + '。请核对运行摘要。通道发生变化时，先确认真实宿主回归结果再更新基线。此提醒由监测工作流维护。';
+  const body = heading + link + '。请核对运行摘要。' +
+    (host ? '通道变化时请先确认真实宿主回归结果。' : '默认搜索以实际目录为准，模拟结果仅供参考。') +
+    '此提醒由监测工作流维护。';
   if (!existing) {
     await issues.create({ ...repo, title, body });
     return 'created';

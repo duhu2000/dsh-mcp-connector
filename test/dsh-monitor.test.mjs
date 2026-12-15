@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
-import { checkRegion, connectorEntry, searchSummary, marketVersion } from '../scripts/check-market-visibility.mjs';
+import { checkRegion, connectorEntry, searchSummary, marketVersion, marketObservation } from '../scripts/check-market-visibility.mjs';
 
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const candidate = JSON.parse(read('package.json'));
@@ -213,4 +213,18 @@ test('filtering the first page does not move the connector in from page two', as
   assert.equal(result.searches[1].live.status, 'outside-first-page');
   assert.equal(result.searches[1].live.rank, null);
   assert.equal(result.ok, false);
+});
+
+test('typed market result distinguishes a negative live search from incomplete transport or an uncertain rank', async () => {
+  const sample = row => marketObservation({ host: next, results: [row], pinned: true, defaultFilter: true }).global;
+  const hidden = await checkRegion('global', host, fakeMarket(), candidate, candidate);
+  assert.deepEqual(sample(hidden), { complete: true, codes: ['stale', 'hidden'] });
+  const uncertain = await checkRegion('global', host, rankedMarket(['missing']), candidate, entry);
+  assert.equal(sample(uncertain).complete, false);
+  const missing = await checkRegion('global', host, rankedMarket([], { exclude: '连接器' }), candidate, entry);
+  assert.ok(sample(missing).complete && sample(missing).codes.includes('absent'));
+  assert.deepEqual(sample({ region: 'global', error: 'market-check-unavailable' }), { complete: false, codes: [] });
+  assert.deepEqual(sample({ region: 'global', error: 'missing-or-ambiguous-identity' }), { complete: true, codes: ['missing'] });
+  const visible = await checkRegion('global', host, rankedMarket([]), candidate, entry);
+  assert.deepEqual(sample(visible), { complete: true, codes: [] });
 });

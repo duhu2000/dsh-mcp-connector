@@ -1,10 +1,9 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import semver from 'semver';
+import { hostSignal, testedHosts } from './dsh-monitor.mjs';
 
-// A new release needs an explicit review even when a broad peer range admits it.
-// These are the hosts we exercise end to end in the host-03 CI matrix.
-export const testedHosts = ['0.3.0-rc.1', '0.3.0-rc.2'];
+export { testedHosts };
 // Reviewed release channels. A promotion between two tested builds is still news.
 export const reviewedChannels = { latest: '0.3.0-rc.2', next: '0.3.0-rc.2', alpha: '0.3.0-alpha.1' };
 // Acknowledging a tag change must never silently waive a new host.
@@ -83,12 +82,13 @@ export async function runHostCheck({ request = fetch, candidateOnly = false } = 
   if (!candidateOnly && process.env.GITHUB_OUTPUT) {
     // Only pass version facts to the separate, privileged notification job.
     const snapshot = {
+      at: Date.now(),
       changes: report.channelChanges,
       review: report.results.filter(r => r.review).map(r => r.version),
       local: report.results.filter(r => !r.excluded && r.local.length).map(r => r.version),
       live: report.results.filter(r => !r.excluded && r.live.length).map(r => r.version),
     };
-    appendFileSync(process.env.GITHUB_OUTPUT, 'snapshot=' + JSON.stringify(snapshot) + '\n');
+    appendFileSync(process.env.GITHUB_OUTPUT, 'snapshot=' + JSON.stringify(snapshot) + '\nsignal=' + hostSignal(snapshot) + '\n');
   }
   const lines = [
     '## DSH host compatibility',
