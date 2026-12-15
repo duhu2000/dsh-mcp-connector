@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { prepareCustomConnections } from '../lib/custom-oauth.js';
 import { buildManualRecord } from '../lib/connectors/manual-connector.js';
 import { normalizeJsonImport } from '../lib/connectors/json-connector.js';
+import { grantGuard, refreshAccessToken, revokeRefreshToken } from '../lib/oauth.js';
 
 for (const name of ['qcc-company', 'tradesparq-trade-data']) {
   test(`${name}: standard URL-only import detects authorization without provider metadata`, async (t) => {
@@ -142,4 +143,143 @@ test('loopback plain http still works without the flag', async (t) => {
   const result = await prepareCustomConnections([privateRecord(url, { allow: false })]);
   assert.equal(result.ok, true);
   assert.equal(result.records[0].pendingAuthorization, true);
+});
+
+/* 回归：服务端声明的其他私网 HTTP 源不搭用户确认的便车（P1-1）。 */
+
+test('metadata declared on another private http origin is never fetched', async (t) => {
+  const url = 'http://192.168.1.10/mcp';
+  const otherOrigin = 'http://10.0.0.9';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (target) => {
+    requests.push(String(target));
+    if (target === url) {
+      return new Response(null, { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata="${otherOrigin}/.well-known/oauth-protected-resource"` } });
+    }
+    throw new Error(`unexpected request: ${target}`);
+  });
+  const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
+  assert.equal(result.ok, false);
+  assert.equal(result.records[0].pendingAuthorization, false);
+  // 未确认的私网源 10.0.0.9 不得收到任何请求；所有请求（含同源 fallback）都留在已确认源上。
+  const otherHits = requests.filter((r) => r.startsWith(otherOrigin));
+  assert.equal(otherHits.length, 0);
+  assert.ok(requests.length > 0);
+  assert.ok(requests.every((r) => r.startsWith('http://192.168.1.10')));
+});
+
+/* 回归：已确认范围随授权记录保留，刷新与撤销沿用（P1-2）。 */
+
+const TOKEN_BODY = {
+  access_token: 'refreshed-token',
+  token_type: 'Bearer',
+  expires_in: 43200,
+  refresh_token: 'rotated-refresh',
+  refresh_token_expires_in: 2592000,
+};
+
+test('grantGuard maps persisted fields and defaults to closed', async (t) => {
+  assert.deepEqual(grantGuard({ allowInsecurePrivateNetwork: true, confirmedOrigin: 'http://192.168.1.10' }),
+    { allowInsecurePrivateNetwork: true, confirmedOrigin: 'http://192.168.1.10' });
+  assert.deepEqual(grantGuard({}), { allowInsecurePrivateNetwork: false, confirmedOrigin: '' });
+  assert.deepEqual(grantGuard(undefined), { allowInsecurePrivateNetwork: false, confirmedOrigin: '' });
+  assert.deepEqual(grantGuard({ allowInsecurePrivateNetwork: 'yes', confirmedOrigin: 42 }),
+    { allowInsecurePrivateNetwork: false, confirmedOrigin: '' });
+});
+
+test('expired token refresh after restart reuses the confirmed private-network scope', async (t) => {
+  const origin = 'http://192.168.1.10';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (target) => {
+    requests.push(String(target));
+    if (String(target) === `${origin}/oauth/token`) return Response.json(TOKEN_BODY);
+    if (String(target).includes('well-known')) {
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/oauth/authorize`,
+        token_endpoint: `${origin}/oauth/token`,
+        registration_endpoint: `${origin}/oauth/register`,
+      });
+    }
+    throw new Error(`unexpected request: ${target}`);
+  });
+  const guard = grantGuard({ allowInsecurePrivateNetwork: true, confirmedOrigin: origin });
+  const metadata = await import('../lib/oauth.js').then((m) => m.discoverServerMetadata(origin, 8000, guard));
+  assert.equal(metadata.tokenEndpoint, `${origin}/oauth/token`);
+  const token = await refreshAccessToken(metadata.tokenEndpoint, {
+    clientId: 'mcp-test',
+    tokenEndpointAuthMethod: 'none',
+    refreshToken: 'old-refresh',
+    scope: 'mcp:tools',
+    timeoutMs: 8000,
+    allowInsecurePrivateNetwork: guard.allowInsecurePrivateNetwork,
+    confirmedOrigin: guard.confirmedOrigin,
+  });
+  assert.equal(token.accessToken, 'refreshed-token');
+  assert.equal(token.refreshToken, 'rotated-refresh');
+  assert.ok(requests.some((r) => r === `${origin}/oauth/token`));
+});
+
+test('refresh without the persisted scope still fails closed before any request', async (t) => {
+  const origin = 'http://192.168.1.10';
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async (target) => { requests++; return Response.json(TOKEN_BODY); });
+  await assert.rejects(
+    () => refreshAccessToken(`${origin}/oauth/token`, {
+      clientId: 'mcp-test',
+      tokenEndpointAuthMethod: 'none',
+      refreshToken: 'old-refresh',
+      timeoutMs: 8000,
+    }),
+    /protocol not allowed/,
+  );
+  assert.equal(requests, 0);
+});
+
+test('disconnect revoke reuses the confirmed scope and reaches the server', async (t) => {
+  const origin = 'http://192.168.1.10';
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (target) => {
+    requests.push(String(target));
+    if (String(target).includes('well-known')) {
+      return Response.json({
+        issuer: origin,
+        authorization_endpoint: `${origin}/oauth/authorize`,
+        token_endpoint: `${origin}/oauth/token`,
+        registration_endpoint: `${origin}/oauth/register`,
+        revocation_endpoint: `${origin}/oauth/revoke`,
+      });
+    }
+    if (String(target) === `${origin}/oauth/revoke`) return new Response(null, { status: 200 });
+    throw new Error(`unexpected request: ${target}`);
+  });
+  const guard = grantGuard({ allowInsecurePrivateNetwork: true, confirmedOrigin: origin });
+  const metadata = await import('../lib/oauth.js').then((m) => m.discoverServerMetadata(origin, 8000, guard));
+  assert.equal(metadata.revocationEndpoint, `${origin}/oauth/revoke`);
+  const ok = await revokeRefreshToken(metadata.revocationEndpoint, {
+    clientId: 'mcp-test',
+    tokenEndpointAuthMethod: 'none',
+    refreshToken: 'refresh-to-revoke',
+    timeoutMs: 8000,
+    allowInsecurePrivateNetwork: guard.allowInsecurePrivateNetwork,
+    confirmedOrigin: guard.confirmedOrigin,
+  });
+  assert.equal(ok, true);
+  assert.ok(requests.some((r) => r === `${origin}/oauth/revoke`));
+});
+
+test('revoke without the persisted scope still fails closed before any request', async (t) => {
+  const origin = 'http://192.168.1.10';
+  let requests = 0;
+  t.mock.method(globalThis, 'fetch', async () => { requests++; return new Response(null, { status: 200 }); });
+  await assert.rejects(
+    () => revokeRefreshToken(`${origin}/oauth/revoke`, {
+      clientId: 'mcp-test',
+      tokenEndpointAuthMethod: 'none',
+      refreshToken: 'refresh-to-revoke',
+      timeoutMs: 8000,
+    }),
+    /protocol not allowed/,
+  );
+  assert.equal(requests, 0);
 });
