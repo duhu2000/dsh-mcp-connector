@@ -18,10 +18,11 @@ test('DSH 0.3 composes the connector bundle without a version exemption', {
     await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')).href);
   assert.equal(require('@deepseek-ai/dsh-app-boot/package.json').version, hostVersion);
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  for (const version of ['0.1.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1']) {
+  for (const version of ['0.1.1-rc.2', '0.2.2-rc.5', '0.2.3-alpha.3', '0.3.0-alpha.1',
+    '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1-alpha.1', '0.3.1']) {
     assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, version);
   }
-  for (const version of ['0.3.0-alpha.1', '0.3.0-beta.1', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
+  for (const version of ['0.3.0-alpha.0', '0.3.0-alpha.2', '0.3.0-beta.1', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
     const issue = evaluatePluginCompatibility(manifest, {}, version);
     assert.deepEqual(Object.keys(issue.requirements), ['@deepseek-ai/dsh-mcp-client'], version);
   }

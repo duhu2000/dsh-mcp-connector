@@ -18,6 +18,7 @@ function registry(tags = {}, extra = []) {
 }
 
 test('real Host CI, scheduled checks and the manifest agree on the supported matrix', () => {
+  assert.ok(testedHosts.includes(alpha));
   const ci = read('.github/workflows/ci.yml').split('  host-03:')[1].split('  smart-host:')[0];
   const check = read('.github/workflows/dsh-monitor.yml');
   for (const section of [ci, check]) {
@@ -29,10 +30,10 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
   assert.ok(check.includes('dshmarket@' + marketVersion));
   assert.match(check, /ref: [0-9a-f]{40}/);
   assert.ok(ci.includes('test/plugin-compatibility-host.test.mjs'));
-  for (const v of ['0.1.1-rc.2', '0.2.0-rc.1', '0.2.2-rc.1', '0.2.3-alpha.3', ...testedHosts, '0.3.0', '0.3.5']) {
+  for (const v of ['0.1.1-rc.2', '0.2.0-rc.1', '0.2.2-rc.1', '0.2.3-alpha.3', ...testedHosts, '0.3.0', '0.3.1-alpha.1', '0.3.5']) {
     assert.deepEqual(rejects(candidate, v), [], v);
   }
-  for (const v of [alpha, '0.3.0-beta.1', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
+  for (const v of ['0.3.0-alpha.0', '0.3.0-alpha.2', '0.3.0-beta.1', '0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0']) {
     assert.deepEqual(rejects(candidate, v), [client], v);
   }
 });
@@ -41,13 +42,31 @@ test('a compatible candidate cannot mask incompatibility of the published connec
   const report = inspectHosts(registry(), candidate, previous);
   assert.equal(report.candidateOk, true);
   assert.equal(report.publishedOk, false);
-  assert.equal(report.results.find(r => r.version === alpha).excluded, true);
+  assert.deepEqual(report.results.find(r => r.version === alpha).live, [client]);
   assert.deepEqual(report.results.find(r => r.version === next).live, [client]);
   assert.equal(inspectHosts(registry(), candidate, candidate).publishedOk, true);
 });
 
+test('the alpha-only gap in 0.2.129 fails both published and candidate checks independently', () => {
+  const old = { ...candidate, version: '0.2.129', peerDependencies: {
+    ...candidate.peerDependencies, [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0',
+  } };
+  const data = registry({ latest: next });
+  const report = inspectHosts(data, candidate, old);
+  assert.equal(report.candidateOk, true);
+  assert.equal(report.publishedOk, false);
+  assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version), [alpha]);
+  assert.equal(inspectHosts(data, old, null).candidateOk, false);
+});
+
+test('promoting the tested alpha alerts without blocking the candidate', () => {
+  const promoted = inspectHosts(registry({ latest: alpha }), candidate, candidate);
+  assert.deepEqual(promoted.channelChanges, [{ channel: 'latest', from: next, to: alpha }]);
+  assert.equal(promoted.candidateOk, true);
+});
+
 test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: '0.3.0-rc.3' }, { latest: '0.3.0' }, { latest: alpha }]) {
+  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: '0.3.0-rc.3' }, { latest: '0.3.0' }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));

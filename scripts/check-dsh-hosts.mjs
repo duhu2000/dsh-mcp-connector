@@ -6,8 +6,6 @@ import { hostSignal, testedHosts } from './dsh-monitor.mjs';
 export { testedHosts };
 // Reviewed release channels. A promotion between two tested builds is still news.
 export const reviewedChannels = { latest: '0.3.0-rc.2', next: '0.3.0-rc.2', alpha: '0.3.0-alpha.1' };
-// Acknowledging a tag change must never silently waive a new host.
-const excludedAlpha = '0.3.0-alpha.1';
 const channels = Object.keys(reviewedChannels);
 const connector = 'dsh-mcp-connector';
 const host = '@deepseek-ai/dsh';
@@ -59,16 +57,14 @@ export function inspectHosts(metadata, candidate, published) {
   const versions = [...new Set([...testedHosts, ...tags.keys(), ...newVersions])].sort(semver.compare);
   const results = versions.map(version => {
     const labels = tags.get(version) ?? [];
-    const excluded = version === excludedAlpha && labels.length === 1 && labels[0] === 'alpha';
     const tested = testedHosts.includes(version);
     const local = rejects(candidate, version);
     const live = published === null ? null : rejects(published, version);
-    return { version, channels: labels, tested, excluded, local, live,
-      review: !tested && !excluded };
+    return { version, channels: labels, tested, local, live, review: !tested };
   });
   return { candidate: candidate.version, published: published?.version ?? null, results, channelChanges,
-    candidateOk: results.every(r => r.excluded || (!r.review && !r.local.length)),
-    publishedOk: published === null ? null : results.every(r => r.excluded || (!r.review && !r.live.length)) };
+    candidateOk: results.every(r => r.tested && !r.local.length),
+    publishedOk: published === null ? null : results.every(r => r.tested && !r.live.length) };
 }
 
 export async function runHostCheck({ request = fetch, candidateOnly = false } = {}) {
@@ -85,8 +81,8 @@ export async function runHostCheck({ request = fetch, candidateOnly = false } = 
       at: Date.now(),
       changes: report.channelChanges,
       review: report.results.filter(r => r.review).map(r => r.version),
-      local: report.results.filter(r => !r.excluded && r.local.length).map(r => r.version),
-      live: report.results.filter(r => !r.excluded && r.live.length).map(r => r.version),
+      local: report.results.filter(r => r.local.length).map(r => r.version),
+      live: report.results.filter(r => r.live.length).map(r => r.version),
     };
     appendFileSync(process.env.GITHUB_OUTPUT, 'snapshot=' + JSON.stringify(snapshot) + '\nsignal=' + hostSignal(snapshot) + '\n');
   }
@@ -96,7 +92,7 @@ export async function runHostCheck({ request = fetch, candidateOnly = false } = 
     '', 'Runtime | Channel | CI coverage | Checkout ' + report.candidate + (candidateOnly ? ' | npm not checked' : ' | npm ' + report.published),
     '---|---|---|---|---',
     ...report.results.map(r => [r.version, r.channels.join(', ') || 'pinned / untagged',
-      r.excluded ? 'Excluded alpha' : r.tested ? 'In matrix' : 'Needs review',
+      r.tested ? 'In matrix' : 'Needs review',
       r.local.length ? 'Rejected' : 'Admitted', candidateOnly ? '–' : r.live.length ? 'Rejected' : 'Admitted'].join(' | ')),
   ];
   console.log(JSON.stringify(report, null, 2));
