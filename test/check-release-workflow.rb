@@ -14,6 +14,9 @@ end
 publish_steps = publish.fetch("steps")
 publish_index = publish_steps.index { |step| step.fetch("run", "").include?("npm publish") }
 upload_index = publish_steps.index { |step| step.fetch("uses", "").start_with?("actions/upload-artifact@") }
+host_gate = publish_steps.index { |step| step["run"] == "npm run host:check -- --candidate" }
+check(host_gate && publish_index == host_gate + 1 && !publish_steps[host_gate]["if"] &&
+      !publish_steps[host_gate]["continue-on-error"], "Require live candidate admission immediately before publication")
 check(publish_index && upload_index && upload_index < publish_index, "Preserve the reviewed artifact before npm publish")
 check(jobs.select { |_, job| job["permissions"]["id-token"] == "write" }.keys == ["publish"], "Isolate npm credentials")
 check(jobs.select { |_, job| job.fetch("steps").any? { |s| s.fetch("run", "").include?("npm publish") } }.keys == ["publish"], "Only the publish job can invoke npm publish")

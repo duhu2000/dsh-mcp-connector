@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import semver from 'semver';
+import { DEFAULT_QUERIES } from './check-market-search-rank.mjs';
 import { npmJson, testedHosts } from './check-dsh-hosts.mjs';
 
 const name = 'dsh-mcp-connector';
@@ -16,43 +17,107 @@ export function connectorEntry(catalog) {
   return matches[0];
 }
 
-// Use the actual market's search and compatibility functions. Other plugins'
-// verdicts aren't fetched: the check is about the connector's visibility, not
-// the absolute rank of every other card after asynchronous filtering.
-export function probeEntry(catalog, entry, facts, host, market) {
-  const options = { query: name, lang: 'zh', category: 'all', source: 'all',
-    sort: 'downloads-desc', categories: catalog.categories };
-  const key = market.hostCompatibilityKey(entry);
-  if (key !== name || !semver.valid(entry.version) || facts?.version !== entry.version) {
-    return { status: 'manifest-unavailable', visible: false };
+export const searchQueries = [
+  { query: name, maxRank: 1 },
+  ...DEFAULT_QUERIES.filter(q => q.required).map(({ query, maxRank }) => ({ query, maxRank })),
+];
+
+const isConnector = p => p.npm === name && p.url === repository;
+
+// In Discover the market ranks the complete list, takes the first page,
+// then hides incompatible cards. It does not fill the gaps from page two.
+function firstPage(catalog, market, query) {
+  const results = market.visiblePlugins(catalog.plugins, {
+    query, lang: 'zh', category: 'all', source: 'all', sort: market.sort,
+    categories: catalog.categories, compatibleWithHost: false,
+  });
+  const index = results.findIndex(isConnector);
+  const onPage = index >= 0 && index < market.pageSize;
+  return { allRank: index < 0 ? null : index + 1, onPage, ahead: onPage ? results.slice(0, index) : [] };
+}
+
+// Only entries above the connector can change its position. Never assume
+// an unreadable manifest, a source-only card or an ambiguous version is compatible.
+async function precedingVerdicts(pages, registry, host, market) {
+  const versions = new Map();
+  for (const { ahead } of pages) {
+    for (const row of ahead) {
+      const key = market.hostCompatibilityKey(row);
+      if (!key || key !== row.npm || key === name) continue;
+      const conflict = versions.has(key) && versions.get(key) !== row.version;
+      versions.set(key, conflict ? null : semver.valid(row.version));
+    }
   }
-  const verdict = market.deriveHostCompatibility(facts, host.version, host.packages);
-  const search = compatibleWithHost => market.visiblePlugins(catalog.plugins, {
-    ...options, compatibleWithHost, hostCompatibility: { [key]: verdict },
-  }).some(p => p.npm === name && p.url === repository);
-  const all = search(false);
-  const visible = search(market.enabled);
-  const status = !all ? 'not-found' : verdict.status === 'unknown' ? 'unknown'
-    : !visible ? 'hidden' : verdict.status === 'compatible' ? 'visible' : 'incompatible';
-  return { status, visible, all, compatibility: verdict.status };
+  for (const [key, version] of versions) if (!version) versions.delete(key);
+  const verdicts = new Map();
+  if (!versions.size) return verdicts;
+  let facts;
+  try {
+    facts = await market.index.lookup([...versions.keys()], registry, { versions, record: false });
+  } catch {
+    // Preserve the verified connector result. Dependent ranks remain unconfirmed.
+    return verdicts;
+  }
+  for (const [key, version] of versions) {
+    if (facts[key]?.version !== version) continue;
+    // A known manifest with no declaration still occupies a Discover slot.
+    // Only a missing lookup leaves the position indeterminate.
+    const verdict = market.deriveHostCompatibility(facts[key], host.version, host.packages);
+    if (verdict.basis !== 'unavailable') verdicts.set(key, verdict.status);
+  }
+  return verdicts;
+}
+
+function measure(page, verdict, market, verdicts) {
+  const { allRank, onPage, ahead } = page;
+  const compatibility = verdict?.status;
+  const status = !verdict ? 'manifest-unavailable' : !allRank ? 'not-found'
+    : !onPage ? 'outside-first-page' : compatibility === 'incompatible' && market.enabled ? 'hidden'
+    : compatibility === 'compatible' ? 'visible' : compatibility === 'incompatible' ? 'incompatible' : 'unknown';
+  const visible = onPage && !(market.enabled && compatibility === 'incompatible');
+  const preceding = ahead.map(p => verdicts.get(market.hostCompatibilityKey(p)));
+  const unknown = preceding.filter(v => v === undefined).length;
+  const rank = !visible || !verdict || (market.enabled && unknown) ? null
+    : market.enabled ? 1 + preceding.filter(v => v !== 'incompatible').length : allRank;
+  return { status, visible, all: onPage, allRank, rank, unknown, compatibility };
 }
 
 export async function checkRegion(region, host, market, candidate, published) {
   const catalog = await market.loadRegistry(region);
   const entry = connectorEntry(catalog);
-  if (!entry) return { region, ok: false, error: 'missing-or-ambiguous-identity' };
+  if (!entry || market.hostCompatibilityKey(entry) !== name) return { region, ok: false, error: 'missing-or-ambiguous-identity' };
   if (!semver.valid(entry.version)) return { region, ok: false, error: 'invalid-catalog-version' };
   const registry = market.routesFor(region).npmRegistry;
   const facts = await market.index.lookup([name], registry, {
     versions: new Map([[name, entry.version]]), record: false,
   });
-  const live = probeEntry(catalog, entry, facts[name], host, market);
+  const actual = facts[name]?.version === entry.version
+    ? market.deriveHostCompatibility(facts[name], host.version, host.packages) : null;
   const replacement = { ...entry, version: candidate.version };
   const preview = { ...catalog, plugins: catalog.plugins.map(p => p === entry ? replacement : p) };
-  const simulated = probeEntry(preview, replacement, market.manifestFacts(candidate), host, market);
+  const simulated = market.deriveHostCompatibility(market.manifestFacts(candidate), host.version, host.packages);
+  const pages = searchQueries.map(q => ({
+    ...q, current: firstPage(catalog, market, q.query), preview: firstPage(preview, market, q.query),
+  }));
+  const verdicts = await precedingVerdicts(pages.flatMap(p => [p.current, p.preview]), registry, host, market);
+  const searches = pages.map(({ query, maxRank, current, preview }) => {
+    const live = measure(current, actual, market, verdicts);
+    const simulation = measure(preview, simulated, market, verdicts);
+    return { query, maxRank, live, simulated: simulation,
+      ok: market.enabled === true && live.status === 'visible' && live.rank !== null && live.rank <= maxRank && simulation.status === 'visible' };
+  });
   const stale = entry.version !== published.version;
-  return { region, catalogVersion: entry.version, stale, live, simulated,
-    ok: !stale && live.status === 'visible' && simulated.status === 'visible' };
+  return { region, catalogVersion: entry.version, stale, searches,
+    live: searches[0].live, simulated: searches[0].simulated,
+    ok: !stale && searches.every(s => s.ok) };
+}
+
+export function searchSummary(results) {
+  return results.flatMap(r => r.searches?.map(s => [
+    r.region, r.catalogVersion, r.stale, s.query, s.live.allRank ?? '–', s.live.status,
+    s.live.rank ?? (s.live.visible && s.live.unknown ? 'unconfirmed' : '–'),
+    s.maxRank, s.simulated.status, s.simulated.rank ?? (s.simulated.visible && s.simulated.unknown ? 'unconfirmed' : '–'), s.ok ? 'pass' : 'check',
+  ].join(' | ')) ?? [r.region + ' | ' + r.error]);
 }
 
 const manifest = path => JSON.parse(readFileSync(path, 'utf8'));
@@ -65,13 +130,16 @@ async function loadMarket(runtime, home) {
   }
   const lib = file => import(pathToFileURL(join(pkg, 'lib', file + '.js')).href);
   const client = file => import(pathToFileURL(join(src, 'src', 'client', file + '.ts')).href);
+  const { DEFAULT_PAGE_SIZE } = await client('market-constants');
+  const { readSortChoice } = await client('sort-preference');
+  const { field, dir } = readSortChoice('discover');
   const { DiscoveryScan } = await client('discovery-scan');
   const { visiblePlugins, hostCompatibilityKey } = await client('market-data');
   const { loadRegistry } = await lib('registry');
   const { routesFor } = await lib('regions');
   const { corePackageNames } = await lib('check');
   const { deriveHostCompatibility, manifestFacts, DiscoveryManifestIndex } = await lib('discovery-compatibility');
-  return { visiblePlugins, hostCompatibilityKey, loadRegistry, routesFor, corePackageNames,
+  return { pageSize: DEFAULT_PAGE_SIZE, sort: field + '-' + dir, visiblePlugins, hostCompatibilityKey, loadRegistry, routesFor, corePackageNames,
     deriveHostCompatibility, manifestFacts, enabled: new DiscoveryScan(() => {}).getSnapshot().enabled,
     index: new DiscoveryManifestIndex(join(home, 'manifest-cache.json')) };
 }
@@ -115,10 +183,10 @@ async function main() {
         '## dsh-market ' + marketVersion + ' on DSH ' + version,
         'npm latest ' + published.version + '. Market filter enabled: ' + market.enabled + '.',
         ...(pinned ? [] : ['New dsh-market version ' + upstream.version + ' requires review.']),
-        '', 'Region | Catalog | Stale | Live search | Simulated ' + candidate.version,
-        '---|---|---|---|---',
-        ...results.map(r => [r.region, r.catalogVersion ?? '?', r.stale ?? '?',
-          r.live?.status ?? r.error, r.simulated?.status ?? '?'].join(' | ')),
+        '', 'First page of ' + market.pageSize + ', ' + market.sort + '. Only live search confirms visibility.',
+        '', 'Region | Catalog | Stale | Query | All rank | Default | Rank | Target ≤ | Preview | Preview rank | Search',
+        '---|---|---|---|---|---|---|---|---|---|---',
+        ...searchSummary(results),
       ];
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
     }
