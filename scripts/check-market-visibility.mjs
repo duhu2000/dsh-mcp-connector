@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
@@ -112,6 +112,32 @@ export async function checkRegion(region, host, market, candidate, published) {
     ok: !stale && searches.every(s => s.ok) };
 }
 
+// Export only fixed codes and the actual observation time. A valid negative
+// (including a stale catalog) differs from a failed request or an unknown rank.
+export function marketObservation(report, at = Date.now()) {
+  const output = { host: report.host, at };
+  for (const row of report.results) {
+    const codes = new Set();
+    if (!report.pinned) codes.add('backend');
+    if (!report.defaultFilter) codes.add('filter');
+    if (row.stale) codes.add('stale');
+    let complete = true;
+    if (row.error === 'missing-or-ambiguous-identity') codes.add('missing');
+    else if (row.error === 'invalid-catalog-version') codes.add('invalid');
+    else if (row.error || row.searches?.length !== searchQueries.length) complete = false;
+    else for (const { live, simulated, maxRank } of row.searches) {
+      if (live.status === 'hidden') codes.add('hidden');
+      else if (['not-found', 'outside-first-page'].includes(live.status)) codes.add('absent');
+      else if (live.status === 'incompatible') codes.add('incompatible');
+      else if (live.status !== 'visible' || live.rank === null) complete = false;
+      else if (live.rank > maxRank) codes.add('rank');
+      if (simulated.status !== 'visible') codes.add('preview');
+    }
+    output[row.region] = { complete, codes: [...codes] };
+  }
+  return output;
+}
+
 export function searchSummary(results) {
   return results.flatMap(r => r.searches?.map(s => [
     r.region, r.catalogVersion, r.stale, s.query, s.live.allRank ?? '–', s.live.status,
@@ -177,6 +203,9 @@ async function main() {
     const pinned = upstream.version === marketVersion;
     const report = { host: version, marketVersion, marketLatest: upstream.version, pinned,
       defaultFilter: market.enabled, npm: published.version, candidate: candidate.version, results };
+    if (process.env.DSH_MARKET_OBSERVATION) {
+      writeFileSync(process.env.DSH_MARKET_OBSERVATION, JSON.stringify(marketObservation(report)));
+    }
     console.log(JSON.stringify(report, null, 2));
     if (process.env.GITHUB_STEP_SUMMARY) {
       const summary = [
