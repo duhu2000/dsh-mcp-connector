@@ -125,7 +125,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [0.3.0-rc.1, 0.3.0-rc.2]
+        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2]
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7

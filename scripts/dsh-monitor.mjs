@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 // Real host coverage must match both the CI and the search matrices.
-export const testedHosts = ['0.3.0-rc.1', '0.3.0-rc.2'];
+export const testedHosts = ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2'];
 const regions = ['global', 'china'];
 const hour = 3600_000;
 const monitor = 'dsh-monitor.yml';
@@ -105,7 +105,18 @@ export function readCheckpoint(path, now = Date.now()) {
     hostFacts(state.host.snapshot);
     if (state.host.at !== state.host.snapshot.at) throw new Error('Mismatched host observation');
   } else if (state.host.snapshot !== null) throw new Error('Unexpected host snapshot');
-  for (const key of slots) checkCodes(state.market.issues[key]);
+  // A previous matrix can lack both regions of a newly tested host. Keep
+  // existing findings and timestamps, but require a complete market probe.
+  const { issues } = state.market;
+  if (!slots.some(key => Object.hasOwn(issues, key))) throw new Error('Missing market observations');
+  for (const host of testedHosts) {
+    const keys = regions.map(region => host + '/' + region);
+    if (keys.every(key => !Object.hasOwn(issues, key))) {
+      state.market.failed = true;
+      for (const key of keys) issues[key] = [];
+    }
+    for (const key of keys) checkCodes(issues[key]);
+  }
   return state;
 }
 

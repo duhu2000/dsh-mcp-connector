@@ -71,7 +71,7 @@ test('incompatibility is observed; invalid payloads and outages preserve finding
   }
 });
 
-test('both regions of both hosts must be observed; hidden counts, unknown data retries only market', () => {
+test('both regions of every host must be observed; hidden counts, unknown data retries only market', () => {
   const data = reports(ago(2));
   data[testedHosts[0]].china = hidden;
   const measured = market(data);
@@ -132,6 +132,27 @@ function folder(t) {
   t.after(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
+
+test('adding alpha preserves earlier RC findings and schedules a full market observation', t => {
+  const path = join(folder(t), 'state.json');
+  const previous = state();
+  const rc = '0.3.0-rc.2/china';
+  previous.market.issues[rc] = ['hidden'];
+  for (const region of ['global', 'china']) delete previous.market.issues['0.3.0-alpha.1/' + region];
+  writeFileSync(path, JSON.stringify(previous));
+  const migrated = readCheckpoint(path, now);
+  assert.deepEqual(migrated.host, previous.host);
+  assert.equal(migrated.market.at, previous.market.at);
+  assert.deepEqual(migrated.market.issues[rc], ['hidden']);
+  assert.deepEqual([plan(migrated).host, plan(migrated).market], [false, true]);
+  const partial = reports();
+  delete partial['0.3.0-alpha.1'];
+  assert.ok(market(partial, migrated.market).failed);
+  assert.equal(market(reports(), migrated.market).failed, false);
+  previous.market.issues = {};
+  writeFileSync(path, JSON.stringify(previous));
+  assert.throws(() => readCheckpoint(path, now), /Missing market observations/);
+});
 
 test('replay checkpoints including skipped lanes, partial failure, stale history and corrupt state', t => {
   const directory = folder(t);
