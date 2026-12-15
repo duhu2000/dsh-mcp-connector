@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { inspectHosts, rejects, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
-import { checkRegion, connectorEntry, marketVersion } from '../scripts/check-market-visibility.mjs';
+import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
+import { checkRegion, connectorEntry, searchSummary, marketVersion } from '../scripts/check-market-visibility.mjs';
 
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const candidate = JSON.parse(read('package.json'));
@@ -78,7 +78,7 @@ const similar = { ...entry, npm: entry.npm + 's', url: entry.url + 's' };
 
 function fakeMarket({ row = entry, facts = { version: row.version, status: 'incompatible' } } = {}) {
   return {
-    enabled: true,
+    enabled: true, pageSize: 24, sort: 'downloads-desc',
     loadRegistry: async () => ({ plugins: [similar, row] }),
     routesFor: () => ({ npmRegistry: 'https://registry.npmjs.org' }),
     index: { async lookup(names, url, options) {
@@ -90,8 +90,8 @@ function fakeMarket({ row = entry, facts = { version: row.version, status: 'inco
     manifestFacts: p => ({ version: p.version, status: 'compatible' }),
     deriveHostCompatibility: info => ({ status: info.status }),
     visiblePlugins(plugins, options) {
-      assert.equal(options.query, entry.name);
-      return plugins.filter(p => !options.compatibleWithHost || options.hostCompatibility[p.npm]?.status !== 'incompatible');
+      assert.equal(typeof options.query, 'string');
+      return plugins.filter(p => p.npm === entry.npm);
     },
   };
 }
@@ -127,4 +127,90 @@ test('a stale but visible entry is distinguished from a fully synchronized listi
     assert.equal(result.live.visible, true);
     assert.equal(result.ok, published === entry);
   }
+});
+
+test('switching latest to a tested version alerts without blocking a compatible release', () => {
+  const before = inspectHosts(registry(), candidate, candidate);
+  assert.deepEqual(before.channelChanges, [{ channel: 'latest', from: next, to: latest }]);
+  const current = inspectHosts(registry({ latest: next }), candidate, candidate);
+  assert.deepEqual(current.channelChanges, []);
+  assert.equal(current.candidateOk, true);
+  const missing = registry({ latest: next });
+  delete missing['dist-tags'].next;
+  assert.deepEqual(inspectHosts(missing, candidate, candidate).channelChanges, [{ channel: 'next', from: next, to: null }]);
+});
+
+test('candidate gate reads live DSH only and refuses an untested version or an unavailable registry', async () => {
+  const check = data => runHostCheck({ candidateOnly: true, request: async url => {
+    assert.equal(url, 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh');
+    return { ok: true, json: async () => data };
+  } });
+  assert.equal(await check(registry({ latest: next })), 0);
+  assert.equal(await check(registry({ next: '0.3.0-rc.3' })), 1);
+  await assert.rejects(check({}), /Invalid DSH/);
+  await assert.rejects(runHostCheck({ candidateOnly: true, request: async () => ({ ok: false, status: 404 }) }), /404/);
+  const release = read('.github/workflows/release.yml');
+  assert.match(release, /run: npm run host:check -- --candidate\r?\n +- name: Publish[^\n]*\n +run: npm publish/);
+  assert.match(candidate.scripts.prepublishOnly, /&& npm run host:check -- --candidate$/);
+});
+
+function rankedMarket(statuses, { size = 24, exclude = '', enabled = true } = {}) {
+  const market = fakeMarket();
+  const ahead = statuses.map((status, i) => ({ npm: 'test-' + i, version: '1.0.0', status }));
+  market.loadRegistry = async () => ({ plugins: [...ahead, entry] });
+  market.pageSize = size;
+  market.enabled = enabled;
+  market.visiblePlugins = (rows, { query }) => {
+    if (query === exclude) return [];
+    return query === 'mcp' ? rows : rows.filter(row => row.npm === entry.npm);
+  };
+  market.index.lookup = async (keys, registry, { versions }) => Object.fromEntries(keys.map(key => {
+    const row = key === entry.npm ? entry : ahead.find(p => p.npm === key);
+    assert.equal(versions.get(key), row.version);
+    return [key, row.status === 'missing' ? null : { version: row.version, status: row.status ?? 'compatible' }];
+  }));
+  return market;
+}
+
+test('default rank accounts for cards ahead, including known undeclared manifests', async () => {
+  const market = rankedMarket(['incompatible', 'unknown', 'compatible']);
+  const result = await checkRegion('china', host, market, candidate, entry);
+  const mcp = result.searches.find(s => s.query === 'mcp');
+  assert.deepEqual(result.searches.map(s => s.query), [entry.npm, 'mcp', 'mcp connector', 'MCP连接器', 'MCP 管理', '连接器']);
+  assert.equal(mcp.live.allRank, 4);
+  assert.equal(mcp.live.rank, 3);
+  assert.equal(result.ok, true);
+  assert.match(searchSummary([result]).join('\n'), /mcp \| 4 \| visible \| 3 \| 3/);
+});
+
+test('missing card facts, low ranks, an empty Chinese search or disabled default filter cannot pass', async () => {
+  for (const market of [rankedMarket(['missing']), rankedMarket(Array(3).fill('compatible')),
+    rankedMarket([], { exclude: 'MCP 管理' }), rankedMarket([], { enabled: false })]) {
+    const result = await checkRegion('global', host, market, candidate, entry);
+    assert.equal(result.live.status, 'visible');
+    assert.equal(result.ok, false);
+  }
+  const missing = await checkRegion('global', host, rankedMarket(['missing']), candidate, entry);
+  assert.equal(missing.searches[1].live.rank, null);
+  assert.match(searchSummary([missing]).join('\n'), /unconfirmed/);
+});
+
+test('failure looking up an earlier card leaves the independently verified connector result intact', async () => {
+  const market = rankedMarket(['compatible']);
+  const lookup = market.index.lookup;
+  market.index.lookup = (keys, ...args) => {
+    if (keys[0] !== entry.npm) throw new Error('not available');
+    return lookup(keys, ...args);
+  };
+  const result = await checkRegion('global', host, market, candidate, entry);
+  assert.equal(result.searches[1].live.status, 'visible');
+  assert.equal(result.searches[1].live.rank, null);
+  assert.equal(result.ok, false);
+});
+
+test('filtering the first page does not move the connector in from page two', async () => {
+  const result = await checkRegion('global', host, rankedMarket(['incompatible'], { size: 1 }), candidate, entry);
+  assert.equal(result.searches[1].live.status, 'outside-first-page');
+  assert.equal(result.searches[1].live.rank, null);
+  assert.equal(result.ok, false);
 });

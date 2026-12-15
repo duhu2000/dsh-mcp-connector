@@ -36,7 +36,8 @@ async function packFixture(t) {
   await write('verify.mjs', 'import ' + JSON.stringify(new URL('scripts/verify-pack.mjs', project).href) + ';\n');
   await write('package.json', JSON.stringify({
     name: 'release-guard-fixture', version: '1.0.0', files: pkg.files,
-    scripts: { check: 'node verify.mjs', prepublishOnly: pkg.scripts.prepublishOnly },
+    scripts: { check: 'node verify.mjs', prepublishOnly: pkg.scripts.prepublishOnly,
+      'host:check': 'node -e "if (process.argv[1] !== \'--candidate\' || require(\'node:fs\').existsSync(\'host-blocked\')) process.exit(1)" --' },
   }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     '-c', 'commit.gpgsign=false', ...args], { cwd: root });
@@ -88,4 +89,7 @@ test('directory publish rejects uncommitted package content', async t => {
   git('commit', '-qm', 'Commit new fixture file');
   git('rm', '-q', 'lib/new.js');
   expectBlocked('D\tlib/new.js');
+  git('commit', '-qm', 'Remove fixture file');
+  await write('host-blocked', 'fixture');
+  expectBlocked('host:check');
 });

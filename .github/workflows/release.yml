@@ -62,6 +62,8 @@ jobs:
           # Query the package index so the preflight does not prime a 404 for the new version.
           curl --fail --silent --show-error "https://registry.npmjs.org/dsh-mcp-connector?run=$GITHUB_RUN_ID" |
             jq -e --arg v "${GITHUB_REF_NAME#v}" '(.versions | type == "object") and (.versions | has($v) | not)' > /dev/null
+      - name: Require current DSH compatibility for the release candidate
+        run: npm run host:check -- --candidate
       - name: Publish the reviewed tarball with Trusted Publishing
         run: npm publish "$REVIEWED_TGZ" --access public
 

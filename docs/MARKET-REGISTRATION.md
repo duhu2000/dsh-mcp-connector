@@ -29,7 +29,7 @@ Bearer/API Key 型连接器可在卡片上点「配置」，一次填写凭据�
 
 ## 4. DSH 外部插件市场验收
 
-`dsh-mcp-connector` 在 `awesome-dsh-plugin` 的注册 PR 为 [#2633](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/2633)。仓库每小时自动执行 `.github/workflows/market-registration.yml`：
+`dsh-mcp-connector` 在 `awesome-dsh-plugin` 的注册 PR 为 [#2633](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/2633)。仓库计划每小时执行一次 `.github/workflows/market-registration.yml`，检查以下状态。
 
 1. PR 未合并时记录为 `awaiting-merge`，不误报构建失败；
 2. PR 合并后检查上游 `data/plugins/duhu2000__dsh-mcp-connector.yml` 已进入 `main`；
@@ -38,13 +38,27 @@ Bearer/API Key 型连接器可在卡片上点「配置」，一次填写凭据�
 
 本地运行 `npm run market:check` 可核对注册状态。目录中存在条目时，宿主兼容性筛选仍可能隐藏它。原有关键词排名检查单独衡量相关度。
 
-### 宿主版本与默认搜索
+### 宿主监测和提醒
 
-`.github/workflows/dsh-monitor.yml` 每小时、发布流程结束后及相关检查代码进入 main 时运行，也可手动触发。检查只读，异常会让对应作业失败，详情可在 GitHub Actions 摘要查看。
+[DSH host and market monitoring](https://github.com/duhu2000/dsh-mcp-connector/actions/workflows/dsh-monitor.yml) 计划在每小时第 37 分钟执行。相关代码进入 main、Release 结束或在 main 上手动运行也会检查。GitHub 可能延迟或漏发定时事件。在 Actions 页面按 `schedule` 过滤才能核对实际定时触发记录。
 
-- `npm run host:check` 核对官方 DSH 的 latest、next、alpha、超出测试矩阵的新版本，以及源码和 npm 已发布包的声明。已评估的 0.3.0-alpha.1 单独标记为排除。发现新版本时即使版本范围允许，也需补做真实宿主回归。发布准备可用 `npm run host:check -- --candidate` 单独判断候选包。
-- `npm run market:visibility` 使用工作流准备的 Node.js 24、隔离宿主、固定版本的 dsh-market 后端和对应客户端源码。分别通过全球和中国区的目录读取逻辑搜索完整包名，核对仓库地址，并用目录指定的 npm 版本检查默认筛选后的可见性。候选版结果仅供模拟对照。插件被隐藏、目录落后、身份冲突、数据不可用或市场版本变更都会提示复查。
-- 出现隐藏时，在 dsh-market 的“筛选 → 宿主版本 → 显示全部”中对照查看。先核实第三方目录版本，再判断是否需要修复依赖范围。更新本仓库的 Discover 自定义索引不会刷新第三方目录。
+主分支 CI 和指定的目录、排名、注册及统计工作流结束后也会检查是否需要补跑。过去一小时已有宿主检查通过且两组市场查询均执行完毕时跳过补跑。市场返回隐藏等异常依然算一次查询。跳过的作业不会刷新检测时间。调度历史读取失败时继续执行检查并报告异常。
+
+机器人在本仓库维护一条宿主提醒 Issue。超过三小时没有定时触发、无法读取运行历史、宿主通道与已核对的基线不同、遇到未测试的宿主、依赖声明拒绝加载或检查异常时，下一次检查会发出提醒。相同状态不会重复评论，状态变化会更新，全部恢复后自动关闭。通知接收取决于 GitHub 订阅设置。只有通知作业拥有 Issue 写权限。若整个 GitHub 调度停止且没有其他事件，仓库无法自行唤醒。需要独立保障时，可从外部定时器调用该工作流的 `workflow_dispatch`，目标分支为 `main`。
+
+### 发布前核对
+
+- `npm run host:check` 对照 DSH 官方 npm 的 latest、next、alpha，分别检验源码和已发布的连接器。发布通道在已测试的版本之间移动也会提醒。已核对的 alpha.1 仅在单独处于 alpha 通道时排除。
+- 遇到新版本，先用真实宿主验证加载和 MCP 会话。通过后同步调整 `scripts/check-dsh-hosts.mjs` 的 `testedHosts`、CI 和监测矩阵。核实通道变化后更新 `reviewedChannels`。只更新通道基线不会为新版本补上测试。
+- Release 工作流在上传 npm 前强制运行 `npm run host:check -- --candidate`，从项目目录执行常规发布也会检查。宿主元数据不可用、候选声明拒绝必测版本或出现未核验的新宿主时停止发布。候选检查独立于旧版连接器，允许发布兼容修复。恢复已发布版本的回读流程不会重复发布。
+
+### 默认搜索和排名
+
+`npm run market:visibility` 使用工作流中的 Node.js 24、隔离宿主和同版本的 dsh-market 后端与客户端。分别从全球和中国区加载目录，按 npm 包名和仓库地址确定唯一条目。以中文空白偏好搜索完整包名及排名脚本的核心关键词。保留原有目录排名检查，两份结果分别展示。
+
+1. 使用市场默认排序，截取第一页后应用宿主筛选。同时报告显示全部时的位置、默认筛选后的名次以及仅替换连接器版本的模拟结果。页面外的条目不会自动递补。
+2. 对前面的卡片按目录版本读取 npm 声明。已取到声明且市场判断为兼容性未知的卡片仍占位置。缺少前序卡片的精确元数据时，名次标记为未确认。连接器自身必须明确兼容。
+3. 目录滞后、搜索隐藏、排名不达标、身份冲突、数据不可用或市场新版本都会使检查失败。先在“筛选 → 宿主版本 → 显示全部”中对照查看。更新自有 Discover 索引不会刷新第三方目录。
 
 ## 5. OAuth 一键授权要求
 
@@ -280,4 +294,3 @@ Exa 官方远程 MCP 为 `https://mcp.exa.ai/mcp`（Streamable HTTP；`initializ
 - https://auth.exa.ai/.well-known/oauth-authorization-server
 - https://exa.ai/docs/admin/pricing
 - https://dashboard.exa.ai/api-keys
-
