@@ -2,6 +2,7 @@
 // version facts and fixed result codes; never load packages or market code there.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 // Real host coverage must match both the CI and the search matrices.
 export const testedHosts = ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2'];
@@ -58,28 +59,38 @@ export async function findHistory({ github, repo, repositoryId, now = Date.now()
   const actions = github.rest.actions;
   const scope = { ...repo, workflow_id: monitor };
   let timing = 'unknown';
+  const candidates = [];
   try {
-    const [{ data: workflow }, { data: runs }] = await Promise.all([
-      actions.getWorkflow(scope),
-      actions.listWorkflowRuns({ ...scope, event: 'schedule', per_page: 1 }),
-    ]);
-    const baseline = Date.parse(runs.workflow_runs[0]?.created_at ?? workflow.created_at);
-    if (Number.isFinite(baseline)) timing = now - baseline >= 3 * hour ? 'late' : 'ok';
-    const { data } = await actions.listArtifactsForRepo({ ...repo, name: artifact, per_page: 100 });
-    const matches = data.artifacts.filter(a => !a.expired && a.name === artifact &&
+    const { data: workflow } = await actions.getWorkflow(scope);
+    try {
+      const { data: runs } = await actions.listWorkflowRuns({ ...scope, event: 'schedule', per_page: 1 });
+      const baseline = Date.parse(runs.workflow_runs[0]?.created_at ?? workflow.created_at);
+      if (Number.isFinite(baseline)) timing = now - baseline >= 3 * hour ? 'late' : 'ok';
+    } catch {
+      // A missing schedule diagnostic must not discard a usable checkpoint.
+    }
+    const artifacts = await github.paginate(actions.listArtifactsForRepo, { ...repo, name: artifact, per_page: 100 });
+    const matches = artifacts.filter(a => !a.expired && a.name === artifact &&
       a.workflow_run?.head_branch === 'main' && a.workflow_run.repository_id === repositoryId &&
       a.workflow_run.head_repository_id === repositoryId);
-    matches.sort((a, b) => b.id - a.id);
-    for (const a of matches.slice(0, 3)) {
+    // IDs identify downloads, not their order. Even consecutive uploads can
+    // have decreasing IDs. The planner downloads up to three distinct runs.
+    const dated = matches.filter(a => Number.isSafeInteger(a.id) && a.id > 0 &&
+      Number.isSafeInteger(a.workflow_run.id) && a.workflow_run.id > 0 &&
+      Date.parse(a.created_at) > 0 && Date.parse(a.created_at) <= now);
+    dated.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+    for (const a of dated) {
+      if (candidates.some(c => c.runId === a.workflow_run.id)) continue;
       const { data: run } = await actions.getWorkflowRun({ ...repo, run_id: a.workflow_run.id });
-      if (run.workflow_id === workflow.id && run.head_branch === 'main' &&
+      if (run.id === a.workflow_run.id && run.workflow_id === workflow.id && run.head_branch === 'main' &&
           ['schedule', 'workflow_run', 'push', 'workflow_dispatch'].includes(run.event)) {
-        return { timing, runId: run.id };
+        candidates.push({ id: a.id, runId: run.id, createdAt: Date.parse(a.created_at) });
+        if (candidates.length === 3) break;
       }
     }
-    return { timing };
+    return { timing, candidates, unavailable: dated.length !== matches.length };
   } catch {
-    return { timing, unavailable: true };
+    return { timing, candidates, unavailable: true };
   }
 }
 
@@ -120,20 +131,85 @@ export function readCheckpoint(path, now = Date.now()) {
   return state;
 }
 
-export function planMonitor({ previous, event, upstream, now = Date.now() }) {
+// Restore whole observations, including their findings. A newer upload may
+// have copied an older observation when it skipped one of the two probes.
+function restoreHistory({ core, history, directory, downloads, now }) {
+  const readable = [];
+  for (const [index, candidate] of history.candidates.entries()) {
+    const { runId, id, createdAt } = candidate;
+    const label = 'run=' + runId + ' artifact=' + id + ' created=' + new Date(createdAt).toISOString();
+    try {
+      // Do not use a file left on disk by a failed download or digest check.
+      if (downloads[index] !== 'success') throw new Error('Download failed');
+      // GitHub timestamps have second precision. An upload cannot contain
+      // an observation made after it was produced.
+      const state = readCheckpoint(join(directory, String(index), 'state.json'), Math.min(now, createdAt + 999));
+      readable.push({ state, index, createdAt, label });
+      core.info('Checkpoint ' + label + ' host=' + state.host.at + ' market=' + state.market.at);
+    } catch {
+      core.warning('Skipping unreadable checkpoint ' + label);
+    }
+  }
+  const [latest] = readable;
+  if (!latest) return {};
+  const previous = { ...latest.state };
+  const recheck = {};
+  if (history.unavailable || latest.index !== 0 || latest.createdAt === readable[1]?.createdAt) {
+    core.warning('Checkpoint order or latest state uncertain. Keeping known findings and checking both.');
+    recheck.host = recheck.market = true;
+  }
+  for (const kind of ['host', 'market']) {
+    // Only a fresh observation can clear a pending retry. An old copy of
+    // the same observation with failed=false is not evidence of recovery.
+    const source = readable.reduce((best, row) => {
+      const a = best.state[kind], b = row.state[kind];
+      return b.at > a.at || (b.at === a.at && b.failed && !a.failed) ? row : best;
+    });
+    const current = previous[kind];
+    if (source !== latest) {
+      const restored = source.state[kind];
+      previous.since = Math.min(previous.since, source.state.since);
+      previous[kind] = { ...restored, failed: current.failed || restored.failed };
+      // A later incomplete search may have recorded additional problems
+      // even though it could not advance the last complete observation.
+      if (kind === 'market' && current.failed) {
+        previous.market.issues = Object.fromEntries(slots.map(key =>
+          [key, [...new Set([...restored.issues[key], ...current.issues[key]])].sort()]));
+      }
+      recheck[kind] = true;
+      const reason = restored.at === current.at ? 'retry flag lost' :
+        'observation regressed from ' + restored.at + ' to ' + current.at;
+      core.warning(kind + ' ' + reason + '. Restoring and rechecking ' + source.label);
+    }
+    core.info(kind + ' checkpoint ' + source.label + ' observed=' +
+      (previous[kind].at ? new Date(previous[kind].at).toISOString() : 'none'));
+  }
+  return { previous, recheck };
+}
+
+export function planMonitor({ previous, event, upstream, now = Date.now(), recheck = {}, log = () => {} }) {
   const force = event === 'push' || event === 'workflow_dispatch' || upstream === 'Release';
-  const due = (entry, hours) => force || !entry?.at || entry.failed || now - entry.at >= hours * hour;
+  function due(kind, hours) {
+    const entry = previous?.[kind];
+    const reason = !entry?.at ? 'missing observation' : recheck[kind] ? 'history recovery'
+      : entry.failed ? 'retry pending' : force ? 'forced by ' + (upstream || event)
+      : kind === 'host' && event === 'schedule' ? 'native schedule'
+      : now - entry.at >= hours * hour ? 'due' : null;
+    const deadline = entry?.at ? ' (due ' + new Date(entry.at + hours * hour).toISOString() + ')' : '';
+    log(kind + ': ' + (reason ?? 'not due') + deadline);
+    return reason !== null;
+  }
   return {
     // Keep every native hourly opportunity, even when the previous probe
     // finished a few seconds after its scheduled minute.
-    host: event === 'schedule' || due(previous?.host, 1),
-    market: due(previous?.market, 6),
+    host: due('host', 1),
+    market: due('market', 6),
     signal: hostSignal(previous?.host.snapshot),
   };
 }
 
-function validTime(at, since, now) {
-  return Number.isSafeInteger(at) && at >= since && at <= now;
+function validTime(at, since, now, previous) {
+  return Number.isSafeInteger(at) && at >= since && at >= (previous?.at ?? 0) && at <= now;
 }
 
 export function observeHost({ previous, snapshot, result, since, now = Date.now() }) {
@@ -141,7 +217,7 @@ export function observeHost({ previous, snapshot, result, since, now = Date.now(
     const data = JSON.parse(snapshot);
     hostFacts(data);
     const rejected = data.review.length || data.local.length || data.live.length;
-    if (!validTime(data.at, since, now) || result !== (rejected ? 'failure' : 'success')) {
+    if (!validTime(data.at, since, now, previous) || result !== (rejected ? 'failure' : 'success')) {
       throw new Error('Incomplete host observation');
     }
     return { at: data.at, failed: false, snapshot: data };
@@ -161,7 +237,7 @@ export function observeMarket({ previous, reports, since, now = Date.now() }) {
     const report = reports[host];
     try {
       const row = report[region];
-      if (report.host !== host || !validTime(report.at, since, now) || typeof row.complete !== 'boolean') {
+      if (report.host !== host || !validTime(report.at, since, now, previous) || typeof row.complete !== 'boolean') {
         throw new Error('Invalid report');
       }
       checkCodes(row.codes);
@@ -203,23 +279,16 @@ export function alertLines(kind, entry, since, now = Date.now()) {
 }
 
 
-export function prepareMonitor({ core, history, path, event, upstream, now = Date.now() }) {
-  let previous;
-  if (history.runId) {
-    try {
-      previous = readCheckpoint(path, now);
-    } catch {
-      core.warning('Previous observation unreadable. Running both checks.');
-    }
-  }
-  if (history.unavailable) core.warning('Actions history unavailable. Running both checks.');
+export function prepareMonitor({ core, history, directory, downloads, event, upstream, now = Date.now() }) {
+  const { previous, recheck } = restoreHistory({ core, history, directory, downloads, now });
+  if (!previous) core.warning('No usable checkpoint. Running both checks.');
   core.info('Native schedule delivery (3h diagnostic): ' + history.timing);
   const since = previous?.since ?? now;
   for (const kind of ['host', 'market']) {
     const gap = ageWarning(kind, previous?.[kind], since, now);
     if (gap) core.warning('补查前：' + gap);
   }
-  const plan = planMonitor({ previous, event, upstream, now });
+  const plan = planMonitor({ previous, event, upstream, now, recheck, log: message => core.info(message) });
   core.info(JSON.stringify({ host: plan.host, market: plan.market, lastHost: previous?.host.at, lastMarket: previous?.market.at }));
   core.setOutput('previous', previous ? JSON.stringify(previous) : '');
   core.setOutput('started', String(now));
