@@ -160,7 +160,7 @@ function replay(t, states, options = {}) {
   return { previous: JSON.parse(output.previous || 'null'), checks: [output.host, output.market], warnings, log };
 }
 
-test('December 15 replay: lower artifact ID is newer, skipped market keeps all six stale findings', async t => {
+test('December 15 replay: lower artifact ID is newer, skipped market keeps all stale findings', async t => {
   const at = time => Date.parse('2026-12-15T' + time + '+08:00');
   const first = artifact(16872597949, 49528557427, at('19:24:40'));
   const second = artifact(16871884073, 49530523911, at('19:35:58'));
@@ -290,6 +290,26 @@ test('adding alpha preserves earlier RC findings and schedules a full market obs
   previous.market.issues = {};
   writeFileSync(path, JSON.stringify(previous));
   assert.throws(() => readCheckpoint(path, now), /Missing market observations/);
+});
+
+test('upgrading the three-host checkpoint requires both rc.3 regions before advancing the market clock', t => {
+  const previous = state();
+  const rc3 = '0.3.0-rc.3';
+  const rc2 = '0.3.0-rc.2/global';
+  previous.market.issues[rc2] = ['hidden'];
+  for (const region of ['global', 'china']) delete previous.market.issues[rc3 + '/' + region];
+  const { previous: migrated, checks } = replay(t, [previous]);
+  assert.deepEqual(checks, ['false', 'true']);
+  assert.deepEqual(migrated.host, previous.host);
+  assert.deepEqual(migrated.market.issues[rc2], ['hidden']);
+  for (const region of ['global', 'china']) {
+    const partial = reports();
+    delete partial[rc3][region];
+    const incomplete = market(partial, migrated.market);
+    assert.equal(incomplete.failed, true);
+    assert.equal(incomplete.at, previous.market.at);
+    assert.deepEqual(market(reports(), incomplete), market());
+  }
 });
 
 test('replay checkpoints including skipped lanes, partial failure, stale history and corrupt state', t => {
