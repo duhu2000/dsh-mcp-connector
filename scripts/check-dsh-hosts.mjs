@@ -5,7 +5,7 @@ import { hostSignal, testedHosts } from './dsh-monitor.mjs';
 
 export { testedHosts };
 // Reviewed release channels. A promotion between two tested builds is still news.
-export const reviewedChannels = { latest: '0.3.0-rc.2', next: '0.3.0-rc.2', alpha: '0.3.0-alpha.1' };
+export const reviewedChannels = { latest: '0.3.0-rc.3', next: '0.3.0-rc.3', alpha: '0.3.0-alpha.1' };
 const channels = Object.keys(reviewedChannels);
 const connector = 'dsh-mcp-connector';
 const host = '@deepseek-ai/dsh';

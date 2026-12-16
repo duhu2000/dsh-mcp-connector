@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Real host coverage must match both the CI and the search matrices.
-export const testedHosts = ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2'];
+export const testedHosts = ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3'];
 const regions = ['global', 'china'];
 const hour = 3600_000;
 const monitor = 'dsh-monitor.yml';

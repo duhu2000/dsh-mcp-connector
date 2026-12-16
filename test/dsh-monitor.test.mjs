@@ -8,7 +8,8 @@ const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8'
 const candidate = JSON.parse(read('package.json'));
 const client = '@deepseek-ai/dsh-mcp-client';
 const latest = '0.3.0-rc.1';
-const next = '0.3.0-rc.2';
+const next = '0.3.0-rc.3';
+const untested = '0.3.0-rc.4';
 const alpha = '0.3.0-alpha.1';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: latest } };
 function registry(tags = {}, extra = []) {
@@ -66,7 +67,7 @@ test('promoting the tested alpha alerts without blocking the candidate', () => {
 });
 
 test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: '0.3.0-rc.3' }, { latest: '0.3.0' }]) {
+  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { next: untested }, { latest: '0.3.0' }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));
@@ -154,6 +155,10 @@ test('switching latest to a tested version alerts without blocking a compatible 
   const current = inspectHosts(registry({ latest: next }), candidate, candidate);
   assert.deepEqual(current.channelChanges, []);
   assert.equal(current.candidateOk, true);
+  assert.equal(current.publishedOk, true);
+  assert.deepEqual(current.results.find(r => r.version === next), {
+    version: next, channels: ['latest', 'next'], tested: true, local: [], live: [], review: false,
+  });
   const missing = registry({ latest: next });
   delete missing['dist-tags'].next;
   assert.deepEqual(inspectHosts(missing, candidate, candidate).channelChanges, [{ channel: 'next', from: next, to: null }]);
@@ -165,7 +170,7 @@ test('candidate gate reads live DSH only and refuses an untested version or an u
     return { ok: true, json: async () => data };
   } });
   assert.equal(await check(registry({ latest: next })), 0);
-  assert.equal(await check(registry({ next: '0.3.0-rc.3' })), 1);
+  assert.equal(await check(registry({ next: untested })), 1);
   await assert.rejects(check({}), /Invalid DSH/);
   await assert.rejects(runHostCheck({ candidateOnly: true, request: async () => ({ ok: false, status: 404 }) }), /404/);
   const release = read('.github/workflows/release.yml');
