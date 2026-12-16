@@ -60,26 +60,50 @@ jobs:
             const { pathToFileURL } = require('node:url')
             const { findHistory } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
             const history = await findHistory({ github, repo: context.repo, repositoryId: context.payload.repository.id })
-            core.setOutput('run', history.runId || '')
+            history.candidates.forEach(({ id, runId }, index) => {
+              core.setOutput('artifact' + index, String(id))
+              core.setOutput('run' + index, String(runId))
+            })
             return history
       - uses: actions/download-artifact@v8
-        if: steps.history.outputs.run != ''
+        id: latest
+        if: steps.history.outputs.artifact0 != ''
         continue-on-error: true
         with:
-          name: dsh-monitor-state-v2
-          path: ${{ runner.temp }}/previous
-          run-id: ${{ steps.history.outputs.run }}
+          artifact-ids: ${{ steps.history.outputs.artifact0 }}
+          path: ${{ runner.temp }}/previous/0
+          run-id: ${{ steps.history.outputs.run0 }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        id: backup
+        if: steps.history.outputs.artifact1 != ''
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ steps.history.outputs.artifact1 }}
+          path: ${{ runner.temp }}/previous/1
+          run-id: ${{ steps.history.outputs.run1 }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        id: older
+        if: steps.history.outputs.artifact2 != ''
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ steps.history.outputs.artifact2 }}
+          path: ${{ runner.temp }}/previous/2
+          run-id: ${{ steps.history.outputs.run2 }}
           github-token: ${{ github.token }}
       - uses: actions/github-script@v8
         id: plan
         env:
           HISTORY: ${{ steps.history.outputs.result }}
+          DOWNLOADS: ${{ steps.latest.outcome }},${{ steps.backup.outcome }},${{ steps.older.outcome }}
         with:
           script: |
             const { pathToFileURL } = require('node:url')
             const { prepareMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
             prepareMonitor({ core, history: JSON.parse(process.env.HISTORY),
-              path: process.env.RUNNER_TEMP + '/previous/state.json', event: context.eventName,
+              directory: process.env.RUNNER_TEMP + '/previous', downloads: process.env.DOWNLOADS.split(','),
+              event: context.eventName,
               upstream: context.payload.workflow_run?.name })
 
   hosts:
