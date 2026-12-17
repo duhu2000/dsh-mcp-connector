@@ -1,8 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import semver from 'semver';
 import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
-import { checkRegion, connectorEntry, searchSummary, marketVersion, marketObservation } from '../scripts/check-market-visibility.mjs';
+import {
+  checkRegion, connectorEntry, inspectMarket, marketObservation, marketVersion, searchSummary,
+} from '../scripts/check-market-visibility.mjs';
 
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const candidate = JSON.parse(read('package.json'));
@@ -237,6 +240,75 @@ test('filtering the first page does not move the connector in from page two', as
   assert.equal(result.searches[1].live.status, 'outside-first-page');
   assert.equal(result.searches[1].live.rank, null);
   assert.equal(result.ok, false);
+});
+
+// The pinned search engine must keep checking the connector even if the
+// optional upstream version lookup fails or disagrees with the pin.
+function inspectSearch(market, upstream, published = entry) {
+  return inspectMarket({ host, market, candidate, request: async url => {
+    const payload = url.endsWith('/dshmarket/latest') ? upstream
+      : url.endsWith('/dsh-mcp-connector/latest') ? published : undefined;
+    if (!payload) throw new Error('Registry unavailable');
+    return { ok: true, json: async () => payload };
+  } });
+}
+
+const newerMarket = { name: 'dshmarket', version: semver.inc(marketVersion, 'patch') };
+
+test('market drift and an unavailable or malformed market tag are advisory for both regions', async () => {
+  for (const upstream of [newerMarket, null, { name: 'other', version: '2.0.0' },
+    { name: 'dshmarket', version: 'invalid' }]) {
+    const report = await inspectSearch(rankedMarket([]), upstream);
+    assert.equal(report.ok, true);
+    assert.equal(report.marketLatest, upstream === newerMarket ? newerMarket.version : null);
+    assert.ok(report.notice.includes(marketVersion));
+    assert.ok(report.notice.includes(upstream === newerMarket ? newerMarket.version : 'unavailable'));
+    const observation = marketObservation(report);
+    for (const region of ['global', 'china']) {
+      assert.deepEqual(observation[region], { complete: true, codes: [] });
+    }
+  }
+  const same = await inspectSearch(rankedMarket([]), { name: 'dshmarket', version: marketVersion });
+  assert.equal(same.notice, null);
+  assert.equal(same.ok, true);
+  await assert.rejects(inspectSearch(rankedMarket([]), newerMarket, null), /Registry unavailable/);
+  await assert.rejects(inspectSearch(rankedMarket([]), newerMarket, { name: 'wrong', version: '1.0.0' }), /npm/);
+});
+
+test('market drift does not suppress a live failure or turn an incomplete search green', async () => {
+  for (const [market, published, codes] of [
+    [fakeMarket(), candidate, ['stale', 'hidden']],
+    [rankedMarket([]), candidate, ['stale']],
+    [rankedMarket(['compatible', 'compatible', 'compatible']), entry, ['rank']],
+    [rankedMarket([], { exclude: '连接器' }), entry, ['absent']],
+    [rankedMarket([], { enabled: false }), entry, ['filter']],
+    [rankedMarket(['missing']), entry, []],
+  ]) {
+    const report = await inspectSearch(market, newerMarket, published);
+    assert.equal(report.ok, false);
+    assert.deepEqual(marketObservation(report).global, { complete: codes.length > 0, codes });
+  }
+  const market = rankedMarket([]);
+  const load = market.loadRegistry;
+  market.loadRegistry = region => region === 'china' ? Promise.reject(new Error('offline')) : load(region);
+  const report = await inspectSearch(market, newerMarket);
+  assert.equal(report.ok, false);
+  assert.deepEqual(marketObservation(report).global, { complete: true, codes: [] });
+  assert.deepEqual(marketObservation(report).china, { complete: false, codes: [] });
+});
+
+test('a hidden or unavailable candidate preview cannot override a healthy live search', async () => {
+  for (const status of ['hidden', 'unavailable']) {
+    const market = rankedMarket([]);
+    market.manifestFacts = () => {
+      if (status === 'unavailable') throw new Error('Invalid preview');
+      return { status: 'incompatible' };
+    };
+    const report = await inspectSearch(market, newerMarket);
+    assert.equal(report.ok, true);
+    assert.equal(report.results[0].simulated.status, status);
+    assert.deepEqual(marketObservation(report).global, { complete: true, codes: [] });
+  }
 });
 
 test('typed market result distinguishes a negative live search from incomplete transport or an uncertain rank', async () => {

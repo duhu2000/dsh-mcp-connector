@@ -93,19 +93,32 @@ export async function checkRegion(region, host, market, candidate, published) {
   });
   const actual = facts[name]?.version === entry.version
     ? market.deriveHostCompatibility(facts[name], host.version, host.packages) : null;
-  const replacement = { ...entry, version: candidate.version };
-  const preview = { ...catalog, plugins: catalog.plugins.map(p => p === entry ? replacement : p) };
-  const simulated = market.deriveHostCompatibility(market.manifestFacts(candidate), host.version, host.packages);
-  const pages = searchQueries.map(q => ({
-    ...q, current: firstPage(catalog, market, q.query), preview: firstPage(preview, market, q.query),
-  }));
-  const verdicts = await precedingVerdicts(pages.flatMap(p => [p.current, p.preview]), registry, host, market);
-  const searches = pages.map(({ query, maxRank, current, preview }) => {
-    const live = measure(current, actual, market, verdicts);
-    const simulation = measure(preview, simulated, market, verdicts);
-    return { query, maxRank, live, simulated: simulation,
-      ok: market.enabled === true && live.status === 'visible' && live.rank !== null && live.rank <= maxRank && simulation.status === 'visible' };
+  const pages = searchQueries.map(q => firstPage(catalog, market, q.query));
+  const verdicts = await precedingVerdicts(pages, registry, host, market);
+  const searches = searchQueries.map(({ query, maxRank }, i) => {
+    const live = measure(pages[i], actual, market, verdicts);
+    return { query, maxRank, live,
+      ok: market.enabled === true && live.status === 'visible' && live.rank !== null && live.rank <= maxRank };
   });
+
+  // A checkout preview is diagnostic. Neither its lookups nor a malformed
+  // candidate may change a rank measured against the published catalog.
+  try {
+    const simulated = market.deriveHostCompatibility(market.manifestFacts(candidate), host.version, host.packages);
+    let previewPages = pages;
+    let previewVerdicts = verdicts;
+    if (candidate.version !== entry.version) {
+      const replacement = { ...entry, version: candidate.version };
+      const preview = { ...catalog, plugins: catalog.plugins.map(p => p === entry ? replacement : p) };
+      previewPages = searchQueries.map(q => firstPage(preview, market, q.query));
+      previewVerdicts = await precedingVerdicts(previewPages, registry, host, market);
+    }
+    for (const [i, search] of searches.entries()) {
+      search.simulated = measure(previewPages[i], simulated, market, previewVerdicts);
+    }
+  } catch {
+    for (const search of searches) search.simulated = { status: 'unavailable', rank: null };
+  }
   const stale = entry.version !== published.version;
   return { region, catalogVersion: entry.version, stale, searches,
     live: searches[0].live, simulated: searches[0].simulated,
@@ -118,20 +131,18 @@ export function marketObservation(report, at = Date.now()) {
   const output = { host: report.host, at };
   for (const row of report.results) {
     const codes = new Set();
-    if (!report.pinned) codes.add('backend');
     if (!report.defaultFilter) codes.add('filter');
     if (row.stale) codes.add('stale');
     let complete = true;
     if (row.error === 'missing-or-ambiguous-identity') codes.add('missing');
     else if (row.error === 'invalid-catalog-version') codes.add('invalid');
     else if (row.error || row.searches?.length !== searchQueries.length) complete = false;
-    else for (const { live, simulated, maxRank } of row.searches) {
+    else for (const { live, maxRank } of row.searches) {
       if (live.status === 'hidden') codes.add('hidden');
       else if (['not-found', 'outside-first-page'].includes(live.status)) codes.add('absent');
       else if (live.status === 'incompatible') codes.add('incompatible');
       else if (live.status !== 'visible' || live.rank === null) complete = false;
       else if (live.rank > maxRank) codes.add('rank');
-      if (simulated.status !== 'visible') codes.add('preview');
     }
     output[row.region] = { complete, codes: [...codes] };
   }
@@ -170,6 +181,37 @@ async function loadMarket(runtime, home) {
     index: new DiscoveryManifestIndex(join(home, 'manifest-cache.json')) };
 }
 
+// Only the connector version is required to check catalog freshness. The
+// market's moving tag is informational and never selects code to execute.
+async function latestMarketVersion(request) {
+  try {
+    const upstream = await npmJson('dshmarket/latest', request);
+    return upstream?.name === 'dshmarket' ? semver.valid(upstream.version) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectMarket({ host, market, candidate, request = fetch }) {
+  const [published, marketLatest] = await Promise.all([npmJson(name + '/latest', request), latestMarketVersion(request)]);
+  if (published?.name !== name || !semver.valid(published.version)) throw new Error('Unexpected npm response');
+
+  const results = [];
+  for (const region of ['global', 'china']) {
+    try {
+      results.push(await checkRegion(region, host, market, candidate, published));
+    } catch {
+      results.push({ region, ok: false, error: 'market-check-unavailable' });
+    }
+  }
+  const pinned = marketLatest === null ? null : marketLatest === marketVersion;
+  const notice = pinned ? null : 'Search uses dsh-market ' + marketVersion +
+    (marketLatest ? '. npm latest is ' + marketLatest + '.' : '. The latest market version is unavailable.');
+  return { host: host.version, marketVersion, marketLatest, pinned, notice,
+    defaultFilter: market.enabled, npm: published.version, candidate: candidate.version, results,
+    ok: results.every(r => r.ok) };
+}
+
 async function main() {
   const runtime = resolve(process.env.DSH_MARKET_RUNTIME || '.market-runtime');
   const anchor = resolve(process.env.DSH_HOST_INTEGRATION_ANCHOR || '.host-runtime-fixture/package.json');
@@ -180,29 +222,13 @@ async function main() {
     throw new Error('Unexpected DSH runtime');
   }
   const candidate = manifest(new URL('../package.json', import.meta.url));
-  const [published, upstream] = await Promise.all([npmJson(name + '/latest'), npmJson('dshmarket/latest')]);
-  if (published.name !== name || !semver.valid(published.version) || upstream.name !== 'dshmarket' ||
-      !semver.valid(upstream.version)) throw new Error('Unexpected npm response');
-
-  // Never import an unchecked moving npm version. A new market release is a
-  // separate signal to update the pinned backend and matching client source.
   const home = mkdtempSync(join(tmpdir(), 'connector-market-'));
   try {
     Object.assign(process.env, { DSH_HOME: home, HOME: home, USERPROFILE: home });
     const market = await loadMarket(runtime, home);
     const host = { version, packages: market.corePackageNames(resolve(hostManifest, '..')) };
     if (!host.packages.has('@deepseek-ai/dsh-mcp-client')) throw new Error('Incomplete DSH installation');
-    const results = [];
-    for (const region of ['global', 'china']) {
-      try {
-        results.push(await checkRegion(region, host, market, candidate, published));
-      } catch {
-        results.push({ region, ok: false, error: 'market-check-unavailable' });
-      }
-    }
-    const pinned = upstream.version === marketVersion;
-    const report = { host: version, marketVersion, marketLatest: upstream.version, pinned,
-      defaultFilter: market.enabled, npm: published.version, candidate: candidate.version, results };
+    const report = await inspectMarket({ host, market, candidate });
     if (process.env.DSH_MARKET_OBSERVATION) {
       writeFileSync(process.env.DSH_MARKET_OBSERVATION, JSON.stringify(marketObservation(report)));
     }
@@ -210,16 +236,16 @@ async function main() {
     if (process.env.GITHUB_STEP_SUMMARY) {
       const summary = [
         '## dsh-market ' + marketVersion + ' on DSH ' + version,
-        'npm latest ' + published.version + '. Market filter enabled: ' + market.enabled + '.',
-        ...(pinned ? [] : ['New dsh-market version ' + upstream.version + ' requires review.']),
+        'Connector on npm ' + report.npm + '. Default compatibility filter ' + (market.enabled ? 'enabled.' : 'disabled.'),
+        ...(report.notice ? ['', '> [!NOTE]', '> ' + report.notice] : []),
         '', 'First page of ' + market.pageSize + ', ' + market.sort + '. Only live search confirms visibility.',
         '', 'Region | Catalog | Stale | Query | All rank | Default | Rank | Target ≤ | Preview | Preview rank | Search',
         '---|---|---|---|---|---|---|---|---|---|---',
-        ...searchSummary(results),
+        ...searchSummary(report.results),
       ];
       appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n');
     }
-    return pinned && results.every(r => r.ok) ? 0 : 1;
+    return report.ok ? 0 : 1;
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
