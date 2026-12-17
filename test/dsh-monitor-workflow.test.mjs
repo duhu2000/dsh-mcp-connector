@@ -392,6 +392,53 @@ test('bot issues are independent, quiet on identical state, close and reopen onl
   assert.deepEqual(writes.slice(2), ['update', 'comment', 'comment', 'update', 'comment', 'update', 'update', 'comment']);
 });
 
+test('legacy market notices are retired without losing failures, retry flags or observation times', t => {
+  const previous = state();
+  const key = testedHosts[0] + '/global';
+  previous.market.failed = true;
+  for (const slot of Object.keys(previous.market.issues)) previous.market.issues[slot] = ['backend'];
+  previous.market.issues[key].push('preview', 'stale', 'hidden');
+  const { previous: migrated, checks } = replay(t, [previous]);
+  assert.deepEqual(checks, ['false', 'true']);
+  assert.deepEqual(migrated.host, previous.host);
+  assert.equal(migrated.market.at, previous.market.at);
+  assert.deepEqual(migrated.market.issues[key], ['stale', 'hidden']);
+  const partial = reports();
+  partial[testedHosts[0]].global = unavailable;
+  const retry = market(partial, migrated.market);
+  assert.ok(retry.failed);
+  assert.equal(retry.at, previous.market.at);
+  const lines = alertLines('market', retry, since, now);
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /隐藏/);
+  assert.doesNotMatch(lines.join(), /后端版本|模拟/);
+  assert.deepEqual(market(reports(), retry), market());
+});
+
+test('a previous version-only Issue closes once, stays quiet and reopens on a real rank failure', async () => {
+  const row = { number: 367, state: 'open', user: { login: 'github-actions[bot]' },
+    body: '<!-- dsh-connector-market-alert-v1 -->\n- 市场后端版本需要复核' };
+  const writes = [];
+  const github = { paginate: async () => [row], rest: { issues: {
+    createComment: async ({ issue_number }) => writes.push(['comment', issue_number]),
+    update: async payload => {
+      writes.push([payload.state, payload.issue_number]);
+      Object.assign(row, payload);
+    },
+  } } };
+  const data = reports();
+  // A previous runner can still provide an observation in the old format.
+  data[testedHosts[0]].china = { complete: true, codes: ['backend'] };
+  const check = () => reconcileAlert({ github, repo, kind: 'market', entry: market(data), since, now, runId: 1 });
+  assert.equal(await check(), 'closed');
+  assert.equal(await check(), 'quiet');
+  data[testedHosts[0]].china = { complete: true, codes: ['backend', 'rank'] };
+  assert.equal(await check(), 'updated');
+  assert.match(row.body, /排名未达目标/);
+  assert.doesNotMatch(row.body, /后端版本/);
+  assert.deepEqual(writes, [['comment', 367], ['closed', 367], ['open', 367], ['comment', 367]]);
+});
+
 test('main-only checks preserve their cadence and isolate both Issue writers from dependencies and artifacts', () => {
   const workflow = readFileSync(new URL('../.github/workflows/dsh-monitor.yml', import.meta.url), 'utf8');
   const [read, notify] = workflow.split('\n  notify:');

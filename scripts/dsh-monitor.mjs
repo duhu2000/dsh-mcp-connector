@@ -19,9 +19,7 @@ const messages = {
   absent: '未在搜索首页找到插件',
   rank: '默认排名未达目标',
   incompatible: '目录版本兼容性异常',
-  preview: '候选版本模拟检查异常',
   filter: '市场默认筛选未启用',
-  backend: '市场后端版本需要复核',
 };
 
 function version(value) {
@@ -94,10 +92,15 @@ export async function findHistory({ github, repo, repositoryId, now = Date.now()
   }
 }
 
-function checkCodes(codes) {
-  if (!Array.isArray(codes) || codes.some(code => typeof code !== 'string' || !Object.hasOwn(messages, code))) {
+// Older v2 checkpoints included informational results in the fault list.
+// Preserve real findings and reject any other unrecognized codes.
+function marketFaults(codes) {
+  if (!Array.isArray(codes)) throw new Error('Invalid market result');
+  const faults = codes.filter(code => code !== 'backend' && code !== 'preview');
+  if (faults.some(code => typeof code !== 'string' || !Object.hasOwn(messages, code))) {
     throw new Error('Invalid market result');
   }
+  return faults;
 }
 
 const slots = testedHosts.flatMap(host => regions.map(region => host + '/' + region));
@@ -126,7 +129,7 @@ export function readCheckpoint(path, now = Date.now()) {
       state.market.failed = true;
       for (const key of keys) issues[key] = [];
     }
-    for (const key of keys) checkCodes(issues[key]);
+    for (const key of keys) issues[key] = marketFaults(issues[key]);
   }
   return state;
 }
@@ -240,10 +243,10 @@ export function observeMarket({ previous, reports, since, now = Date.now() }) {
       if (report.host !== host || !validTime(report.at, since, now, previous) || typeof row.complete !== 'boolean') {
         throw new Error('Invalid report');
       }
-      checkCodes(row.codes);
+      const faults = marketFaults(row.codes);
       if (!row.complete) failed = true;
       const unresolved = !row.complete ? previous?.issues[key] ?? [] : [];
-      issues[key] = [...new Set([...row.codes, ...unresolved])].sort();
+      issues[key] = [...new Set([...faults, ...unresolved])].sort();
       at = Math.min(at, report.at);
     } catch {
       failed = true;
@@ -270,8 +273,7 @@ export function alertLines(kind, entry, since, now = Date.now()) {
     if (entry.snapshot) lines.push(...hostFacts(entry.snapshot));
   } else {
     for (const key of slots) {
-      const codes = entry.issues[key];
-      checkCodes(codes);
+      const codes = marketFaults(entry.issues[key]);
       if (codes.length) lines.push('DSH ' + key + ' · ' + codes.map(code => messages[code]).join('、'));
     }
   }
