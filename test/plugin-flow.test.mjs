@@ -914,6 +914,121 @@ test('configure 无顶层 anyOf 时仍拒绝缺失参数且不创建连接、快
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 
+for (const compactManagementTools of [false, true]) {
+  test(`会话搜索按当前工作区筛选，管理搜索保留可选范围 (compact=${compactManagementTools})`, async (t) => {
+    mockDiscoveryFetch(t, () => {});
+    const { ctx, tools, webCall, tables, disposers } = makePluginContext({ withWeb: true, workspaces: [
+      { id: 'a', path: join(process.cwd(), 'a'), sessionIds: [] },
+      { id: 'b', path: join(process.cwd(), 'b'), sessionIds: ['agent'] },
+    ] });
+    t.after(async () => { for (const dispose of disposers.reverse()) await dispose(); });
+    const agent = { id: 'agent', session: {}, ctx: { tools: { restrict: () => () => {} } } };
+    let cwd = join(process.cwd(), 'outside');
+    ctx.workingDirectory = { get: () => cwd };
+    tools.restrict = () => () => {};
+    const inject = ctx.inject;
+    ctx.inject = (deps, callback) => deps.includes('agents')
+      ? callback({ agents: { list: () => [agent] }, effect: ctx.effect })
+      : inject(deps, callback);
+    const { apply } = await import('../lib/index.js');
+    await apply(ctx, baseConfig({ compactManagementTools }));
+    for (const name of ['always', 'project', 'shared']) {
+      tools.register({ name: `mcp__${name}__probe_echo`, parameters: { type: 'object' } });
+      const result = await webCall('configure', {
+        name, serverName: name, url: `https://${name}.example/mcp`,
+        injectionMode: name === 'always' ? 'always' : 'session',
+        ...(name === 'project' ? { scope: 'project', workspaceId: 'b' } : {}),
+      });
+      assert.equal(result.ok, true, result.message);
+    }
+    await waitFor(() => [...tables.get('tool_catalog').entries()].length === 3);
+    const session = tools.defs.get('mcp_connector_session_tools');
+    const search = (args = {}) => session.execute({ action: 'search', query: 'probe_echo', ...args }, { agent });
+    const servers = (result) => {
+      assert.equal(result.ok, true, result.message);
+      return result.detail.items.map((item) => item.serverName).sort();
+    };
+
+    const initial = await search();
+    assert.deepEqual(servers(initial), ['shared']);
+    assert.equal(initial.detail.session.hiddenCount, 1);
+    cwd = join(process.cwd(), 'b');
+    assert.deepEqual(servers(await search()), ['project', 'shared']);
+    const target = { connectionKey: 'custom-project', publicNames: ['mcp__project__probe_echo'] };
+    const preview = await session.execute({ action: 'preview-activate', ...target }, { agent });
+    assert.equal(preview.ok, true, preview.message);
+    const activated = await session.execute({
+      action: 'activate', ...target, expectedRevision: preview.detail.baseRevision, confirmed: true,
+    }, { agent });
+    assert.equal(activated.ok, true, activated.message);
+
+    cwd = join(process.cwd(), 'outside');
+    const outside = await search();
+    assert.equal(outside.detail.session.workspaceId, null);
+    assert.deepEqual(servers(outside), ['shared']);
+    assert.deepEqual(outside.detail.session.active, []);
+    assert.equal(outside.detail.session.activeCount, 0);
+    assert.equal(outside.detail.session.hiddenCount, 1);
+    assert.deepEqual(servers(await search({ limit: 1 })), ['shared']);
+    assert.deepEqual(await search({ connectionKey: 'custom-project' }), await search({ connectionKey: 'missing' }));
+
+    const manage = (args = {}) => compactManagementTools
+      ? tools.defs.get('mcp_connector_discover').execute({ action: 'search', query: 'probe_echo', ...args }, { agent })
+      : tools.defs.get('mcp_connector_tool_search').execute({ query: 'probe_echo', ...args }, { agent });
+    assert.deepEqual(servers(await manage()), ['always', 'project', 'shared']);
+    assert.deepEqual(servers(await manage({ workspaceId: 'a' })), ['always', 'shared']);
+    assert.deepEqual(servers(await manage({ workspaceId: 'b' })), ['always', 'project', 'shared']);
+    const detail = { toolName: 'probe_echo', connectionKey: target.connectionKey };
+    assert.equal((await webCall('toolDetail', detail)).ok, true);
+    assert.equal((await webCall('toolDetail', { ...detail, workspaceId: 'a' })).ok, false);
+
+    cwd = join(process.cwd(), 'a');
+    assert.deepEqual(servers(await search({ workspaceId: 'b' })), ['shared']);
+    cwd = join(process.cwd(), 'b');
+    assert.deepEqual((await search()).detail.session.active.map((item) => item.publicName), target.publicNames);
+  });
+}
+
+test('会话搜索只统计当前可见连接的待发现和失败服务', async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  mockDiscoveryFetch(t, async (request) => {
+    if (request.method === 'tools/list') {
+      await gate;
+      return new Response(null, { status: 503 });
+    }
+  });
+  const { ctx, tools, disposers } = makePluginContext({ workspaces: [
+    { id: 'project', sessionIds: ['member'] },
+  ] });
+  t.after(async () => {
+    release();
+    for (const dispose of disposers.reverse()) await dispose();
+  });
+  const { apply } = await import('../lib/index.js');
+  await apply(ctx, baseConfig());
+  const configured = await tools.defs.get('mcp_connector_configure').execute({
+    name: 'Scoped', serverName: 'scoped', url: 'https://scoped.example/mcp',
+    injectionMode: 'session', scope: 'project', workspaceId: 'project',
+  });
+  assert.equal(configured.ok, true, configured.message);
+  const search = async (id) => {
+    const result = await tools.defs.get('mcp_connector_session_tools').execute(
+      { action: 'search', query: 'probe' }, { agent: { id } });
+    assert.equal(result.ok, true, result.message);
+    return [result.detail.pendingServers, result.detail.failedServers];
+  };
+  const listing = tools.defs.get('mcp_connector_tools_list').execute({ connectorId: '__custom__' });
+  assert.deepEqual(await search('member'), [1, 0]);
+  assert.deepEqual(await search('outside'), [0, 0]);
+  release();
+  assert.equal((await listing).ok, false);
+  assert.deepEqual(await search('member'), [0, 1]);
+  assert.deepEqual(await search('outside'), [0, 0]);
+  const management = await tools.defs.get('mcp_connector_tool_search').execute({ query: 'probe' });
+  assert.equal(management.detail.failedServers, 1);
+});
+
 test('后台发现覆盖手动、JSON、目录连接，缓存隔离且断网恢复无需打开详情', { timeout: 15000 }, async () => {
   let offline = false;
   let generation = 1;
