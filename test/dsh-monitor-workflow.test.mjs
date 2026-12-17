@@ -456,7 +456,7 @@ test('main-only checks preserve their cadence and isolate both Issue writers fro
   assert.match(read, /!cancelled\(\) && needs\.plan\.result == 'success'/);
   assert.match(read, /name: dsh-monitor-state-v2/);
   const planner = read.split('\n  hosts:')[0];
-  assert.equal(planner.match(/uses: actions\/download-artifact@v8/g).length, 3);
+  assert.equal(planner.match(/uses: actions\/download-artifact@[0-9a-f]{40}(?=\s|$)/g)?.length ?? 0, 3);
   for (const i of [0, 1, 2]) {
     assert.ok(planner.includes('artifact-ids: ${{ steps.history.outputs.artifact' + i + ' }}'));
     assert.ok(planner.includes('run-id: ${{ steps.history.outputs.run' + i + ' }}'));

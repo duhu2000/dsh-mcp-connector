@@ -50,10 +50,10 @@ jobs:
       previous: ${{ steps.plan.outputs.previous }}
       started: ${{ steps.plan.outputs.started }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         id: history
         with:
           script: |
@@ -65,7 +65,7 @@ jobs:
               core.setOutput('run' + index, String(runId))
             })
             return history
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: latest
         if: steps.history.outputs.artifact0 != ''
         continue-on-error: true
@@ -74,7 +74,7 @@ jobs:
           path: ${{ runner.temp }}/previous/0
           run-id: ${{ steps.history.outputs.run0 }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: backup
         if: steps.history.outputs.artifact1 != ''
         continue-on-error: true
@@ -83,7 +83,7 @@ jobs:
           path: ${{ runner.temp }}/previous/1
           run-id: ${{ steps.history.outputs.run1 }}
           github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         id: older
         if: steps.history.outputs.artifact2 != ''
         continue-on-error: true
@@ -92,7 +92,7 @@ jobs:
           path: ${{ runner.temp }}/previous/2
           run-id: ${{ steps.history.outputs.run2 }}
           github-token: ${{ github.token }}
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         id: plan
         env:
           HISTORY: ${{ steps.history.outputs.result }}
@@ -115,10 +115,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Install only the pinned version parser for the host probe
@@ -143,10 +143,10 @@ jobs:
       matrix:
         host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
@@ -155,7 +155,7 @@ jobs:
           npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
           npm install --prefix .market-runtime --ignore-scripts --legacy-peer-deps --no-audit --no-fund dshmarket@1.88.2 react@18.3.1
       - name: Get matching public search code from dsh-market v1.88.2
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: dsh-market/dsh-market
           ref: 57aca961c8ace7115f7913b8ae0e7a3aadd66c9d
@@ -168,7 +168,7 @@ jobs:
           DSH_MARKET_OBSERVATION: ${{ runner.temp }}/observation.json
           DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
         run: npm run market:visibility
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: "!cancelled() && steps.search.outcome != 'skipped'"
         with:
           name: dsh-market-${{ matrix.host }}
@@ -188,16 +188,16 @@ jobs:
       market: ${{ steps.record.outputs.market }}
       since: ${{ steps.record.outputs.since }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.visibility.result != 'skipped'
         continue-on-error: true
         with:
           pattern: dsh-market-*
           path: ${{ runner.temp }}/observations
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         id: record
         env:
           PREVIOUS: ${{ needs.plan.outputs.previous }}
@@ -220,7 +220,7 @@ jobs:
                 (failed ? ' · retry pending' : ''), true).addEOL()
             }
             await core.summary.write()
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-monitor-state-v2
           path: ${{ runner.temp }}/state.json
@@ -244,10 +244,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           PREVIOUS: ${{ needs.plan.outputs.previous }}
           STARTED: ${{ needs.plan.outputs.started }}
@@ -272,10 +272,10 @@ jobs:
       contents: read
       issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/github-script@v8
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           MARKET: ${{ needs.record.outputs.market }}
           SINCE: ${{ needs.record.outputs.since }}
