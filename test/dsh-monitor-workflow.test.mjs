@@ -292,25 +292,31 @@ test('adding alpha preserves earlier RC findings and schedules a full market obs
   assert.throws(() => readCheckpoint(path, now), /Missing market observations/);
 });
 
-test('upgrading the three-host checkpoint requires both rc.3 regions before advancing the market clock', t => {
-  const previous = state();
-  const rc3 = '0.3.0-rc.3';
-  const rc2 = '0.3.0-rc.2/global';
-  previous.market.issues[rc2] = ['hidden'];
-  for (const region of ['global', 'china']) delete previous.market.issues[rc3 + '/' + region];
-  const { previous: migrated, checks } = replay(t, [previous]);
-  assert.deepEqual(checks, ['false', 'true']);
-  assert.deepEqual(migrated.host, previous.host);
-  assert.deepEqual(migrated.market.issues[rc2], ['hidden']);
-  for (const region of ['global', 'china']) {
-    const partial = reports();
-    delete partial[rc3][region];
-    const incomplete = market(partial, migrated.market);
-    assert.equal(incomplete.failed, true);
-    assert.equal(incomplete.at, previous.market.at);
-    assert.deepEqual(market(reports(), incomplete), market());
-  }
-});
+for (const [added, retained] of [
+  ['0.3.0-rc.3', '0.3.0-rc.2/global'],
+  ['0.3.0-rc.4', '0.3.0-rc.3/china'],
+]) {
+  test(`upgrading a checkpoint requires both ${added} regions before advancing the market clock`, t => {
+    const previous = state();
+    previous.market.issues[retained] = ['hidden'];
+    // Recreate the checkpoint written before this release joined the matrix.
+    for (const version of testedHosts.slice(testedHosts.indexOf(added))) {
+      for (const region of ['global', 'china']) delete previous.market.issues[version + '/' + region];
+    }
+    const { previous: migrated, checks } = replay(t, [previous]);
+    assert.deepEqual(checks, ['false', 'true']);
+    assert.deepEqual(migrated.host, previous.host);
+    assert.deepEqual(migrated.market.issues[retained], ['hidden']);
+    for (const region of ['global', 'china']) {
+      const partial = reports();
+      delete partial[added][region];
+      const incomplete = market(partial, migrated.market);
+      assert.equal(incomplete.failed, true);
+      assert.equal(incomplete.at, previous.market.at);
+      assert.deepEqual(market(reports(), incomplete), market());
+    }
+  });
+}
 
 test('replay checkpoints including skipped lanes, partial failure, stale history and corrupt state', t => {
   const directory = folder(t);

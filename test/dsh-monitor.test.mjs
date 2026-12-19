@@ -11,8 +11,8 @@ const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8'
 const candidate = JSON.parse(read('package.json'));
 const client = '@deepseek-ai/dsh-mcp-client';
 const latest = '0.3.0-rc.1';
-const next = '0.3.0-rc.3';
-const untested = '0.3.0-rc.4';
+const next = '0.3.0-rc.4';
+const untested = '0.3.0-rc.5';
 const alpha = '0.3.0-alpha.1';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: latest } };
 function registry(tags = {}, extra = []) {
