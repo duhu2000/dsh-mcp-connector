@@ -28,19 +28,31 @@ function version(value) {
   return value;
 }
 
+function connectorNextFacts(tag) {
+  // Checkpoints written before the connector tag probe have no such field.
+  if (tag === undefined) return [];
+  if (tag?.error === 'not-found') return ['最近一次插件 npm next 标签查询返回 404，请核对标签是否存在。'];
+  if (tag?.error === 'unavailable') return ['无法取得有效的插件 npm next 版本声明，等待重查。'];
+  if (tag?.error !== undefined || !Array.isArray(tag?.rejected)) throw new Error('Invalid connector next result');
+  const release = version(tag.version);
+  const hosts = tag.rejected.map(version);
+  return hosts.length ? ['插件 npm next（' + release + '）不兼容的 DSH 版本为 ' +
+    hosts.slice(-12).join('、') + (hosts.length > 12 ? ' 等共 ' + hosts.length + ' 项' : '')] : [];
+}
+
 function hostFacts(snapshot) {
   const { changes, review, local, live } = snapshot;
   if (!Array.isArray(changes) || changes.length > 3) throw new Error('Invalid channels');
   const facts = changes.map(({ channel, from, to }) => {
     if (!['latest', 'next', 'alpha'].includes(channel)) throw new Error('Invalid channel');
-    return channel + ' 与已核对基线不同，' + version(from) + ' → ' + (to === null ? '已移除' : version(to));
+    return 'DSH ' + channel + ' 与已核对基线不同，' + version(from) + ' → ' + (to === null ? '已移除' : version(to));
   });
   for (const [label, values] of [['待跑真实宿主回归', review], ['主分支拒绝加载', local], ['npm 正式包拒绝加载', live]]) {
     if (!Array.isArray(values)) throw new Error('Invalid versions');
     const items = values.map(version);
     if (items.length) facts.push(label + ' ' + items.slice(-12).join('、') + (items.length > 12 ? ' 等共 ' + items.length + ' 项' : ''));
   }
-  return facts;
+  return facts.concat(connectorNextFacts(snapshot.connectorNext));
 }
 
 // Compare against the previous observation, not just the reviewed baseline.
@@ -119,6 +131,11 @@ export function readCheckpoint(path, now = Date.now()) {
     hostFacts(state.host.snapshot);
     if (state.host.at !== state.host.snapshot.at) throw new Error('Mismatched host observation');
   } else if (state.host.snapshot !== null) throw new Error('Unexpected host snapshot');
+  if (state.host.partial) {
+    if (!state.host.failed || !state.host.partial.connectorNext?.error ||
+        !validTime(state.host.partial.at, state.since, now, state.host)) throw new Error('Invalid partial host check');
+    hostFacts(state.host.partial);
+  }
   // A previous matrix can lack both regions of a newly tested host. Keep
   // existing findings and timestamps, but require a complete market probe.
   const { issues } = state.market;
@@ -207,7 +224,7 @@ export function planMonitor({ previous, event, upstream, now = Date.now(), reche
     // finished a few seconds after its scheduled minute.
     host: due('host', 1),
     market: due('market', 6),
-    signal: hostSignal(previous?.host.snapshot),
+    signal: hostSignal(previous?.host.partial ?? previous?.host.snapshot),
   };
 }
 
@@ -219,12 +236,21 @@ export function observeHost({ previous, snapshot, result, since, now = Date.now(
   try {
     const data = JSON.parse(snapshot);
     hostFacts(data);
-    const rejected = data.review.length || data.local.length || data.live.length;
-    if (!validTime(data.at, since, now, previous) || result !== (rejected ? 'failure' : 'success')) {
+    const tag = data.connectorNext;
+    if (!tag) throw new Error('Missing connector next result');
+    const rejected = data.review.length || data.local.length || data.live.length || tag.error || tag.rejected.length;
+    if (!validTime(data.at, since, now, previous?.partial ?? previous) || result !== (rejected ? 'failure' : 'success')) {
       throw new Error('Incomplete host observation');
+    }
+    if (tag.error) {
+      // Show current DSH and latest findings without advancing the complete
+      // observation or clearing a previously incompatible connector tag.
+      return { at: previous?.at ?? 0, failed: true, snapshot: previous?.snapshot ?? null, partial: data };
     }
     return { at: data.at, failed: false, snapshot: data };
   } catch {
+    // A total outage must not discard more recent DSH or latest findings.
+    if (previous?.partial) return previous;
     return { at: previous?.at ?? 0, failed: true, snapshot: previous?.snapshot ?? null };
   }
 }
@@ -266,11 +292,16 @@ export function ageWarning(kind, entry, since, now = Date.now()) {
 export function alertLines(kind, entry, since, now = Date.now()) {
   const host = kind === 'host';
   const lines = [];
-  if (entry.failed) lines.push(host ? '本次未获得有效宿主检查结果。' : '本次市场检查数据不完整，等待补查。');
+  if (entry.failed && !(host && entry.partial)) {
+    lines.push(host ? '本次未获得有效宿主检查结果。' : '本次市场检查数据不完整，等待补查。');
+  }
   const stale = ageWarning(kind, entry, since, now);
   if (stale) lines.push(stale);
   if (host) {
-    if (entry.snapshot) lines.push(...hostFacts(entry.snapshot));
+    if (entry.partial) {
+      lines.push(...hostFacts(entry.partial));
+      for (const fact of connectorNextFacts(entry.snapshot?.connectorNext)) lines.push('上次有效检查显示，' + fact);
+    } else if (entry.snapshot) lines.push(...hostFacts(entry.snapshot));
   } else {
     for (const key of slots) {
       const codes = marketFaults(entry.issues[key]);
