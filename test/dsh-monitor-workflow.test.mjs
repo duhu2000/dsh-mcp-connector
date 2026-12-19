@@ -12,7 +12,8 @@ const now = Date.parse('2026-10-02T12:00:00Z');
 const ago = hours => now - hours * 3600_000;
 const since = ago(48);
 const repo = { owner: 'example', repo: 'connector' };
-const clean = { at: now, changes: [], review: [], local: [], live: [] };
+const clean = { at: now, changes: [], review: [], local: [], live: [],
+  connectorNext: { version: '0.2.131', rejected: [] } };
 const promotion = { ...clean, changes: [{ channel: 'latest', from: '0.3.0-rc.1', to: '0.3.0-rc.2' }] };
 const healthy = { complete: true, codes: [] };
 const hidden = { complete: true, codes: ['stale', 'hidden'] };
@@ -68,6 +69,39 @@ test('incompatibility is observed; invalid payloads and outages preserve finding
     assert.equal(broken.at, rejection.at);
     const next = plan({ ...state(), host: broken });
     assert.ok(next.host && !next.market);
+  }
+});
+
+test('connector next failures keep the last complete observation and still report fresh host findings', t => {
+  const previous = state();
+  const mismatch = { ...clean, at: ago(0.5), connectorNext: { version: '0.2.122', rejected: ['0.3.0-rc.4'] } };
+  previous.host = host(mismatch, 'failure');
+  assert.equal(previous.host.failed, false);
+  assert.equal(plan(previous).host, false);
+  assert.equal(plan(previous).signal, hostSignal(clean));
+  for (const error of ['not-found', 'unavailable']) {
+    const partial = host({ ...promotion, connectorNext: { error } }, 'failure', previous.host);
+    assert.equal(partial.failed, true);
+    assert.equal(partial.at, previous.host.at);
+    const restored = replay(t, [{ ...previous, host: partial }]);
+    assert.deepEqual(restored.checks, ['true', 'false']);
+    assert.equal(plan(restored.previous).signal, hostSignal(promotion));
+    const lines = alertLines('host', restored.previous.host, since, now).join();
+    assert.match(lines, /DSH latest/);
+    assert.match(lines, error === 'not-found' ? /next.*404/ : /有效的插件 npm next/);
+    assert.match(lines, /上次.*next.*0\.2\.122.*0\.3\.0-rc\.4/);
+    assert.deepEqual(host(null, 'failure', partial), partial);
+    assert.deepEqual(host(clean, 'success', partial), host());
+  }
+  const legacy = state();
+  delete legacy.host.snapshot.connectorNext;
+  assert.deepEqual(replay(t, [legacy]).previous, legacy);
+  for (const connectorNext of [undefined, null, { error: '@example' }, { version: '@example', rejected: [] },
+    { version: '0.2.131', rejected: ['@example'] }]) {
+    const broken = host({ ...clean, connectorNext }, 'success', previous.host);
+    assert.equal(broken.failed, true);
+    assert.deepEqual(broken.snapshot, previous.host.snapshot);
+    assert.doesNotMatch(alertLines('host', broken, since, now).join(), /@example/);
   }
 });
 
@@ -396,6 +430,24 @@ test('bot issues are independent, quiet on identical state, close and reopen onl
   assert.equal(await check('market', market()), 'closed');
   assert.equal(await check('host', host(promotion)), 'updated');
   assert.deepEqual(writes.slice(2), ['update', 'comment', 'comment', 'update', 'comment', 'update', 'update', 'comment']);
+});
+
+test('only a verified recovery closes a connector next alert on the existing host Issue', async () => {
+  const issue = { user: { login: 'github-actions[bot]' }, number: 363, state: 'closed',
+    body: '<!-- dsh-connector-host-alert-v1 -->\n- previous' };
+  const github = { paginate: async () => [issue], rest: { issues: {
+    update: async payload => Object.assign(issue, payload),
+    createComment: async ({ issue_number }) => assert.equal(issue_number, issue.number),
+  } } };
+  const check = entry => reconcileAlert({ github, repo, kind: 'host', entry, since, now, runId: 1 });
+  const bad = host({ ...clean, connectorNext: { version: '0.2.122', rejected: ['0.3.0-rc.4'] } }, 'failure');
+  assert.equal(await check(bad), 'updated');
+  assert.match(issue.body, /插件 npm next.*0\.2\.122.*0\.3\.0-rc\.4/);
+  assert.equal(await check(bad), 'quiet');
+  assert.equal(await check(host({ ...clean, connectorNext: { error: 'unavailable' } }, 'failure', bad)), 'updated');
+  assert.equal(issue.state, 'open');
+  assert.equal(await check(host()), 'closed');
+  assert.equal(await check(host()), 'quiet');
 });
 
 test('legacy market notices are retired without losing failures, retry flags or observation times', t => {

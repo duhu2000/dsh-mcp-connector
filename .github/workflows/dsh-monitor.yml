@@ -125,7 +125,7 @@ jobs:
         run: |
           version=$(node -p "require('./package.json').devDependencies.semver")
           npm install --prefix scripts --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "semver@$version"
-      - name: Compare DSH channels with CI, checkout and published connector
+      - name: Check DSH compatibility of checkout and connector npm tags (latest, next)
         id: check
         run: npm run host:check
 
