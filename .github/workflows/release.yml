@@ -16,6 +16,11 @@ on:
 
 permissions: {}
 
+# Keep a second tag push from changing latest between verification and the next update.
+concurrency:
+  group: npm-release
+  queue: max
+
 jobs:
   publish:
     if: github.event_name == 'push' && github.event.created && !github.event.deleted && github.run_attempt == '1'
@@ -84,6 +89,7 @@ jobs:
     outputs:
       tag: ${{ steps.source.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
+      stable: ${{ steps.source.outputs.stable }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,6 +103,7 @@ jobs:
             const { tag, sha } = await reviewedRun(github, context.repo, process.env.SOURCE_RUN);
             core.setOutput('tag', tag);
             core.setOutput('sha', sha);
+            core.setOutput('stable', /^v\d+\.\d+\.\d+$/.test(tag));
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: reviewed-npm-${{ env.SOURCE_RUN }}
@@ -113,6 +120,72 @@ jobs:
           archive="$RUNNER_TEMP/reviewed/dsh-mcp-connector-${TAG#v}.tgz"
           printf 'Commit: %s | Tag: %s | Source run: %s\n' "$SHA" "$TAG" "$SOURCE_RUN" >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/verify-published.py "${TAG#v}" "$archive" "$(cat "$archive.integrity")" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  sync-next:
+    needs: [publish, verify]
+    if: >-
+      github.event_name == 'push' && github.event.created && !github.event.deleted &&
+      github.run_attempt == '1' && needs.publish.result == 'success' &&
+      needs.verify.result == 'success' && needs.verify.outputs.stable == 'true' &&
+      needs.verify.outputs.tag == github.ref_name
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install npm with OIDC support for dist-tags
+        run: npm install --global npm@11.21.3 --ignore-scripts --no-audit --no-fund
+      - name: Sync next to the verified stable latest
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: python3 scripts/release_channels.py sync "${TAG#v}"
+
+  verify-channels:
+    needs: [verify, sync-next]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.stable == 'true' &&
+      (needs.sync-next.result == 'success' || needs.sync-next.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [npm, npmmirror, tencent]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SOURCE_RUN: ${{ inputs.source_run || github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reviewed-npm-${{ env.SOURCE_RUN }}
+          path: ${{ runner.temp }}/reviewed
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Verify latest and next from fresh consumer installs
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+          REGISTRY: ${{ matrix.registry }}
+          RECOVERY: ${{ github.event_name == 'workflow_dispatch' || github.run_attempt != '1' }}
+        run: |
+          archive="$RUNNER_TEMP/reviewed/dsh-mcp-connector-${TAG#v}.tgz"
+          python3 scripts/release_channels.py check "${TAG#v}" "$REGISTRY" "$archive"
 
   github-release:
     needs: verify

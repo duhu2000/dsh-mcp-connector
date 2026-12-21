@@ -18,7 +18,31 @@ host_gate = publish_steps.index { |step| step["run"] == "npm run host:check -- -
 check(host_gate && publish_index == host_gate + 1 && !publish_steps[host_gate]["if"] &&
       !publish_steps[host_gate]["continue-on-error"], "Require live candidate admission immediately before publication")
 check(publish_index && upload_index && upload_index < publish_index, "Preserve the reviewed artifact before npm publish")
-check(jobs.select { |_, job| job["permissions"]["id-token"] == "write" }.keys == ["publish"], "Isolate npm credentials")
+sync = jobs.fetch("sync-next")
+channels = jobs.fetch("verify-channels")
+check(workflow["concurrency"] == { "group" => "npm-release", "queue" => "max" }, "Serialize release tag writes")
+check(jobs.select { |_, job| job["permissions"]["id-token"] == "write" }.keys == ["publish", "sync-next"],
+      "Isolate npm OIDC permissions")
+check(sync["needs"] == ["publish", "verify"] && sync["if"].include?(publish["if"]) &&
+      sync["if"].include?("needs.publish.result == 'success'") && sync["if"].include?("needs.verify.result == 'success'") &&
+      sync["if"].include?("needs.verify.outputs.stable == 'true'") && sync["if"].include?("needs.verify.outputs.tag == github.ref_name"),
+      "Only the initial verified stable tag push can write next")
+check(verify.dig("outputs", "stable") == '${{ steps.source.outputs.stable }}' &&
+      verify["steps"].any? { |s| s.dig("with", "script")&.include?("core.setOutput('stable', /^v\\d+\\.\\d+\\.\\d+$/.test(tag))") },
+      "Exclude prerelease and build tags")
+check(sync["steps"].any? { |s| s["run"]&.start_with?("npm install --global npm@11.21.3 ") } &&
+      sync["steps"].last.dig("env", "TAG") == '${{ needs.verify.outputs.tag }}' &&
+      sync["steps"].last["run"] == 'python3 scripts/release_channels.py sync "${TAG#v}"', "Use OIDC for verified tag updates")
+check(channels["needs"] == ["verify", "sync-next"] && channels["if"].include?("needs.verify.result == 'success'") &&
+      channels["if"].include?("needs.verify.outputs.stable == 'true'") && channels["if"].include?("needs.sync-next.result == 'skipped'") &&
+      channels["permissions"] == verify["permissions"], "Allow read-only stable channel checks during recovery")
+check(channels.dig("strategy", "matrix", "registry") == %w[npm npmmirror tencent] &&
+      channels.dig("strategy", "fail-fast") == false &&
+      channels.dig("env", "SOURCE_RUN") == verify.dig("env", "SOURCE_RUN") &&
+      channels["steps"].find { |s| s["uses"]&.start_with?("actions/download-artifact@") } ==
+      verify["steps"].find { |s| s["uses"]&.start_with?("actions/download-artifact@") } &&
+      channels["steps"].last["run"].include?('release_channels.py check "${TAG#v}" "$REGISTRY" "$archive"'),
+      "Compare all three sources independently with the original reviewed package")
 check(jobs.select { |_, job| job.fetch("steps").any? { |s| s.fetch("run", "").include?("npm publish") } }.keys == ["publish"], "Only the publish job can invoke npm publish")
 check(publish["if"] == "github.event_name == 'push' && github.event.created && !github.event.deleted && github.run_attempt == '1'", "Manual dispatches and reruns must never run publish")
 check(verify["needs"] == "publish" && verify["if"].include?("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"), "Recovery must work from main with publish skipped")

@@ -84,10 +84,20 @@ npm run dev:ui
 
 发行工作流在 npm 发布前上传受检 tgz 和发布前的 SHA-512 SRI，工件保留 90 天。精确版本元数据和下载地址分别最多请求 9 次，每个地址累计最多等待 315 秒退避。只有 HTTP 404 会重试，摘要、包身份或内容不符会使核验失败。
 
-若 npm 已接受发布，而线上核验或 GitHub Release 步骤失败：
+## 正式版的 npm 标签和多源验收
+
+首次推送正式版标签前，在 npm 包的 Trusted Publisher 配置中确认本仓库的 `release.yml` 同时拥有直接发布权限和 `Allow npm dist-tag` 权限。两项权限独立，管理标签使用支持 OIDC 的 npm 11.21.3。
+
+Release 按队列运行。首次推送 `v主版本.次版本.补丁版本` 时，`publish` 发布后由 `verify` 核对精确版本。两步成功且官方 `latest` 等于该版本时，`sync-next` 才会将 `next` 指向同一版本。已经一致时跳过写入。遇到更高版本或无法比较的 `next` 会停止，预发布标签不触发同步。
+
+`verify-channels` 分别检查 npm 官方源、npmmirror 和腾讯云镜像。每个源都要连续两轮通过标签列表、`/latest`、`/next` 和两个标签的空缓存安装检查。安装时禁用脚本并跳过宿主提供的 peer 依赖，核对实际版本、锁文件 SHA-512 和受检包全部文件。每次失败后重新计数，最多尝试 20 轮，15 分钟后不再安排新一轮。各源独立记录结果，任一超时或失败会使 Release 工作流失败。GitHub Release 和 Discover 索引仍以精确版本核验为准。
+
+如果同步失败，先核对 npm 权限和线上 `latest`、`next`。确认当前正式版仍为 `latest` 且没有更新的 `next` 后，由维护者补齐标签。镜像延迟时等待同步后重验即可。下述恢复流程和原始运行重跑都不会写 npm 标签。恢复已被更高正式版取代的版本时，只核对精确版本，跳过浮动标签验收。
+
+若 npm 已接受发布，而线上核验或 GitHub Release 步骤失败，可按以下步骤恢复。
 
 1. 在 Actions → Release 找到**原始标签推送运行**的编号，确认它已上传 `reviewed-npm-<运行编号>` 工件。
-2. 选择 **Run workflow**，分支选 `main`，在 `source_run` 填入原始编号。默认只下载保留的受检包，与 npm 实包比对。需要补建 GitHub Release 时再勾选 `create_release`。
+2. 选择 **Run workflow**，分支选 `main`，在 `source_run` 填入原始编号。默认只读核验 npm 精确版本和适用的渠道。需要补建 GitHub Release 时再勾选 `create_release`。
 3. 查看 verify 作业的摘要。它记录原始运行、标签、提交、文件数和整包摘要。只有核验成功才会补建缺失的 Release；已有正式 Release 保留。恢复运行和原始运行的重跑均不会执行 npm publish。
 
 这条恢复路径适用于已保存受检工件的发行。工件过期、缺失或标签已移动时，保留失败记录并核对原始发行证据。旧版本（含 0.2.122）的工作流未保存该工件。
