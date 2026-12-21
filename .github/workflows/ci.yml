@@ -13,6 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 test/verify-published.test.py -v
+      - run: python3 -B test/release-channels.test.py -v
       - run: ruby test/check-release-workflow.rb
       - run: node --test test/release-recovery.test.cjs
 
@@ -185,14 +186,14 @@ jobs:
       - name: Actual package install, upgrade, process restart and stable downgrade
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
-          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/qmcp-4963-package-evidence
+          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/smart-mode-package-evidence
         run: node scripts/check-smart-mode-package-lifecycle.mjs
       - name: Windows Git Bash with GNU tar ahead of System32
         if: runner.os == 'Windows'
         shell: bash
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
-          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/qmcp-4963-package-evidence-msys
+          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/smart-mode-package-evidence-msys
         run: |
           export PATH="/usr/bin:$PATH"
           tar --version
