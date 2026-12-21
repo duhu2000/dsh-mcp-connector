@@ -247,8 +247,8 @@ jobs:
           base: main
           branch: ${{ env.INDEX_BRANCH }}
           add-paths: distribution/dsh-index/index.json
-          commit-message: 'QMCP-2014 Refresh the Discover index from published npm bundles'
-          title: 'QMCP-2014 Sync the Discover index with published npm bundles'
+          commit-message: 'Refresh the Discover index from published npm bundles'
+          title: 'Sync the Discover index with published npm bundles'
           body: |
             Regenerated the Discover index from public npm metadata after release verification.
             Review the pinned versions, publication timestamps and install sources before merging.
