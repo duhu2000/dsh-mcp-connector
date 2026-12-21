@@ -49,8 +49,8 @@ jobs:
           branch: automation/registry-stats
           delete-branch: true
           author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
-          commit-message: 'QMCP-2014 docs: sync Registry connector counts'
-          title: 'QMCP-2014 docs: sync Registry connector counts'
+          commit-message: 'docs: sync Registry connector counts'
+          title: 'docs: sync Registry connector counts'
           body: 'Synchronize the bilingual README statistics, category overview, and local snapshot from the public Registry.'
           add-paths: |
             README.md
