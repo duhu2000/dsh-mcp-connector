@@ -63,8 +63,8 @@ jobs:
           token: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
           base: main
           branch: automation/product-media
-          commit-message: 'QMCP-2014 docs: refresh product media and generated versions'
-          title: 'QMCP-2014 docs: refresh product media and generated versions'
+          commit-message: 'docs: refresh product media and generated versions'
+          title: 'docs: refresh product media and generated versions'
           body: |
             Regenerated current screenshots/GIF from the isolated credential-free harness and synchronized package-derived documentation.
             Review all images before merging. This is Mock UI evidence, not real authorization or business acceptance.

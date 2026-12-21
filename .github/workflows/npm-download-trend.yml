@@ -42,7 +42,7 @@ jobs:
           token: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
           base: main
           branch: automation/npm-download-trend
-          commit-message: 'QMCP-2014 refresh npm download trend'
-          title: 'QMCP-2014 refresh npm download trend'
+          commit-message: 'refresh npm download trend'
+          title: 'refresh npm download trend'
           body: 'Refresh public npm download data and charts. Downloads are not unique users or successful installs. Review data cutoff and changes before merging.'
           add-paths: docs/metrics/
