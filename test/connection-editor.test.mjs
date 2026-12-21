@@ -35,6 +35,24 @@ test('安全编辑配置只返回保留标记，不泄露敏感值', () => {
   ]);
 });
 
+test('连接编辑不泄露授权名单，提交 JSON 不能绕过会话选择器修改注入策略', () => {
+  for (const injectionMode of ['session-allowlist', 'session', 'always', undefined]) {
+    const current = { ...httpRecord, injectionMode };
+    if (injectionMode === 'session-allowlist') current.sessionAllowlist = { sessionIds: ['private-session'] };
+    const editable = editableConnectionConfiguration(current);
+    assert.doesNotMatch(JSON.stringify(editable), /private-session|sessionAllowlist/);
+    for (const policy of [{}, { injectionMode: 'always' }, {
+      injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['forged'] },
+    }]) {
+      const document = JSON.parse(editable.json);
+      Object.assign(document.connections[0], policy);
+      const updated = normalizeConnectionReconfiguration(current, document);
+      assert.equal(updated.injectionMode, current.injectionMode);
+      assert.deepEqual(updated.sessionAllowlist, current.sessionAllowlist);
+    }
+  }
+});
+
 test('保留标记在本机合并，同时允许修改非敏感配置和替换凭据', () => {
   const document = JSON.parse(editableConnectionConfiguration(httpRecord).json);
   document.connections[0].name = '生产数据';

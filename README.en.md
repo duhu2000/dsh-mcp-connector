@@ -121,7 +121,7 @@ If the plugin helps you connect an MCP server faster, consider [starring the rep
 | Readable parameters and sources | Inspect types, required fields, enums, nested summaries, sources, cache time, and a sanitized schema |
 | Connection troubleshooting | Use observed stages and stable error codes to check a connection or rediscover tools while retaining an available last-success cache |
 | Scope and governance | Manage project/global visibility plus Connection, Server, and Tool rules |
-| Per-session tool injection | Keep a connection online while hiding its schemas by default, then activate exact tools only for the current Agent |
+| Per-session tool injection | Activate specific tools temporarily or keep a connection available in selected sessions |
 | Safer lifecycle management | Keep credentials local, refresh grants, export redacted backups, restore snapshots, and preserve the previous connection on failure |
 | Plugin updates | Detect newer versions and, when the host exposes a compatible Update Provider, show progress, failures, and rollback results |
 
@@ -142,7 +142,7 @@ If the plugin helps you connect an MCP server faster, consider [starring the rep
 - Portable redacted configuration export plus up to 20 local pre-change snapshots, with preview and atomic restore. Credentials, local paths, and OAuth grants never enter the export.
 - Project/global connection scopes: choose the current DSH Workspace or profile-global visibility when connecting, preview affected servers/tools, then copy, move, or roll back by revision. Credentials remain single-copy and project-only tools are enforced by the DSH Host.
 - Three-layer Connection, Server, and Tool governance with Tool > Server > Connection > default-allow precedence, preview, revision-checked commits, and rollback. DSH Host restrictions narrow schemas/lookups/dispatch while a final execution guard prevents UI-only enforcement.
-- Per-session tool injection: choose **Always inject** or **Enable per session** for an installed connection. Session mode keeps the server online but hides its business-tool schemas until exact public tool names are previewed and explicitly confirmed for the current Agent, for at most 30 minutes. Session state is memory-only and cannot override scope, governance, or Host approval.
+- Under **Installed**, choose **Always inject**, **Enable per session** (up to 30 minutes), or **Selected sessions only**. A saved list grants access by exact session ID across restarts. Empty lists block all sessions. Forks and subagents need separate grants. [Manage session access](docs/SESSION-TOOL-INJECTION.md#selected-sessions-only)
 - Explainable diagnostics report only observed evidence. Unchecked or Host-unobservable connections remain `unknown`, with a failure stage, stable code, suggested action, check time, and process-local last-success time.
 - Built-in, remote, and local catalogs with `published` and `featured` controls.
 - A standalone remote Registry, allowing new marketplace cards to appear after refresh without publishing a new npm version.

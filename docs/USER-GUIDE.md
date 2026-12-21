@@ -215,7 +215,7 @@ stdio 进程由 `@deepseek-ai/dsh-mcp-client` 管理，插件透传 `command`、
 - 查看连接状态和 Server 数量；
 - 编辑自定义或 JSON 导入连接的标准化 JSON，并保存后重新连接；
 - 修改自定义或 JSON 导入连接的显示名，无需先停用连接；
-- 选择“始终注入”或“按会话启用（实验）”；
+- 选择“始终注入”、“按会话启用（实验）”或“指定会话可用”；
 - 启用或停用连接；
 - 重新授权 OAuth，或重新录入 Token/API Key；
 - 执行健康检查；
@@ -262,6 +262,28 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 在对话中，`mcp_connector_session_tools` 先使用 `search` 定位精确 `publicName`，再使用 `preview-activate` 获取 revision；只有用户明确指定后才可 `activate`。默认 TTL 为 30 分钟，可设为 1–30 分钟；激活从下一次模型推理边界生效。会话结束、过期、插件重启或 DSH 重启后均回到休眠状态。
 
 会话激活不能覆盖 project/global 范围、Connection/Server/Tool `deny`、连接停用或 Host 审批。插件不会保存会话正文、触发词或工具参数，当前版本也不根据关键词自动激活。完整流程与排障见[按会话启用说明](SESSION-TOOL-INJECTION.md)。
+
+#### 让固定会话长期使用一条连接
+
+1. 在 DSH 主界面打开目标会话，进入 **MCP连接器 → 已安装**，将这条连接的工具注入模式改为 **指定会话可用**。
+2. 点击 **添加当前会话**，或搜索会话标题、短标识后勾选多条。同名时查看更新时间和短标识。Host 无法确定当前会话时，按钮不可用。
+3. 点击 **预览授权变化**，核对新增、移除项，再 **确认保存**。若提示配置已变更，请重新打开并核对。保存到本机的连接在重启后继续生效，无需激活。
+4. 再次进入 **管理会话**，用 **仅看已选** 查找已授权会话。取消勾选并保存即可撤权。**清空名单会阻止所有会话使用这条连接**。改为“始终注入”或“按会话启用”会清除名单，并按新模式开放使用或临时激活。
+
+只有精确的会话 ID 能匹配。改名不影响授权，同一工作区、同名会话、分叉、侧边会话和子代理均不自动获得权限。工作区、治理、停用和 Host 审批继续生效。若找不到某条会话，请在已登录的 Host 所有者界面重新打开选择器。无法核实会话清单时可以移除旧项，不能据此新增权限。
+
+从脱敏配置导入后要重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的权限。[了解备份和恢复](CONFIG-BACKUP.md)
+
+#### Keep a connection available in selected sessions
+
+1. Open the target conversation in DSH. Under **MCP Connector → Installed**, change the connection to **Selected sessions only**.
+2. Use **Add current session** or search by title or short ID and select multiple sessions. For identical titles, check the update time and short ID. If DSH cannot identify a single current session, select one from the list.
+3. Choose **Review access changes**, check the additions and removals, then **Save changes**. If the configuration changed, reopen and review the selection. A locally persisted connection keeps this list across restarts without a timer or activation.
+4. Open **Manage sessions** and use **Selected only** to review grants. Uncheck a session and save to revoke access. **An empty list blocks all sessions.** Switching to another mode clears the list and allows default access or temporary activation according to that mode.
+
+The Host matches exact session IDs. Renaming a session preserves access. Other sessions in the same workspace, forks, side sessions and subagents require their own selection. Workspace restrictions, governance, disabled connections and Host approval still apply. Use an authenticated Host owner account to manage access. If the session list is unavailable, remove existing entries or reopen the picker after the Host recovers.
+
+Select sessions again after importing a redacted configuration. A local snapshot restores the original list and can grant access again. [Backup and restore](CONFIG-BACKUP.md)
 
 ### 7.4 project/global 连接范围
 
