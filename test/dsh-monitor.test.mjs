@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import semver from 'semver';
 import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
 import {
@@ -167,11 +169,69 @@ test('switching latest to a tested version alerts without blocking a compatible 
   assert.deepEqual(inspectHosts(missing, candidate, candidate).channelChanges, [{ channel: 'next', from: next, to: null }]);
 });
 
+async function probeTags(t, tag, published = candidate, metadata = registry({ latest: next })) {
+  const dir = mkdtempSync(join(tmpdir(), 'connector-tags-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { GITHUB_OUTPUT: join(dir, 'output'), GITHUB_STEP_SUMMARY: join(dir, 'summary') };
+  const request = async url => {
+    if (url === 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh') {
+      return { ok: true, json: () => metadata };
+    }
+    if (url === 'https://registry.npmjs.org/dsh-mcp-connector/latest') return { ok: true, json: () => published };
+    assert.equal(url, 'https://registry.npmjs.org/dsh-mcp-connector/next');
+    if (typeof tag === 'number') return { ok: false, status: tag };
+    if (tag instanceof Error) throw tag;
+    return { ok: true, json: () => tag };
+  };
+  const code = await runHostCheck({ env, request });
+  const output = readFileSync(env.GITHUB_OUTPUT, 'utf8');
+  const [, snapshot, signal] = output.match(/^snapshot=(.+)\nsignal=([a-f0-9]{64})\n$/);
+  return { code, snapshot: JSON.parse(snapshot), signal, summary: readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') };
+}
+
+test('a stale connector next is rejected even when latest admits both DSH channels', async t => {
+  const old = { ...candidate, version: '0.2.122', peerDependencies: { [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0' } };
+  const bad = await probeTags(t, old);
+  assert.equal(bad.code, 1);
+  assert.deepEqual(bad.snapshot.connectorNext, { version: old.version, rejected: testedHosts });
+  assert.deepEqual(bad.snapshot.live, []);
+  assert.match(bad.summary, /npm latest .*\| npm next 0\.2\.122/);
+  assert.match(bad.summary, /latest, next \| In matrix \| Admitted \| Admitted \| Rejected/);
+  for (const pkg of [candidate, { ...candidate, version: '0.3.0-beta.1' }]) {
+    const ok = await probeTags(t, pkg);
+    assert.equal(ok.code, 0);
+    assert.equal(ok.signal, bad.signal);
+    assert.deepEqual(ok.snapshot.connectorNext, { version: pkg.version, rejected: [] });
+  }
+  const latestOnly = await probeTags(t, candidate, old);
+  assert.equal(latestOnly.code, 1);
+  assert.deepEqual(latestOnly.snapshot.live, testedHosts);
+  assert.deepEqual(latestOnly.snapshot.connectorNext.rejected, []);
+  const newHost = await probeTags(t, old, candidate, registry({ latest: next }, [untested]));
+  assert.deepEqual(newHost.snapshot.review, [untested]);
+  assert.deepEqual(newHost.snapshot.connectorNext.rejected, [...testedHosts, untested]);
+});
+
+test('a missing, unreadable or malformed next never falls back to latest or echoes the response', async t => {
+  for (const data of [404, 503, new Error('private-detail'), null, { ...candidate, name: 'private-detail' }]) {
+    const result = await probeTags(t, data);
+    assert.equal(result.code, 1);
+    assert.deepEqual(result.snapshot.connectorNext, { error: data === 404 ? 'not-found' : 'unavailable' });
+    assert.match(result.summary, /Unknown/);
+    assert.doesNotMatch(result.summary + JSON.stringify(result.snapshot), /private-detail/);
+  }
+});
+
 test('candidate gate reads live DSH only and refuses an untested version or an unavailable registry', async () => {
-  const check = data => runHostCheck({ candidateOnly: true, request: async url => {
-    assert.equal(url, 'https://registry.npmjs.org/%40deepseek-ai%2Fdsh');
-    return { ok: true, json: async () => data };
-  } });
+  const check = async data => {
+    const calls = [];
+    const code = await runHostCheck({ candidateOnly: true, request: async url => {
+      calls.push(url);
+      return { ok: true, json: async () => data };
+    } });
+    assert.deepEqual(calls, ['https://registry.npmjs.org/%40deepseek-ai%2Fdsh']);
+    return code;
+  };
   assert.equal(await check(registry({ latest: next })), 0);
   assert.equal(await check(registry({ next: untested })), 1);
   await assert.rejects(check({}), /Invalid DSH/);
