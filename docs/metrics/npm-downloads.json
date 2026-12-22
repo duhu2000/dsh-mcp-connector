@@ -2,7 +2,7 @@
   "package": "dsh-mcp-connector",
   "source": "https://api.npmjs.org",
   "start": "2026-08-20",
-  "end": "2026-12-19",
+  "end": "2026-12-20",
   "days": [
     {
       "day": "2026-08-20",
@@ -491,6 +491,10 @@
     {
       "day": "2026-12-19",
       "downloads": 14671
+    },
+    {
+      "day": "2026-12-20",
+      "downloads": 19188
     }
   ]
 }
