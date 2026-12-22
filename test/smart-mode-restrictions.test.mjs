@@ -164,6 +164,37 @@ test('workspace, governance, lifecycle and manual gates can only tighten trusted
   f.manual.delete(name); assert.ok(f.guard(name, agent));
 });
 
+test('smart discovery, manual activation and prepared membership cannot bypass a static allowlist', async () => {
+  const f = fixture();
+  const record = f.records[0], name = f.businessNames[0];
+  record.injectionMode = 'session-allowlist';
+  record.sessionAllowlist = { sessionIds: ['a'] };
+  const { agent: a } = f.make('a'), { agent: b } = f.make('b');
+  const source = { publicName: name, connectionKey: record.key, serverName: record.serverName };
+  const discovered = async agent => {
+    const result = await agent.locals.get('mcp_connector_discover').execute({ action: 'search', query: 'fixture' }, { agent });
+    return result.detail.items.some(item => item.publicName === name);
+  };
+  assert.equal(await discovered(a), true);
+  assert.equal(await discovered(b), false);
+  assert.ok(!f.names(a).includes(name), 'the smart preparation requirement still applies');
+  f.manual.add(name);
+  for (const agent of [a, b]) f.prepared.set(agent, [name]);
+  f.controller.refresh();
+  assert.equal(f.controller.inspectSource(a, source).available, true);
+  assert.equal(f.controller.inspectSource(b, source).discoverable, false);
+  assert.ok(f.names(a).includes(name));
+  assert.ok(!f.names(b).includes(name));
+  assert.equal(f.guard(name, a), undefined);
+  assert.ok(f.guard(name, b));
+  record.sessionAllowlist.sessionIds = [];
+  assert.ok(f.guard(name, a));
+  assert.ok(!f.names(a).includes(name));
+  assert.equal(await discovered(a), false);
+  assert.equal(f.controller.sourceRegistration(a, source), undefined);
+  f.controller.dispose();
+});
+
 test('new owned tools are denied, repeated events settle, and removed names are never passed to restrict', () => {
   const f = fixture(); const { agent } = f.make('a'); const before = f.restrictions();
   const name = 'mcp__qcc-company__new'; const stop = f.ctx.tools.register({ name });

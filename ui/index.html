@@ -500,6 +500,22 @@
   .field-label-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; }
   .field-label-row label { margin: 0; }
   #import-json { height: 180px; min-height: 132px; max-height: 240px; resize: vertical; }
+  .modal:has(#session-picker) { width: 570px; }
+  .session-search, .session-count { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 12px 0; }
+  .session-search input { min-width: 0; }
+  .session-search button { flex: none; }
+  .session-count { font-size: 13px; }
+  .session-count label, .modal .session-row { display: flex; align-items: center; gap: 8px; margin: 0; cursor: pointer; }
+  #session-picker input[type=checkbox] { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--accent); }
+  #session-rows { border: 1px solid var(--line); border-radius: 9px; overflow-y: auto; max-height: 36vh; }
+  #session-rows p { padding: 8px 12px; }
+  .modal .session-row { padding: 11px 13px; gap: 12px; overflow-wrap: anywhere; }
+  .session-row + .session-row { border-top: 1px solid var(--line); }
+  .session-row:hover { background: var(--bg); }
+  .session-row:has(:checked) { background: var(--accent-light); }
+  .session-row strong { color: var(--text); font-size: 13px; }
+  .session-row small { display: block; font-size: 12px; margin-top: 4px; }
+  #session-empty { color: var(--warn); font-size: 13px; margin-top: 10px; }
   .modal:has(.import-review) { width: 860px; }
   .import-review-list { margin: 12px 0 0; padding: 0; list-style: none; }
   .import-review-row { display: grid; grid-template-columns: 18px minmax(0, 1.25fr) minmax(0, 1fr) auto; gap: 8px; padding: 10px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -1142,6 +1158,41 @@
       "局域网 HTTP 风险已确认": "LAN HTTP risk accepted",
       "{stage} · {code}：{message}；建议：{action}": "{stage} · {code}: {message}; suggested action: {action}",
       "；最近成功：{at}": "; last success: {at}",
+      "已保存会话允许列表，已选择 {count} 个会话": "Session allowlist saved with {count} selected",
+      "工具注入模式已更新为“{mode}”": "Tool injection mode changed to “{mode}”",
+      "会话名单不会随配置导入。请在“已安装”重新选择会话。空名单会阻止所有会话使用。": "Session IDs are not imported. Select sessions again under Installed. An empty list blocks all sessions.",
+      "本机快照会恢复当时的注入模式和会话授权，可能重新授予已撤销的权限。": "A local snapshot restores the previous injection mode and session grants. This can restore access you revoked.",
+      "请从已验证的 Host 所有者界面管理会话允许列表": "Manage session allowlists in the authenticated Host owner interface.",
+      "指定会话可用": "Selected sessions only",
+      "会话允许列表": "Session allowlist",
+      "管理会话": "Manage sessions",
+      "添加当前会话": "Add current session",
+      "当前会话": "Current session",
+      "子代理": "Subagent",
+      "侧边会话": "Side session",
+      "未命名会话": "Untitled session",
+      "列表中未找到的会话": "Session not listed",
+      "搜索标题或短标识": "Search by title or short ID",
+      "没有匹配的会话": "No matching sessions",
+      "当前未选中会话，保存后所有会话均不可用。": "No sessions selected. Saving blocks all sessions.",
+      "仅所选会话可用，无需激活。分叉会话和子代理不继承权限。工作区范围、治理和审批仍然有效。": "Selected sessions need no activation. Forks and subagents do not inherit access. Workspace, policy and approval checks still apply.",
+      "仅保存在内存中，重启后此连接不会保留。": "This connection is in memory only and will be lost on restart.",
+      "Host 未提供会话清单。只能移除已选会话。": "The Host session list is unavailable. You can only remove existing selections.",
+      "无法确定当前会话，请从列表中选择。": "Current session unavailable. Choose from the list.",
+      "已选 {count} 个会话": "{count} selected",
+      "预览授权变化": "Review access changes",
+      "确认保存": "Save changes",
+      "新增 {count}": "Added ({count})",
+      "移除 {count}": "Removed ({count})",
+      "仅看已选": "Selected only",
+      "从“{before}”切换到“{after}”": "Switch from “{before}” to “{after}”",
+      "保存后，所有未选中的会话均不可用。": "After saving, all unselected sessions lose access.",
+      "将清除允许列表。范围内的所有会话都将默认获得这些工具。": "This clears the allowlist. All in-scope sessions will receive these tools by default.",
+      "将清除允许列表。范围内的所有会话都可临时激活工具，最长 30 分钟。": "This clears the allowlist. Any in-scope session can activate tools for up to 30 minutes.",
+      "正在读取会话…": "Loading sessions…",
+      "允许列表已变化，请重新打开并核对。": "The allowlist changed. Reopen it and review the new selection.",
+      "仅限指定会话，无需临时激活": "Selected sessions only. No activation required.",
+      "全部会话不可用，请重新选择会话": "No session has access. Select sessions to grant access.",
       "{name} 工具注入模式": "{name} tool injection mode",
       "按会话模式不会断开连接，只会默认隐藏业务工具 schema": "Session mode does not drop the connection; it only hides the business tool schema by default",
       "始终注入": "Always inject",
@@ -2589,7 +2640,7 @@
     $('#modalMask').classList.remove('show');
     $('#modalMask').setAttribute('aria-hidden', 'true');
     pendingPrompt = null;
-    if (importReview || $('#import-json') || $('#scenario-note') || $('#scenario-browser')) {
+    if ($('#session-picker') || importReview || $('#import-json') || $('#scenario-note') || $('#scenario-browser')) {
       importReview = null;
       $('#modal').replaceChildren();
       $('#modal').removeAttribute('aria-busy');
@@ -3220,7 +3271,7 @@
     const scopeBadge = `<span class="badge">${esc(t(r.scope?.label || '全局'))}</span>`;
     const insecureNetworkBadge = r.insecurePrivateNetwork === true ? `<span class="badge partial">${t('局域网 HTTP 风险已确认')}</span>` : '';
     const enabled = r.enabled !== false;
-    const injectionMode = r.injectionMode === 'session' ? 'session' : 'always';
+    const injectionMode = r.injectionMode ?? 'always';
     const injectionIssue = sessionInjectionIssueText(r);
     const diagnostic = r.diagnostic
       ? `<div class="rdiag">${esc(t('{stage} · {code}：{message}；建议：{action}', { stage: r.diagnostic.stageLabel || r.diagnostic.stage, code: r.diagnostic.code, message: r.diagnostic.message, action: r.diagnostic.action }))}${r.lastSuccessfulAt ? esc(t('；最近成功：{at}', { at: new Date(r.lastSuccessfulAt).toLocaleString(t.locale, { hour12: false }) })) : ''}</div>`
@@ -3231,11 +3282,14 @@
         <div class="rmeta">${esc(r.serverName || '')} · ${esc(r.endpoint || r.url || '')}</div>
         ${diagnostic}
         ${r.prompts?.length ? scenarioButton(r.key, r.prompts) : ''}
-        ${injectionMode === 'session' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
+        ${injectionMode === 'session-allowlist' ? `<button class="btn ghost" type="button" onclick="window.__mcp.editSessionAllowlist(${keyJs})">${t('管理会话')}</button>
+          ${r.sessionAllowlistEmpty ? `<div class="rdiag">${t('全部会话不可用，请重新选择会话')}</div>` : ''}` : ''}
+        ${injectionMode !== 'always' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
       </div>
-      <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(injectionIssue || t('按会话模式不会断开连接，只会默认隐藏业务工具 schema'))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
+      <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(injectionIssue || (injectionMode === 'session-allowlist' ? t('仅限指定会话，无需临时激活') : t('按会话模式不会断开连接，只会默认隐藏业务工具 schema')))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
         <option value="always" ${injectionMode === 'always' ? 'selected' : ''}>${t('始终注入')}</option>
         <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
+        <option value="session-allowlist" ${injectionMode === 'session-allowlist' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('指定会话可用')}</option>
       </select>
       <label class="switch" title="${t(enabled ? '停用' : '启用')}" aria-label="${t(enabled ? '停用' : '启用')} ${esc(r.name)}">
         <input type="checkbox" ${r.pendingAuthorization ? 'disabled' : ''} ${enabled ? 'checked' : ''} onchange="window.__mcp.toggle(${keyJs}, this.checked)">
@@ -3252,6 +3306,150 @@
       <button class="btn ghost" type="button" onclick="window.__mcp.openScope(${keyJs})">${t('范围')}</button>
       <button class="btn danger" onclick="window.__mcp.disconnect(${keyJs})">${t('断开')}</button>
     </div>`;
+  }
+
+  let sessionOptionsSequence = 0;
+  function requestSessionOptions() {
+    if (window.parent === window) return Promise.resolve(null);
+    return new Promise(resolve => {
+      const requestId = String(++sessionOptionsSequence);
+      function finish(options) {
+        clearTimeout(timer);
+        window.removeEventListener('message', receive);
+        resolve(options);
+      }
+      function receive(event) {
+        if (event.source !== window.parent || event.origin !== window.location.origin
+          || event.data?.type !== 'mcp-connector:session-options' || event.data.requestId !== requestId) return;
+        finish(event.data.options);
+      }
+      const timer = setTimeout(() => finish(null), 2500);
+      window.addEventListener('message', receive);
+      window.parent.postMessage({ type: 'mcp-connector:session-options-request', requestId }, window.location.origin);
+    });
+  }
+
+  function injectionModeName(mode) {
+    if (mode === 'session-allowlist') return t('指定会话可用');
+    return mode === 'session' ? t('按会话启用（实验）') : t('始终注入');
+  }
+
+  async function editSessionAllowlist(key, mode = 'session-allowlist') {
+    const record = installedItems.find(item => item.key === key);
+    if (!record) return;
+    openModal(t('会话允许列表') + ' · ' + record.name, `
+      <section id="session-picker" aria-live="polite">${t('正在读取会话…')}</section>
+      <div class="m-actions"><button type="button" class="btn ghost" onclick="window.__mcp.closeModal()">${t('取消')}</button>
+        <button type="button" class="btn" id="session-preview" disabled>${t('预览授权变化')}</button></div>`);
+    const root = $('#session-picker');
+    const result = await call('sessionAllowlist', { key });
+    if (!root.isConnected) return;
+    if (!result.ok) { root.textContent = t(result.message); return; }
+    if (result.detail.readOnlyReason) { root.textContent = t(result.detail.readOnlyReason); return; }
+    const { sessionIds, revision, injectionMode, persistent } = result.detail;
+    if (injectionMode !== record.injectionMode) {
+      root.textContent = t('允许列表已变化，请重新打开并核对。');
+      return;
+    }
+    const leaving = mode !== 'session-allowlist';
+    const options = await requestSessionOptions();
+    if (!root.isConnected) return;
+    const rows = new Map((options?.items || []).map(row => [row.id, row]));
+    const current = rows.has(options?.current) ? options.current : null;
+    const original = new Set(sessionIds);
+    const selected = new Set(leaving ? [] : sessionIds);
+    // Keep stale entries removable. They cannot be added from this list.
+    for (const id of original) if (!rows.has(id)) rows.set(id, { id, missing: true });
+    const ids = [...rows.keys()].sort((a, b) => Number(original.has(b)) - Number(original.has(a)));
+    const title = row => row.missing ? t('列表中未找到的会话') : row.title || t('未命名会话');
+    const label = id => title(rows.get(id)) + ' · ' + id.slice(-8);
+    const preview = $('#session-preview');
+    const switchText = t('从“{before}”切换到“{after}”', {
+      before: injectionModeName(injectionMode), after: injectionModeName(mode)
+    });
+    const warning = mode === 'always'
+      ? t('将清除允许列表。范围内的所有会话都将默认获得这些工具。')
+      : t('将清除允许列表。范围内的所有会话都可临时激活工具，最长 30 分钟。');
+    if (leaving) {
+      root.textContent = switchText + (t.locale === 'en' ? '. ' : '。') + warning;
+      preview.disabled = false;
+    } else {
+      root.innerHTML = `
+        <p class="form-note">${t('仅所选会话可用，无需激活。分叉会话和子代理不继承权限。工作区范围、治理和审批仍然有效。')}</p>
+        ${!persistent ? `<p class="rdiag">${t('仅保存在内存中，重启后此连接不会保留。')}</p>` : ''}
+        <div class="session-search">
+          <input id="session-search" type="search" autocomplete="off" aria-label="${t('搜索标题或短标识')}" placeholder="${t('搜索标题或短标识')}">
+          <button type="button" class="btn ghost" id="session-add" ${current ? '' : 'disabled'}>${t('添加当前会话')}</button>
+        </div>
+        ${current ? '' : `<div class="field-help">${options ? t('无法确定当前会话，请从列表中选择。') : t('Host 未提供会话清单。只能移除已选会话。')}</div>`}
+        <div class="session-count"><strong id="session-count"></strong><label><input type="checkbox" id="session-filter"> ${t('仅看已选')}</label></div>
+        <div id="session-rows"></div>
+        <div id="session-empty" class="rdiag">${t('当前未选中会话，保存后所有会话均不可用。')}</div>`;
+      const list = $('#session-rows');
+      const search = $('#session-search');
+      const filter = $('#session-filter');
+      const add = $('#session-add');
+      function update() {
+        $('#session-count').textContent = t('已选 {count} 个会话', { count: selected.size });
+        $('#session-empty').hidden = selected.size > 0;
+        add.disabled = !current || selected.has(current);
+        preview.disabled = injectionMode === mode && selected.size === original.size && [...selected].every(id => original.has(id));
+      }
+      function renderRows() {
+        const q = search.value.trim().toLocaleLowerCase();
+        const html = ids.map((id, index) => {
+          const row = rows.get(id);
+          if ((filter.checked && !selected.has(id)) || !label(id).toLocaleLowerCase().includes(q)) return '';
+          const info = [
+            id === current && t('当前会话'),
+            row.origin === 'subagent' && t('子代理'), row.origin === 'side' && t('侧边会话'),
+            row.updatedAt && new Date(row.updatedAt).toLocaleString(t.locale, { hour12: false }),
+            id.slice(-8)
+          ].filter(Boolean).join(' · ');
+          return `<label class="session-row"><input type="checkbox" data-index="${index}" ${selected.has(id) ? 'checked' : ''}>
+            <span><strong>${esc(title(row))}</strong><small>${esc(info)}</small></span></label>`;
+        }).join('');
+        list.innerHTML = html || `<p class="field-help">${t('没有匹配的会话')}</p>`;
+        update();
+      }
+      list.onchange = event => {
+        const id = ids[event.target.dataset.index];
+        if (event.target.checked) selected.add(id); else selected.delete(id);
+        if (filter.checked) renderRows(); else update();
+      };
+      search.oninput = filter.onchange = renderRows;
+      add.onclick = () => {
+        selected.add(current);
+        search.value = '';
+        renderRows();
+        list.querySelector(`[data-index="${ids.indexOf(current)}"]`)?.scrollIntoView({ block: 'nearest' });
+      };
+      renderRows();
+      search.focus();
+    }
+    preview.onclick = async () => {
+      const added = [...selected].filter(id => !original.has(id));
+      const removed = [...original].filter(id => !selected.has(id));
+      const message = [
+        record.name,
+        mode !== injectionMode && switchText,
+        leaving ? warning : selected.size ? t('保存后，所有未选中的会话均不可用。') : t('当前未选中会话，保存后所有会话均不可用。'),
+        t('新增 {count}', { count: added.length }), ...added.map(label),
+        t('移除 {count}', { count: removed.length }), ...removed.map(label)
+      ].filter(Boolean).join('\n');
+      if (!await confirmDialog({ title: t('预览授权变化'), message, confirmLabel: t('确认保存') }) || !root.isConnected) return;
+      preview.disabled = true;
+      const saved = await call('setInjectionMode', { key, mode, sessionIds: [...selected], expectedRevision: revision });
+      const success = leaving
+        ? t('工具注入模式已更新为“{mode}”', { mode: injectionModeName(mode) })
+        : t('已保存会话允许列表，已选择 {count} 个会话', { count: selected.size });
+      showToast(saved.ok ? success : saved.message, saved.ok);
+      if (root.isConnected) {
+        if (saved.ok) closeModal();
+        else preview.disabled = false;
+      }
+      await refresh();
+    };
   }
 
   function sessionInjectionIssueText(record) {
@@ -3472,7 +3670,7 @@
 
   function importTargetHtml(row) {
     const protocol = { 'streamable-http': 'Streamable HTTP', sse: 'SSE', stdio: t('stdio · 启动本机程序') }[row.transport];
-    return `${row.target ? `<code class="import-target">${esc(row.target)}</code>` : ''}<div class="field-help">${esc([protocol, row.scope, row.explicitEnabled ? t('输入含 enabled: true') : ''].filter(Boolean).join(' · '))}</div>`;
+    return `${row.target ? `<code class="import-target">${esc(row.target)}</code>` : ''}<div class="field-help">${esc([protocol, row.scope, row.sessionNotice && t('会话名单不会随配置导入。请在“已安装”重新选择会话。空名单会阻止所有会话使用。'), row.explicitEnabled ? t('输入含 enabled: true') : ''].filter(Boolean).join(' · '))}</div>`;
   }
 
   function importRowHtml(row) {
@@ -3647,6 +3845,7 @@
       : `<div class="field-help">${t('还没有本机配置快照。连接、配置、导入、启停和断开前会自动创建，也可立即手动创建。')}</div>`;
     openModal(t('配置备份'), `
       <div class="form-note"><strong>${t('可携带脱敏导出')}</strong>${t('Token、API Key、Header/env 值、stdio 参数、本地路径与 OAuth Grant 均不会导出；占位符需在目标本机重填，OAuth 需重新授权。')}</div>
+      <div class="field-help">${t('会话名单不会随配置导入。请在“已安装”重新选择会话。空名单会阻止所有会话使用。')}</div>
       <div class="field-label-row"><label for="backup-json">${t('脱敏 JSON')}</label><span><button class="text-btn" type="button" onclick="window.__mcp.copyBackup()">${t('复制')}</button> · <button class="text-btn" type="button" onclick="window.__mcp.downloadBackup()">${t('下载')}</button></span></div>
       <textarea id="backup-json" readonly spellcheck="false">${esc(exported.detail?.json || '')}</textarea>
       <div class="field-label-row"><label>${t('本机配置快照（最多 20 个）')}</label><button class="text-btn" type="button" onclick="window.__mcp.createBackup()">${t('立即创建')}</button></div>
@@ -3949,8 +4148,13 @@
       if (r.detail?.connectorId) await refreshConnectionUi(r.detail.connectorId);
       else await refresh();
     },
+    editSessionAllowlist,
     async changeInjectionMode(key, mode, select) {
-      const previous = mode === 'session' ? 'always' : 'session';
+      const previous = installedItems.find(item => item.key === key)?.injectionMode ?? 'always';
+      if (previous === 'session-allowlist' || mode === 'session-allowlist') {
+        select.value = previous;
+        return editSessionAllowlist(key, mode);
+      }
       if (mode === 'session' && !await confirmDialog({
         title: t('按会话启用'),
         message: t('按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活，最长 30 分钟。确认继续？'),
@@ -4039,7 +4243,8 @@
       if (!preview.detail?.restorable) { showToast(preview.message, false); return; }
       if (!await confirmDialog({
         title: t('恢复配置快照'),
-        message: t('{message}。确认恢复？恢复过程中任一 Server 失败会整体回滚。', { message: preview.message }),
+        message: t('{message}。确认恢复？恢复过程中任一 Server 失败会整体回滚。', { message: preview.message })
+          + '\n\n' + t('本机快照会恢复当时的注入模式和会话授权，可能重新授予已撤销的权限。'),
         confirmLabel: t('恢复'),
       })) return;
       setModalBusy(true, t('正在原子恢复…'));

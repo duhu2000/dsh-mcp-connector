@@ -37,6 +37,20 @@ function bundledWith(predicate) {
   return { descriptor, server };
 }
 
+test('从指定会话连接生成的模板只能携带受限模式，不能写入会话标识', () => {
+  const template = createShareableTemplateFromConnection(record({
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['local-only'] },
+  }));
+  assert.doesNotMatch(JSON.stringify(template), /local-only|sessionIds/);
+  template.connections[0].injectionMode = 'always';
+  assert.throws(() => assertShareableConnectionTemplate(template), /工具注入模式/);
+  template.connections[0].injectionMode = 'session-allowlist';
+  template.connections[0].url = 'https://example.com/mcp';
+  const imported = normalizeJsonImport(template).records[0];
+  assert.equal(imported.injectionMode, 'session-allowlist');
+  assert.deepEqual(imported.sessionAllowlist, { sessionIds: [] });
+});
+
 test('凭据型 HTTP 模板只输出占位符，目标导入必须重填', () => {
   const template = createShareableTemplateFromConnection(record({
     auth: { mode: 'api-key', apiKeyHeader: 'X-Api-Key', apiKeyValue: 'source-secret' },

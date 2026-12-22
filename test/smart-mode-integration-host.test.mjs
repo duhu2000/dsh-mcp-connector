@@ -103,6 +103,34 @@ contract('new sessions with an unsupported executor retain compatibility without
   assert.deepEqual(h.errors, []);
 });
 
+contract('session allowlist controls smart preparation and dispatch after revocation', async (t) => {
+  const path = await temporaryProfile(t);
+  const h = await profileHarness(t, path, { syntheticOutcomes: true, expectedSyntheticCalls: 1 });
+  const source = h.sources[0];
+  const record = h.records.find(item => item.key === source.connectionKey);
+  record.injectionMode = 'session-allowlist';
+  record.sessionAllowlist = { sessionIds: ['allowed'] };
+  await h.integration.setDefaultMode({ mode: 'smart', expectedRevision: 0 });
+  const { agent: a } = await h.create('allowed'), { agent: b } = await h.create('other');
+  await h.drive(a);
+  await h.drive(b);
+  const prepare = agent => h.integration.prepare(agent, { capabilityIds: [capability(h)] });
+  const dispatch = async agent => (await h.ctx.tools.execute({ agent, signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: 'attempt', name: source.publicName, arguments: '{}' }] })).results[0].result;
+  assert.equal((await prepare(b)).ok, false);
+  assert.equal((await prepare(a)).ok, true);
+  assert.ok(visible(h, a).includes(source.publicName));
+  assert.ok(!visible(h, b).includes(source.publicName));
+  assert.equal((await dispatch(b)).isError, true);
+  assert.equal((await dispatch(a)).isError, false);
+  record.sessionAllowlist.sessionIds = [];
+  assert.equal((await dispatch(a)).isError, true);
+  h.integration.refreshReadOnlyEvidence();
+  assert.ok(!visible(h, a).includes(source.publicName));
+  assert.equal(loaded(h, a), 0);
+  assert.equal((await prepare(a)).ok, false);
+});
+
 contract('full 356-source profile uses candidate observations without approvals and prepares only one read-only source', async (t) => {
   const path = await temporaryProfile(t), h = await profileHarness(t, path, { full: true });
   await h.integration.setDefaultMode({ mode: 'smart', expectedRevision: 0 });

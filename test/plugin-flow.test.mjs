@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -122,7 +124,7 @@ function makePluginContext({ shared, loaderHooks, workspaces, withWeb = false } 
     await routes.get('/mcp-connector/api')(req, { writeHead() {}, end(body) { output = JSON.parse(body); } });
     return output;
   }
-  return { ctx, loader, tools, domain, tables, logs, disposers, webCall };
+  return { ctx, loader, tools, domain, tables, logs, disposers, webCall, legacyConnection };
 }
 
 function baseConfig(overrides = {}) {
@@ -3636,6 +3638,496 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
+async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, startupTimeoutMs } = {}) {
+  const { apply } = await import('../lib/index.js');
+  const host = makePluginContext({ withWeb: true, shared, loaderHooks });
+  const { ctx, tools, legacyConnection, webCall, tables } = host;
+  if (storage) ctx.storageDomain.open = async () => storage;
+  const peer = { id: 'browser', principal: { kind: 'owner' } };
+  legacyConnection.browserPeer = peer;
+  legacyConnection.admit = () => ({ peer });
+  const key = 'json-reports';
+  const name = 'mcp__reports__probe_echo';
+  const mode = 'session-allowlist';
+  const agents = ['private-a', 'private-b'].map(id => {
+    const blocks = new Set();
+    const restrict = ({ deny }) => { blocks.add(deny); return () => blocks.delete(deny); };
+    return { id, session: { id }, ctx: { tools: { restrict } }, blocks };
+  });
+  const query = {
+    async listSessions() {
+      return agents.map(({ id }) => ({
+        header: { id }, get messages() { throw new Error('body access forbidden'); },
+      }));
+    },
+  };
+  tools.register({ name, parameters: { type: 'object' } });
+  tools.restrict = () => () => {};
+  const inject = ctx.inject;
+  ctx.inject = (deps, callback) => {
+    if (deps.length === 1 && deps[0] === 'sessionQuery') return callback({ sessionQuery: query, effect: ctx.effect });
+    if (deps.length === 1 && deps[0] === 'agents') return callback({ agents: { list: () => agents }, effect: ctx.effect });
+    return inject(deps, callback);
+  };
+  const dispose = async () => { for (const d of host.disposers.splice(0).reverse()) await d(); };
+  t.after(dispose);
+  await apply(ctx, baseConfig({ persistSecrets, startupTimeoutMs, __grantJournalDir: null }));
+  const read = async () => {
+    const result = await webCall('sessionAllowlist', { key });
+    assert.equal(result.ok, true, result.message);
+    return result.detail;
+  };
+  const set = (sessionIds, expectedRevision, target = mode) =>
+    webCall('setInjectionMode', { key, mode: target, sessionIds, expectedRevision });
+  function check(...allowed) {
+    for (const agent of agents) {
+      const hidden = [...agent.blocks].some(block => block.includes(name));
+      const denied = [...tools.guards].some(guard => guard({ name, agent }));
+      assert.equal(hidden, !allowed.includes(agent.id), 'tool visibility for ' + agent.id);
+      assert.equal(denied, hidden, 'dispatch for ' + agent.id);
+    }
+  }
+  const imported = tools.defs.get('mcp_connector_import_json');
+  const install = (options = {}) => imported.execute({ json: JSON.stringify({
+    mcpServers: { reports: { url: 'https://reports.example.test/mcp', ...options } },
+  }) });
+  return { ...host, read, set, check, query, key, mode, name, agents, dispose, install, record: () => tables.get('connections').get(key) };
+}
+
+test('allowlist gates live and cached model discovery, governance, management and workspace changes', async t => {
+  let lists = 0;
+  mockDiscoveryFetch(t, request => { if (request.method === 'tools/list') lists++; });
+  const { ctx, key, tools, agents: [a, b], install, read, set, webCall, check, name } = await allowlistFixture(t);
+  const exec = (tool, args, agent) => tools.defs.get('mcp_connector_' + tool).execute(args, { agent });
+  const target = { connectorId: JSON_CONNECTOR_ID, connectionKey: key };
+  const search = { connectionKey: key, query: 'probe_echo' };
+  const detail = { ...target, toolName: 'probe_echo' };
+  assert.equal((await install()).ok, true);
+  assert.equal((await set([a.id], (await read()).revision)).ok, true);
+  check(a.id);
+  assert.equal((await exec('tools_list', target, a)).detail.servers[0].tools[0].publicName, name);
+  assert.equal((await exec('tool_search', search, a)).detail.items[0].publicName, name);
+  assert.equal((await exec('tool_detail', detail, a)).detail.tool.inputSchema.type, 'object');
+  const before = lists;
+  for (const agent of [b, undefined]) {
+    const spoof = { fromTool: false, agent: a, workspaceId: 'workspace-1' };
+    assert.equal((await exec('status', spoof, agent)).detail.items.length, 0);
+    assert.equal((await exec('tools_list', { ...target, ...spoof }, agent)).ok, false);
+    assert.equal((await exec('tool_search', { ...search, ...spoof }, agent)).detail.items.length, 0);
+    assert.equal((await exec('tool_detail', { ...detail, ...spoof }, agent)).ok, false);
+  }
+  assert.equal(lists, before, 'no server request on unauthorized model discovery');
+  const rule = { connectorId: JSON_CONNECTOR_ID, scope: 'tool', serverName: 'reports', toolName: 'probe_echo', effect: 'deny' };
+  const policy = await webCall('applyPolicy', { ...rule, expectedRevision: 0 });
+  assert.equal(policy.ok, true, policy.message);
+  check();
+  assert.equal((await exec('tool_search', search, a)).detail.items.length, 0);
+  assert.equal((await exec('tool_detail', detail, a)).ok, false);
+  assert.equal((await exec('tools_list', target, a)).detail.servers[0].tools.length, 0);
+  assert.equal((await exec('policy', { action: 'list' }, b)).detail.rules.length, 0);
+  const scope = { key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'workspace-1' };
+  for (const [tool, args] of [
+    ['scope', { ...scope, action: 'preview' }],
+    ['policy', { ...rule, action: 'apply', effect: 'allow', expectedRevision: policy.detail.revision }],
+    ['policy', { action: 'rollback', rollbackRevision: 0, expectedRevision: policy.detail.revision }],
+    ['disconnect', { key }], ['reconfigure', { key, json: '{}' }], ['set_enabled', { key, enabled: true }],
+    ['get_editable_config', { key }], ['reconnect', { key }], ['rename', { key, name: 'changed' }],
+  ]) {
+    const result = await exec(tool, { ...args, fromTool: false }, b);
+    assert.equal(result.ok, false, tool);
+    assert.match(result.message, /连接器面板/);
+  }
+  assert.equal((await webCall('rollbackPolicy', { rollbackRevision: 0, expectedRevision: policy.detail.revision })).ok, true);
+  check(a.id);
+  const preview = await webCall('previewConnectionScope', scope);
+  const changed = await webCall('applyConnectionScope', { ...scope, expectedRevision: preview.detail.baseRevision });
+  assert.equal(changed.ok, true, changed.message);
+  check();
+  assert.equal((await exec('tool_detail', { ...detail, workspaceId: 'workspace-1' }, a)).ok, false);
+  const project = ctx.workspaceRegistry.list()[0];
+  project.sessionIds = [a.id];
+  ctx.workspaceRegistry.list = () => [project];
+  assert.equal((await exec('tool_detail', detail, a)).ok, true);
+  assert.equal((await exec('scope', { action: 'rollback', rollbackRevision: changed.detail.rollbackRevision,
+    expectedRevision: changed.detail.revision }, b)).ok, false);
+  assert.equal((await webCall('setEnabled', { key, enabled: false })).ok, true);
+  check();
+  assert.equal((await exec('tool_detail', detail, a)).ok, false);
+});
+
+test('session allowlist only accepts known exact IDs from an owner and serializes competing changes', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const { legacyConnection, read, set, check, query, webCall, record, install, key, mode } = await allowlistFixture(t);
+  assert.equal((await install()).ok, true);
+  const initial = await read();
+  assert.equal(initial.injectionMode, 'always');
+  assert.equal(initial.persistent, true);
+  assert.deepEqual(initial.sessionIds, []);
+  assert.equal((await set(['private-a'])).ok, false);
+  for (const ids of [null, ['private-a', 'unknown'], [12], [' private-a']]) {
+    assert.equal((await set(ids, initial.revision)).ok, false);
+  }
+  const [first, stale] = await Promise.all([
+    set(['private-a', 'private-a'], initial.revision), set(['private-b'], initial.revision),
+  ]);
+  assert.equal(first.ok, true, first.message);
+  assert.equal(stale.ok, false);
+  check('private-a');
+  const current = await read();
+  assert.deepEqual(current.sessionIds, ['private-a']);
+  assert.equal((await record()).injectionMode, mode);
+  assert.equal((await set(['private-a'], current.revision)).detail.unchanged, true);
+  const admitted = legacyConnection.admit;
+  legacyConnection.admit = () => ({ peer: { principal: { kind: 'guest' } } });
+  const rejected = await webCall('sessionAllowlist', { key, owner: true });
+  assert.equal(rejected.ok, false);
+  assert.doesNotMatch(JSON.stringify(rejected), /private-/);
+  assert.equal((await set(['private-b'], current.revision)).ok, false);
+  delete legacyConnection.admit;
+  assert.equal((await webCall('sessionAllowlist', { key, owner: true })).ok, false);
+  assert.equal((await set([], current.revision, 'always')).ok, false);
+  assert.equal((await webCall('restoreSnapshot', { snapshotId: first.detail.snapshotId })).ok, false);
+  legacyConnection.admit = admitted;
+  query.listSessions = () => { throw new Error('private-failure'); };
+  const failed = await set(['private-b'], current.revision);
+  assert.equal(failed.ok, false);
+  assert.doesNotMatch(JSON.stringify(failed), /private-failure/);
+  check('private-a');
+  assert.equal((await set([], current.revision)).ok, true, 'revocation works without a session list');
+  check();
+  assert.equal((await set([], (await read()).revision, 'session')).ok, true);
+  assert.equal((await record()).sessionAllowlist, undefined);
+  assert.equal((await webCall('setInjectionMode', { key, mode: 'always' })).ok, true);
+  check('private-a', 'private-b');
+});
+
+async function installReports(t, options) {
+  const host = await allowlistFixture(t, options);
+  const result = await host.install();
+  assert.equal(result.ok, true, result.message);
+  return host;
+}
+
+async function selectSession(host, ids = ['private-a']) {
+  const result = await host.set(ids, (await host.read()).revision);
+  assert.equal(result.ok, true, result.message);
+  host.check(...ids);
+  return result.detail.snapshotId;
+}
+
+async function previewRestrictedImport(host) {
+  const json = JSON.stringify({ mcpServers: {
+    reports: { url: 'https://reports.example.test/mcp', injectionMode: host.mode },
+  } });
+  const [{ id, token, overwriteToken }] = (await host.webCall('previewJsonImport', { json })).detail.entries;
+  return { json, selection: [{ id, token, overwriteToken }] };
+}
+
+test('session allowlist requires a verified owner to restrict or clear an existing connection on import', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const host = await installReports(t);
+  assert.equal((await host.install({ injectionMode: host.mode })).ok, false);
+  host.check('private-a', 'private-b');
+  const preview = await previewRestrictedImport(host);
+  await selectSession(host);
+  assert.equal((await host.webCall('enableJsonImport', preview)).ok, false, 'stale approval');
+  const replacement = await previewRestrictedImport(host);
+  const { admit } = host.legacyConnection;
+  delete host.legacyConnection.admit;
+  assert.equal((await host.webCall('enableJsonImport', { ...replacement, owner: true })).ok, false);
+  assert.equal((await host.webCall('disconnect', { key: host.key, owner: true })).ok, false);
+  host.check('private-a');
+  host.legacyConnection.admit = admit;
+  assert.deepEqual((await host.read()).sessionIds, ['private-a']);
+  assert.equal((await host.webCall('enableJsonImport', replacement)).ok, true);
+  host.check();
+});
+
+test('session allowlist blocks historical policy edits without persistence and keeps new memory-only connections usable', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await installReports(t);
+  const memory = () => allowlistFixture(t, { shared: first, persistSecrets: false });
+  const open = await memory();
+  const initial = await open.read();
+  assert.match(initial.readOnlyReason, /开启持久化/);
+  assert.equal((await open.set(['private-a'], initial.revision)).ok, false);
+  assert.equal((await open.webCall('enableJsonImport', await previewRestrictedImport(open))).ok, false);
+  open.check('private-a', 'private-b');
+  await open.dispose();
+  const snapshotId = await selectSession(first);
+  await first.dispose();
+  const restricted = await memory();
+  const { revision } = await restricted.read();
+  assert.equal((await restricted.set([], revision)).ok, false);
+  assert.equal((await restricted.set([], revision, 'always')).ok, false);
+  assert.equal((await restricted.webCall('restoreSnapshot', { snapshotId })).ok, false);
+  assert.equal((await restricted.webCall('disconnect', { key: restricted.key })).ok, false);
+  restricted.check('private-a');
+  await restricted.dispose();
+  (await memory()).check('private-a');
+  const fresh = await installReports(t, { persistSecrets: false });
+  assert.equal((await fresh.read()).readOnlyReason, null);
+  await selectSession(fresh);
+  assert.equal(await fresh.record(), undefined);
+});
+
+test('session allowlist filters model exports and protects whole snapshots including previous and mixed records', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const host = await installReports(t);
+  const { tools, agents, webCall, key } = host;
+  const call = (name, args, agent) => tools.defs.get('mcp_connector_' + name).execute(args, { agent });
+  const other = await call('import_json', { json: JSON.stringify({
+    mcpServers: { shared: { url: 'https://shared.example.test/mcp' } },
+  }) });
+  assert.equal(other.ok, true, other.message);
+  const previous = await selectSession(host);
+  const mixed = (await webCall('createSnapshot', { label: 'mixed' })).detail.id;
+  for (const agent of [agents[1], undefined]) {
+    const exported = await call('export_config', {}, agent);
+    assert.equal(exported.detail.connectionCount, 1);
+    assert.doesNotMatch(exported.detail.json, /reports|private-a/);
+    const result = await call('snapshot', { action: 'list' }, agent);
+    assert.ok(result.detail.items.some(item => item.id === other.detail.snapshotId));
+    assert.ok(!JSON.stringify(result).includes(key));
+    for (const snapshotId of [mixed, previous]) {
+      assert.equal((await call('snapshot', { action: 'preview', snapshotId }, agent)).ok, false);
+    }
+    assert.equal((await call('snapshot', { action: 'create' }, agent)).ok, false);
+  }
+  const visible = await call('export_config', {}, agents[0]);
+  assert.equal(visible.detail.connectionCount, 2);
+  assert.doesNotMatch(visible.detail.json, /private-a|sessionIds/);
+  assert.equal((await webCall('previewSnapshot', { snapshotId: mixed })).ok, true);
+});
+
+async function verifySharedRevocation(first, reopen) {
+  await selectSession(first);
+  const second = await reopen();
+  second.check('private-a');
+  const { revision } = await second.read();
+  await selectSession(first, []);
+  second.check();
+  assert.equal((await second.webCall('createSnapshot', { label: 'stale' })).ok, false);
+  assert.equal((await second.webCall('sessionAllowlist', { key: first.key })).ok, false);
+  assert.equal((await second.set(['private-a', 'private-b'], revision)).ok, false);
+  await second.dispose();
+  await first.dispose();
+  const cold = await reopen();
+  assert.deepEqual((await cold.read()).sessionIds, []);
+  cold.check();
+}
+
+test('session allowlist invalidates stale dispatch, snapshot writes and edits across shared tables', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await installReports(t);
+  await verifySharedRevocation(first, () => allowlistFixture(t, { shared: first }));
+});
+
+const storageAnchor = process.env.DSH_HOST_INTEGRATION_ANCHOR;
+async function realStorageFixture(t) {
+  const require = createRequire(storageAnchor);
+  const load = name => import(pathToFileURL(require.resolve('@deepseek-ai/' + name)).href);
+  const { JsonStorageBackend } = await load('dsh-storage-json');
+  const { DomainFacility } = await load('dsh-storage-domain');
+  const { defineConnectorDomain } = await import('../lib/stores.js');
+  const root = await mkdtemp(join(tmpdir(), 'dsh-session-policy-'));
+  const hosts = [];
+  t.after(async () => {
+    for (const host of hosts) await host.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  const open = async (install = false) => {
+    const backend = new JsonStorageBackend(root);
+    const facility = new DomainFacility({ emit() {}, logger: console, storage: { backend: { get: () => backend } } },
+      { backend: 'json', routes: {} });
+    const shared = await facility.open(defineConnectorDomain());
+    const host = await (install ? installReports : allowlistFixture)(t, { shared, storage: shared });
+    hosts.push(host);
+    return host;
+  };
+  return { open, file: join(root, 'mcp_connector.json') };
+}
+
+test('session allowlist serializes concurrent JSON publishers and refuses stale tool cache writes', async t => {
+  const { protectSessionStorage } = await import('../lib/session-storage.js');
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-policy-writes-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'mcp_connector.json');
+  const row = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist',
+    sessionAllowlist: { sessionIds: ['A'] } };
+  const read = async () => JSON.parse(await readFile(path, 'utf8'));
+  await writeFile(path, JSON.stringify({ unit: { name: 'mcp_connector', version: 1 },
+    tables: { connections: { reports: row }, tool_catalog: {} } }));
+  async function instance() {
+    const doc = await read();
+    const tables = new Map(Object.entries(doc.tables).map(([name, table]) => [name, {
+      entries: () => Object.entries(table),
+      async put(key, value) {
+        table[key] = value;
+        // As in SingleJsonUnit, publication replaces the entire cached domain.
+        await new Promise(resolve => setTimeout(resolve, 20));
+        await writeFile(path, JSON.stringify(doc));
+      },
+    }]));
+    return protectSessionStorage({ tables, unit: { path } }, message => message);
+  }
+  const hosts = await Promise.all([instance(), instance(), instance()]);
+  const results = await Promise.allSettled(hosts.slice(0, 2).map((host, index) =>
+    host.tables.get('connections').put('reports', { ...row, sessionAllowlist: { sessionIds: [String(index)] } })));
+  const winner = results.findIndex(result => result.status === 'fulfilled');
+  assert.notEqual(winner, -1);
+  assert.equal(results[1 - winner].status, 'rejected');
+  await assert.rejects(hosts[2].tables.get('tool_catalog').put('reports', {}), /重新加载/);
+  const saved = await read();
+  assert.deepEqual(saved.tables.connections.reports.sessionAllowlist.sessionIds, [String(winner)]);
+  assert.deepEqual(saved.tables.tool_catalog, {});
+  assert.equal(hosts[2].blocked()[0].serverName, 'reports');
+  await writeFile(path, '{');
+  assert.equal(hosts[winner].blocked(), null, 'unreadable durable state must deny');
+});
+
+test('session allowlist survives stale whole-domain writes in independent installed DSH JSON facilities', {
+  skip: !storageAnchor,
+}, async t => {
+  mockDiscoveryFetch(t, () => {});
+  const { open } = await realStorageFixture(t);
+  await verifySharedRevocation(await open(true), open);
+});
+
+test('session allowlist isolates bad snapshots and connection rows at installed DSH domain open', {
+  skip: !storageAnchor,
+}, async t => {
+  mockDiscoveryFetch(t, () => {});
+  const { open, file } = await realStorageFixture(t);
+  const first = await open(true);
+  await selectSession(first);
+  const snapshotId = (await first.webCall('createSnapshot')).detail.id;
+  await first.dispose();
+  const doc = JSON.parse(await readFile(file, 'utf8'));
+  doc.tables.snapshots[snapshotId].records[0].sessionAllowlist.sessionIds = [null];
+  await writeFile(file, JSON.stringify(doc));
+  const second = await open();
+  second.check('private-a');
+  assert.equal((await second.webCall('previewSnapshot', { snapshotId })).ok, false);
+  await second.dispose();
+  const bad = doc.tables.connections[first.key];
+  doc.tables.connections.healthy = { ...bad, key: 'healthy', serverName: 'healthy' };
+  bad.sessionAllowlist = { sessionIds: [null] };
+  await writeFile(file, JSON.stringify(doc));
+  const third = await open();
+  third.check();
+  const status = await third.webCall('status');
+  assert.deepEqual(status.detail.items.map(item => item.key), ['healthy']);
+  assert.equal((await third.webCall('createSnapshot')).ok, true);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(saved.tables.connections[first.key].sessionAllowlist.sessionIds, [null]);
+  assert.ok(saved.tables.snapshots[snapshotId]);
+});
+
+test('session allowlist survives restart, redacted overwrite revokes access, protected snapshot restores it', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await allowlistFixture(t);
+  assert.equal((await first.install()).ok, true);
+  const saved = await first.set(['private-a'], (await first.read()).revision);
+  assert.equal(saved.ok, true, saved.message);
+  first.check('private-a');
+  await first.dispose();
+  const { webCall, tools, install, tables, check, key, name, agents, read, mode } = await allowlistFixture(t, { shared: first });
+  check('private-a');
+  assert.deepEqual((await read()).sessionIds, ['private-a']);
+  const session = tools.defs.get('mcp_connector_session_tools');
+  for (const action of ['preview-activate', 'activate']) {
+    const rejected = await session.execute({ action, connectionKey: key, publicNames: [name], confirmed: true, expectedRevision: 0 }, { agent: agents[1] });
+    assert.equal(rejected.ok, false);
+  }
+  const snapshot = tools.defs.get('mcp_connector_snapshot');
+  assert.equal((await snapshot.execute({ action: 'restore', snapshotId: saved.detail.snapshotId })).ok, false);
+  assert.equal((await install({ injectionMode: 'always' })).ok, false, 'model cannot overwrite a restricted connection');
+  const replacement = { json: JSON.stringify({ mcpServers: {
+    reports: { url: 'https://reports.example.test/new', injectionMode: 'always' },
+  } }) };
+  const [row] = (await webCall('previewJsonImport', replacement)).detail.entries;
+  const replaced = await webCall('enableJsonImport', {
+    ...replacement, selection: [{ id: row.id, token: row.token, overwriteToken: row.overwriteToken }],
+  });
+  assert.equal(replaced.ok, true, replaced.message);
+  assert.deepEqual((await read()).sessionIds, ['private-a']);
+  check('private-a');
+  const exported = await webCall('exportConfig');
+  const json = exported.detail.json;
+  assert.equal(JSON.parse(json).connections[0].injectionMode, mode);
+  const preview = await webCall('previewJsonImport', { json });
+  const { id, token, overwriteToken, sessionNotice } = preview.detail.entries[0];
+  assert.match(sessionNotice, /重新选择会话/);
+  const imported = await webCall('enableJsonImport', { json, selection: [{ id, token, overwriteToken }] });
+  assert.equal(imported.ok, true, imported.message);
+  assert.match(imported.message, /重新选择会话/);
+  assert.deepEqual((await read()).sessionIds, []);
+  assert.equal((await read()).injectionMode, mode);
+  check();
+  const snapshotId = imported.detail.snapshotId;
+  const snapshots = tables.get('snapshots');
+  const stored = await snapshots.get(snapshotId);
+  assert.deepEqual(stored.records[0].sessionAllowlist.sessionIds, ['private-a']);
+  const summary = await webCall('previewSnapshot', { snapshotId });
+  const status = await webCall('status');
+  const modelRestore = await snapshot.execute({ action: 'restore', snapshotId });
+  assert.equal(modelRestore.ok, false);
+  const restored = await webCall('restoreSnapshot', { snapshotId });
+  assert.equal(restored.ok, true, restored.message);
+  assert.doesNotMatch(JSON.stringify({ exported, preview, imported, summary, status, restored, modelRestore }), /private-[ab]|sessionIds/);
+  check('private-a');
+  for (const invalid of [{ injectionMode: 'future' }, { sessionAllowlist: { sessionIds: [null] } }]) {
+    await snapshots.put(snapshotId, { ...stored, records: [{ ...stored.records[0], ...invalid }] });
+    assert.equal((await webCall('restoreSnapshot', { snapshotId })).ok, false);
+    check('private-a');
+  }
+});
+
+test('session allowlist keeps the last policy after a failed write and suppresses new registrations before commit', async t => {
+  mockDiscoveryFetch(t, () => {});
+  let seen;
+  const host = await allowlistFixture(t, { loaderHooks: {
+    onCreate() { host.check(); seen = true; },
+  } });
+  const imported = await host.install({ injectionMode: host.mode, sessionAllowlist: { sessionIds: ['private-a'] } });
+  assert.equal(imported.ok, true, imported.message);
+  assert.ok(seen);
+  assert.deepEqual((await host.read()).sessionIds, []);
+  host.check();
+  const before = await host.read();
+  const snapshots = host.tables.get('snapshots');
+  const count = [...snapshots.entries()].length;
+  t.mock.method(host.tables.get('connections'), 'put', async () => { throw new Error('write failed'); });
+  assert.equal((await host.set(['private-a'], before.revision)).ok, false);
+  assert.deepEqual(await host.read(), before);
+  assert.equal([...snapshots.entries()].length, count);
+  host.check();
+});
+
+test('session allowlist denies stale Host registrations when a stored policy or table cannot be read', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await allowlistFixture(t);
+  assert.equal((await first.install()).ok, true);
+  const row = await first.record();
+  const table = first.tables.get('connections');
+  await first.dispose();
+  for (const policy of [
+    { injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['private-a', 1] } },
+    { injectionMode: 'future' },
+  ]) {
+    await table.put(row.key, { ...row, ...policy });
+    const host = await allowlistFixture(t, { shared: first });
+    host.check();
+    assert.equal(host.loader.entries.has('mcp-json-reports'), false);
+    await host.dispose();
+  }
+  t.mock.method(table, 'entries', () => { throw new Error('unavailable'); });
+  const failed = await allowlistFixture(t, { shared: first });
+  failed.check();
+  assert.equal(failed.loader.entries.size, 0);
+});
+
 test('Web JSON import reviews and enables only selected entries, while keeping the Agent result contract', async (t) => {
   const host = makePluginContext({ withWeb: true });
   const { apply } = await import('../lib/index.js');
@@ -3999,4 +4491,26 @@ test('HTTP market card binds both credentials, validates before request, and red
     assert.equal(records[0].headers['X-Client-Secret'], 'synthetic-secret');
     assert.doesNotMatch(JSON.stringify({ result, catalog, status, logs: host.logs, backup: exportRedactedConnections(records) }), /synthetic-(id|secret)/);
   } finally { for (const dispose of host.disposers.reverse()) await dispose(); }
+});
+
+test('session allowlist covers a late registration until its queued rollback completes', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const hold = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(hold));
+  let resume;
+  const delayed = new Promise(resolve => { resume = resolve; });
+  const host = await allowlistFixture(t, { startupTimeoutMs: 1000, loaderHooks: {
+    async onCreate() { await delayed; },
+  } });
+  const result = await host.install({ injectionMode: host.mode });
+  assert.equal(result.ok, false);
+  assert.equal(await host.record(), undefined);
+  host.check();
+  let removed = false;
+  t.mock.method(host.loader, 'remove', async () => {
+    host.check();
+    removed = true;
+  });
+  resume();
+  await waitFor(() => removed);
 });

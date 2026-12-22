@@ -4,6 +4,7 @@ import {
   createSessionToolInjectionController,
   normalizeInjectionMode,
 } from '../lib/session-injection.js';
+import { isSessionAllowed } from '../lib/session-allowlist.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -53,7 +54,107 @@ function sessionHost(initialNames) {
 test('injectionMode 旧连接默认 always，未知值拒绝', () => {
   assert.equal(normalizeInjectionMode(), 'always');
   assert.equal(normalizeInjectionMode('session'), 'session');
-  assert.throws(() => normalizeInjectionMode('keyword'), /不支持/);
+  assert.equal(normalizeInjectionMode('session-allowlist'), 'session-allowlist');
+  for (const mode of ['keyword', null, '', false]) assert.throws(() => normalizeInjectionMode(mode), /不支持/);
+});
+
+test('allowlist matches only an exact Host identity, including on cold resume', () => {
+  const record = { injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['A'] } };
+  const header = { id: 'A', title: 'same name', cwd: '/project', pinned: true };
+  const existing = { id: 'A', session: { id: 'A', header } };
+  assert.equal(isSessionAllowed(record, existing), true);
+  assert.equal(isSessionAllowed(record, structuredClone(existing)), true);
+  for (const agent of [
+    undefined, {}, { session: { id: 'A' } }, { id: 'a' }, { id: 'A ' }, { id: ['A'] },
+    { id: 'A', session: { id: 'B' } }, { id: 'A', session: { id: 'A', header: { id: 'B' } } },
+    { get id() { throw new Error('no identity'); } },
+    ...['ordinary', 'side', 'fork', 'subagent'].map(id => ({
+      id, session: { id, header: { ...header, id, origin: id, parentSession: 'A', isSeeded: true } },
+    })),
+  ]) assert.equal(isSessionAllowed(record, agent), false);
+  for (const sessionIds of [undefined, null, [], 'A', [42, 'A'], ['', 'A'], ['A ', 'A'], ['A', ,]]) {
+    assert.equal(isSessionAllowed({ ...record, sessionAllowlist: { sessionIds } }, existing), false);
+  }
+  for (const injectionMode of ['always', 'session', undefined, 'future', null]) {
+    assert.equal(isSessionAllowed({ ...record, injectionMode }, existing), false);
+  }
+});
+
+test('allowlist masks new tools synchronously, never uses TTL and revokes live Agents', () => {
+  const read = 'mcp__reports__read', write = 'mcp__reports__write';
+  const host = sessionHost([read]);
+  const a = host.makeAgent('A'), b = host.makeAgent('B');
+  const record = { key: 'reports', name: 'Reports', serverName: 'reports',
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['A'] } };
+  let time = 1_000, visible = true, permitted = true;
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [record], now: () => time,
+    isRecordVisible: () => visible, isToolAllowed: () => permitted,
+  });
+  const guard = [...host.guards][0];
+  assert.match(guard({ name: read, agent: a }), /仅限指定会话/);
+  controller.mountAgents(host.agentCtx);
+  assert.deepEqual([...host.denied(a)], []);
+  assert.deepEqual([...host.denied(b)], [read]);
+  assert.match(guard({ name: read }), /仅限指定会话/);
+  assert.match(guard({ name: read, agent: b }), /仅限指定会话/);
+  time += 100 * 24 * 60 * 60_000;
+  host.setNames([read, write]);
+  assert.deepEqual([...host.denied(b)], [read, write]);
+  assert.deepEqual([...host.denied(a)], []);
+  assert.equal(guard({ name: write, agent: a }), undefined);
+  assert.equal(controller.status(a).activeCount, 0);
+  const forged = { connectionKey: record.key, publicNames: [read], sessionId: 'A', confirmed: true, expectedRevision: 0 };
+  assert.throws(() => controller.previewActivation(b, forged), /未设为/);
+  assert.throws(() => controller.activate(b, forged), /未设为/);
+  visible = false;
+  assert.match(guard({ name: read, agent: a }), /工作区/);
+  visible = true;
+  permitted = false;
+  assert.match(guard({ name: read, agent: a }), /治理/);
+  permitted = true;
+  record.sessionAllowlist.sessionIds = ['B'];
+  assert.match(guard({ name: read, agent: a }), /仅限指定会话/, 'stale schema cannot authorize dispatch');
+  controller.refresh();
+  assert.deepEqual([...host.denied(a)], [read, write]);
+  assert.deepEqual([...host.denied(b)], []);
+  record.enabled = false;
+  controller.refresh();
+  assert.deepEqual([...host.denied(b)], [read, write]);
+  assert.ok(guard({ name: read, agent: b }));
+  controller.dispose();
+});
+
+test('corrupt or unreadable policies and ambiguous server prefixes fail closed', () => {
+  const name = 'mcp__reports__region__read';
+  const host = sessionHost([name]);
+  const agent = host.makeAgent('A');
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist' };
+  let records = [record];
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords() { if (!records) throw new Error('storage unavailable'); return records; },
+  });
+  controller.mountAgents(host.agentCtx);
+  const guard = [...host.guards][0];
+  const denied = () => {
+    controller.refresh();
+    assert.deepEqual([...host.denied(agent)], [name]);
+    assert.ok(guard({ name, agent }));
+  };
+  denied();
+  record.sessionAllowlist = { sessionIds: ['A'] };
+  controller.refresh();
+  assert.equal(guard({ name, agent }), undefined);
+  assert.deepEqual([...host.denied(agent)], []);
+  records.push({ key: 'other', serverName: 'reports__region', injectionMode: 'always' });
+  denied();
+  records = [{ ...record, injectionMode: 'future' }];
+  denied();
+  records = [{ ...record, get sessionAllowlist() { throw new Error('unreadable'); } }];
+  denied();
+  records = null;
+  denied();
+  controller.dispose();
 });
 
 test('按会话连接默认隐藏，精确激活仅影响当前 Agent', () => {
