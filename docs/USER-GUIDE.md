@@ -66,7 +66,8 @@ dsh web
 
 - **市场**：浏览内置目录与远程 Registry 合并后的公开连接器，页签徽标显示当前卡片数。
 - **已安装**：查看已经保存到本机的连接，页签徽标显示连接数。
-- **搜索**：按名称、服务商、简介和标签查找。
+- **工具**：查看已启用连接中发现的工具、来源和参数。
+- **搜索**：在市场按名称、服务商、简介和标签查找。支持使用场景的卡片还可按问题关键词查找。
 - **添加连接**：导入 JSON、手动配置 HTTP/stdio，或从市场描述 URL 安装。
 - **更新插件**。标题旁显示当前运行的版本。Windows 和 macOS 桌面版在打开面板时自动检查，发现新版后点击“去插件页更新”，在宿主的插件详情页点击“更新到…”。如果未能跳转，从侧栏打开“插件” → “已安装” → `dsh-mcp-connector`。Web 版有兼容更新服务时，可在连接器面板内更新并查看进度。[插件更新说明](PLUGIN-UPDATE.md)
 - **刷新连接器目录**：重新拉取 Registry 卡片，并更新连接健康状态；该操作不会升级 MCP连接器插件本身。
@@ -75,8 +76,8 @@ dsh web
 
 默认选择“全部”，页面按以下顺序分章节展示：推荐、企业数据、金融投资、法律合规、开发工具、办公协作、调研分析、设计创意、效率工具、其他。
 
-- 推荐位固定为 6 张精选卡片；其他卡片仍会出现在各自业务分类中。
-- 每个章节先展示最多 4 张卡片；数量更多时可点击“查看全部”，再点击“收起”。
+- 卡片显示「查看 N 个使用场景」时，点击可筛选该连接器的问题。其他卡片仍可直接查看详情或按需连接。
+- 推荐区展示精选连接器。各业务分类先展示最多 4 张卡片，数量更多时可点击“查看全部”，再点击“收起”。
 - 点击某个分类标签后，只展示该分类的全部卡片。
 - 分类栏固定在页面 Header 内，滚动卡片时不会遮挡内容；切换到“已安装”后自动隐藏。
 - 远程目录不可用时，插件会继续使用上次缓存或随包内置目录，不影响已有连接。
@@ -115,6 +116,15 @@ OAuth 一键连接要求服务商支持标准 OAuth 2.1/PKCE 和公开元数据�
 当市场描述声明 `grantSharing: "issuer"` 时，同一账号下相同 issuer、scope 和客户端鉴权方式的卡片共享一组 Grant。首次授权仍只启用用户点击的卡片；之后连接同组卡片会直接复用现有授权，不再重复打开 OAuth 页面。升级时会验证并自动归并旧版本留下的同 issuer 多份 Grant；Desktop 与 `dsh web` 并发时，插件使用跨进程锁串行轮换，并从每 Grant 独立原子日志读取最新 Token，避免 DSH 整文件 storage 的旧进程快照覆盖新凭据。网络、OAuth 元数据发现或服务端 5xx 等暂时故障只进入“自动重试中”；确认 journal 中也没有更新 Token，且明确收到 Refresh Token/客户端失效错误时，才进入“需重新授权”。
 
 ## 5. 查看详情、Prompt 与工具
+
+**从使用场景继续原问题**
+
+1. 在「市场」搜索问题关键词，例如「工商变更」「认缴出资」或「拟建项目」。点击匹配卡片上的「查看 N 个使用场景」，也可从「已安装」中对应连接器的使用场景入口进入。
+2. 市场卡片列出该连接器的全部场景。「已安装」按当前工作区和具体服务显示场景。例如企业工商的历史服务只列出历史查询。输入关键词筛选，选题进入详情，也可在详情中切换使用场景。查看所需输入、工具来源和核验要点，确认权限及费用。需要连接时，完成连接后再回到所选场景。
+3. 填写企业名称或其他参数。要接着原问题查询，请手动附上允许共享的原问题和必要材料。插件不会自动读取之前的对话。
+4. 核对预览中的主体、时间范围和待查字段，再带入会话草稿。预览和带入草稿都不会自动发送或调用工具。自行发送后按宿主提示审批，对照[案例与核验要点](tutorials/QCC-SCENARIOS.md)检查真实返回。
+
+「本机连接统计」分别累计「从市场卡片进入」「从已安装进入」「选择场景」「预览」「工具说明点击」五项操作的次数。这些计数保存在本机，不包含企业名、搜索词或原问题，不能据此推算用户人数或成功查询次数。企查查工具说明链接只用固定来源和场景编号等参数标记入口。
 
 点击卡片或“详情”可打开连接器详情：
 
@@ -205,7 +215,7 @@ stdio 进程由 `@deepseek-ai/dsh-mcp-client` 管理，插件透传 `command`、
 - 查看连接状态和 Server 数量；
 - 编辑自定义或 JSON 导入连接的标准化 JSON，并保存后重新连接；
 - 修改自定义或 JSON 导入连接的显示名，无需先停用连接；
-- 选择“始终注入”或“按会话启用（实验）”；
+- 选择“始终注入”、“按会话启用（实验）”或“指定会话可用”；
 - 启用或停用连接；
 - 重新授权 OAuth，或重新录入 Token/API Key；
 - 执行健康检查；
@@ -251,7 +261,31 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 
 在对话中，`mcp_connector_session_tools` 先用 `status` 读取当前工作区的会话连接目录（`connectionKey`），再用 `search`（可只给 `connectionKey`）定位精确 `publicName`，然后使用 `preview-activate` 获取 revision；只有用户明确指定后才可 `activate`。默认 TTL 为 30 分钟，可设为 1–30 分钟；激活从下一次模型推理边界生效。会话结束、过期、插件重启或 DSH 重启后均回到休眠状态。
 
+只给 `connectionKey` 浏览时，可用 `limit` 和从 0 开始的 `offset` 分页；结果提供 `total` 和 `nextOffset`，后者为 `null` 时没有下一页。缓存可能变化，翻页不是快照。关键词搜索不使用此分页方式。系统提示只含固定发现引导，不含动态连接目录；`status` 按请求返回当前工作区目录，`search` 的结果、统计和会话摘要也受同一工作区范围限制。不可见和不存在的连接 key 返回相同错误。
+
 会话激活不能覆盖 project/global 范围、Connection/Server/Tool `deny`、连接停用或 Host 审批。插件不会保存会话正文、触发词或工具参数，当前版本也不根据关键词自动激活。完整流程与排障见[按会话启用说明](SESSION-TOOL-INJECTION.md)。
+
+#### 让固定会话长期使用一条连接
+
+1. 在 DSH 主界面打开目标会话，进入 **MCP连接器 → 已安装**，将这条连接的工具注入模式改为 **指定会话可用**。
+2. 点击 **添加当前会话**，或搜索会话标题、短标识后勾选多条。同名时查看更新时间和短标识。Host 无法确定当前会话时，按钮不可用。
+3. 点击 **预览授权变化**，核对新增、移除项，再 **确认保存**。若提示配置已变更，请重新打开并核对。保存到本机的连接在重启后继续生效，无需激活。
+4. 再次进入 **管理会话**，用 **仅看已选** 查找已授权会话。取消勾选并保存即可撤权。**清空名单会阻止所有会话使用这条连接**。改为“始终注入”或“按会话启用”会清除名单，并按新模式开放使用或临时激活。
+
+只有精确的会话 ID 能匹配。改名不影响授权，同一工作区、同名会话、分叉、侧边会话和子代理均不自动获得权限。工作区、治理、停用和 Host 审批继续生效。若找不到某条会话，请在已登录的 Host 所有者界面重新打开选择器。无法核实会话清单时可以移除旧项，不能据此新增权限。
+
+从脱敏配置导入后要重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的权限。[了解备份和恢复](CONFIG-BACKUP.md)
+
+#### Keep a connection available in selected sessions
+
+1. Open the target conversation in DSH. Under **MCP Connector → Installed**, change the connection to **Selected sessions only**.
+2. Use **Add current session** or search by title or short ID and select multiple sessions. For identical titles, check the update time and short ID. If DSH cannot identify a single current session, select one from the list.
+3. Choose **Review access changes**, check the additions and removals, then **Save changes**. If the configuration changed, reopen and review the selection. A locally persisted connection keeps this list across restarts without a timer or activation.
+4. Open **Manage sessions** and use **Selected only** to review grants. Uncheck a session and save to revoke access. **An empty list blocks all sessions.** Switching to another mode clears the list and allows default access or temporary activation according to that mode.
+
+The Host matches exact session IDs. Renaming a session preserves access. Other sessions in the same workspace, forks, side sessions and subagents require their own selection. Workspace restrictions, governance, disabled connections and Host approval still apply. Use an authenticated Host owner account to manage access. If the session list is unavailable, remove existing entries or reopen the picker after the Host recovers.
+
+Select sessions again after importing a redacted configuration. A local snapshot restores the original list and can grant access again. [Backup and restore](CONFIG-BACKUP.md)
 
 ### 7.4 project/global 连接范围
 
@@ -291,7 +325,7 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 | 能力 | 当前支持 | 说明 |
 |---|---|---|
 | DSH 宿主 | Desktop / `web` profile | Node.js 20+；连接保存于当前 profile |
-| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client` `^0.1.1-rc.2` | 负责连接生命周期、stdio 进程和工具注册 |
+| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。在 0.3 系列中，支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio | 厂商 `type: "sse"` 配置直接导入，由插件自动适配宿主 |
 | 鉴权 | 无鉴权、Bearer、API Key、OAuth 2.0 PKCE | OAuth 支持动态客户端注册和 Grant 共享 |
 | 配置交换 | JSON 导入、脱敏导出、本机快照 | 占位符需重填；恢复原子执行；OAuth 撤销后需重新授权 |
@@ -341,6 +375,12 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 ### Token/API Key 一直验证失败
 
 核对凭据是否过期、是否具备目标 MCP Server 权限、Header 类型是否正确，以及服务商是否要求单独开通或付费。失败的候选凭据不会覆盖本机原有可用配置。
+
+### 工具调用报 `APPROVAL_REJECTED`，但没有看到审批卡片
+
+先检查当前 DSH 会话的审批策略。在 DSH `0.2.2-rc.5` 中，`never` 会自动拒绝需要审批的调用。此时没有审批卡片，工具也没有执行，但宿主仍会提示 `the user rejected tool`。在 `ask` 下点击「拒绝」也会得到同一错误。
+
+需要逐次审批时，请在有人值守的 DSH 会话中使用 `ask`，重新发起调用，在卡片上核对操作和参数后选择「允许一次」或「拒绝」。如果看到的是 `APPROVAL_UNAVAILABLE`，请检查当前会话是否有可接收审批请求的客户端或通道。
 
 ### stdio 启动失败
 

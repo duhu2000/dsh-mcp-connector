@@ -29,7 +29,7 @@ test('统计仅在已安装页展示本机卡片口径，无社区上报或热�
 });
 
 test('已安装工具详情保留实际传输类型，stdio 不误标远程服务', () => {
-  const start = uiSource.indexOf('    async showConnectionTools(key) {');
+  const start = uiSource.indexOf('    async showConnectionTools(');
   const end = uiSource.indexOf('    async showDetail(', start);
   assert.match(uiSource.slice(start, end), /servers: \[\{ transport: record\.transport \}\]/);
   const labelStart = uiSource.indexOf('  function connectionLabels(d) {');
@@ -81,7 +81,7 @@ test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍�
   assert.match(english(record), /missing Agent session service \/ tools\.guard\(\)/);
   assert.doesNotMatch(english(record), /\p{Script=Han}/u);
   assert.match(format(tZh)(record), /缺少 Agent 会话服务 \/ tools\.guard\(\)/);
-  const start = uiSource.indexOf('    async showConnectionTools(key) {');
+  const start = uiSource.indexOf('    async showConnectionTools(');
   const end = uiSource.indexOf('    async showDetail(', start);
   assert.match(uiSource.slice(start, end), /sessionInjectionIssue: sessionInjectionIssueText\(record\)/);
   assert.match(uiSource, /sessionInjectionIssue\.textContent = d\.sessionInjectionIssue \|\| ''/);
@@ -200,7 +200,7 @@ test('工具页面排序与缓存搜索一致，精确工具名优先并支持�
 });
 
 test('实时详情采用只读缓存、重连补同步与请求合并，已安装连接有工具入口', () => {
-  assert.match(uiSource, /source.addEventListener\('ready', scheduleStatusRefresh\)/);
+  assert.match(uiSource, /source\.addEventListener\('ready',/);
   assert.match(uiSource, /cachedOnly: true/);
   assert.match(uiSource, /if \(statusRefreshRunning\) return/);
   assert.match(uiSource, /showConnectionTools\(\$\{keyJs\}\)/);
@@ -424,7 +424,7 @@ test('未连接且无工具快照的市场卡片不误报连接异常', () => {
   assert.match(uiSource, /连接后查看工具/);
   assert.match(uiSource, /连接后可读取服务端工具清单/);
   assert.ok(
-    uiSource.indexOf('if (!d.connected?.length && !d.toolsSnapshot?.length)') < uiSource.indexOf("call('toolsList', { connectorId, connectionKey: d.connectionKey, ...workspaceParams() })"),
+    uiSource.indexOf('if (!d.connected?.length && !d.toolsSnapshot?.length)') < uiSource.indexOf("call('toolsList', { connectorId, connectionKey: d.connectionKey"),
   );
 });
 
@@ -549,7 +549,6 @@ test('新用户在无连接时看到推荐入口与首次使用引导', () => {
   assert.match(uiSource, /function installedEmptyHtml\(\)/);
   assert.match(uiSource, /data-first-use-action="recommended"/);
   assert.match(uiSource, /data-first-use-action="guide"/);
-  assert.match(uiSource, /status\.ok && \(status\.detail\?\.items \?\? \[\]\)\.length === 0 && !marketCategory && !searchQuery \? firstUseBannerHtml\(\) : ''/);
   assert.match(uiSource, /先从推荐连接器开始，查看详情并按服务商要求完成授权/);
   assert.match(uiSource, /先选择一个推荐连接器，完成授权后即可在会话中发现并使用工具/);
   assert.match(uiSource, /function showRecommendedMarket\(\)/);

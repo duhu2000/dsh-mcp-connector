@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerTools, toLossless } from '../lib/tools.js';
+import { createSmartManagementTools, registerTools, toLossless } from '../lib/tools.js';
 
 function captureTools(api = {}, options = {}) {
   const tools = new Map();
@@ -172,10 +172,11 @@ test('健康检查精确定位参数原样传给后端（#218）', async () => {
   const tool = tools.get('mcp_connector_health_check');
   assert.equal(tool.parameters.properties.connectionKey.type, 'string');
   assert.equal(tool.parameters.properties.workspaceId.type, 'string');
-  await tool.execute({ connectorId: '__custom__', workspaceId: 'ws', connectionKey: 'custom-a' });
-  assert.deepEqual(calls[0], ['__custom__', 'ws', 'custom-a']);
+  const agent = { id: 'real' };
+  await tool.execute({ connectorId: '__custom__', workspaceId: 'ws', connectionKey: 'custom-a' }, { agent });
+  assert.deepEqual(calls[0], ['__custom__', 'ws', 'custom-a', { fromTool: true, agent }]);
   await tool.execute({});
-  assert.deepEqual(calls[1], [undefined, undefined, undefined]);
+  assert.deepEqual(calls[1], [undefined, undefined, undefined, { fromTool: true, agent: undefined }]);
   dispose();
 });
 
@@ -476,4 +477,70 @@ test('tool_search 与 session_tools 把 connectionKey 作为稳定选择器（qu
   assert.match(rejected.message, /connectionKey/);
   assert.equal(calls.length, 1);
   compact.dispose();
+});
+
+test('key-only 分页参数贯通 session、tool_search 和精简入口并渲染续页', async () => {
+  const calls = [];
+  const all = Array.from({ length: 73 }, (_, i) => ({
+    connectionKey: 'crm', connectorId: 'demo', serverName: 'crm', name: `tool${i}`,
+  }));
+  const page = (args) => {
+    calls.push(args);
+    const offset = args.offset ?? 0;
+    const items = all.slice(offset, offset + (args.limit ?? 20));
+    const nextOffset = offset + items.length < all.length ? offset + items.length : null;
+    return { ok: true, message: 'found', detail: { items, total: all.length, offset, nextOffset } };
+  };
+  const full = captureTools({ sessionTools: async (args) => page(args), toolSearch: async (args) => page(args) });
+  const compact = captureTools({ toolSearch: async (args) => page(args) }, { compact: true });
+  for (const [tool, action] of [
+    [full.tools.get('mcp_connector_session_tools'), 'search'],
+    [full.tools.get('mcp_connector_tool_search'), undefined],
+    [compact.tools.get('mcp_connector_discover'), 'search'],
+  ]) {
+    assert.equal(tool.parameters.properties.offset.type, 'integer');
+    assert.match(tool.parameters.properties.offset.description, /无关键词.*connectionKey/);
+    const names = [];
+    for (const offset of [0, 50]) {
+      const args = { ...(action ? { action } : {}), connectionKey: 'crm', limit: 50, offset };
+      const result = await tool.execute(args, {});
+      names.push(...result.detail.items.map((item) => item.name));
+      const text = tool.output.render(args, result)[0].text;
+      assert.match(text, offset === 0 ? /range=1-50, total=73, nextOffset=50/ : /range=51-73, total=73/);
+      if (offset === 0) assert.match(text, /保持其他搜索参数不变，下次请求设置 offset=50/);
+      else assert.doesNotMatch(text, /nextOffset|继续浏览/);
+      assert.equal(calls.at(-1).offset, offset);
+    }
+    assert.equal(names.length, 73);
+    assert.equal(new Set(names).size, 73);
+    for (const offset of [-1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1, '1']) {
+      const count = calls.length;
+      assert.equal((await tool.execute({ ...(action ? { action } : {}), connectionKey: 'crm', offset }, {})).ok, false);
+      assert.equal(calls.length, count);
+    }
+    for (const args of [{ connectionKey: 'crm', query: 'customer', offset: 0 }, { query: 'customer', offset: 0 }]) {
+      const count = calls.length;
+      const result = await tool.execute({ ...(action ? { action } : {}), ...args }, {});
+      assert.equal(result.ok, false);
+      assert.equal(calls.length, count);
+    }
+  }
+  assert.equal((await full.tools.get('mcp_connector_session_tools').execute({ action: 'status', offset: 0 }, {})).ok, false);
+  assert.equal((await compact.tools.get('mcp_connector_discover').execute({ action: 'status', offset: 0 })).ok, false);
+});
+
+test('智能管理层的 session 入口保留分页 schema、透传与渲染', async () => {
+  const agent = {};
+  let received;
+  const { tools } = captureTools({ sessionTools: async (args) => {
+    received = args;
+    return { ok: true, message: 'found', detail: { items: [], total: 60, offset: 50, nextOffset: null } };
+  } });
+  const legacySessionTool = tools.get('mcp_connector_session_tools');
+  const smart = createSmartManagementTools({ agent, legacySessionTool, assertReady() {}, status: () => ({}), refresh() {} })[1];
+  const args = { action: 'search', connectionKey: 'crm', offset: 50, limit: 50 };
+  const result = await smart.execute(args, { agent });
+  assert.equal(smart.parameters.properties.offset.type, 'integer');
+  assert.equal(received, args);
+  assert.match(smart.output.render(args, result)[0].text, /total=60/);
 });

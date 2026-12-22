@@ -29,14 +29,45 @@ Bearer/API Key 型连接器可在卡片上点「配置」，一次填写凭据�
 
 ## 4. DSH 外部插件市场验收
 
-`dsh-mcp-connector` 在 `awesome-dsh-plugin` 的注册 PR 为 [#2633](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/2633)。仓库每小时自动执行 `.github/workflows/market-registration.yml`：
+`dsh-mcp-connector` 在 `awesome-dsh-plugin` 的注册 PR 为 [#2633](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/2633)。仓库计划每小时执行一次 `.github/workflows/market-registration.yml`，检查以下状态。
 
 1. PR 未合并时记录为 `awaiting-merge`，不误报构建失败；
 2. PR 合并后检查上游 `data/plugins/duhu2000__dsh-mcp-connector.yml` 已进入 `main`；
 3. 继续检查 DSH Market 实际使用的 `https://awesome-dsh-plugin.com/plugins.json`；
 4. YAML 与线上目录均生效后状态为 `accepted`，否则在合并后明确报告目录同步未完成。
 
-本地可运行 `npm run market:check`查看状态；CI 使用 `--strict-after-merge` 让“已合并但尚未可搜索”成为可见的验收信号。此检查仅需 GitHub Actions 默认的只读 `GITHUB_TOKEN`，不需要新增长期密钥。
+本地运行 `npm run market:check` 可核对注册状态。目录中存在条目时，宿主兼容性筛选仍可能隐藏它。原有关键词排名检查单独衡量相关度。
+
+### 宿主监测和提醒
+
+[DSH host and market monitoring](https://github.com/duhu2000/dsh-mcp-connector/actions/workflows/dsh-monitor.yml) 计划在每小时第 37 分钟执行。相关代码进入 main、Release 结束或在 main 上手动运行也会检查。GitHub 可能延迟或漏发定时事件。在 Actions 页面按 `schedule` 过滤才能核对实际定时触发记录。
+
+主分支 CI 和指定的目录、排名、注册及统计工作流结束后，分别判断宿主和市场是否需要补查。所有入口共用串行队列。
+
+- 每次原生定时运行检查 DSH 的 `latest`、`next`、`alpha` 渠道和新发布的宿主版本。即使 DSH 渠道只在已测试版本之间切换，也会提醒。常规补跑在最近一次有效宿主检查满 1 小时后执行。
+- 距离上次完整市场观测满 6 小时，或这次首次发现通道或待测版本有变化时，在测试矩阵中的每版宿主上检查全球及中国区的默认搜索。新增宿主时保留原有检查时间和待核对项，并补查市场。相同的待核对版本不会反复触发额外搜索。
+- 相关代码推送、Release 结束和手动运行保留完整检查。市场收录验收与 Registry 统计同步仍按原计划运行。
+- 工作流使用本仓库 main 上同一工作流的运行产物 `dsh-monitor-state-v2` 保存两个有效时间和待核对项。没有可信记录时执行完整检查。跳过、超时、取数失败或排名无法确认时不刷新对应时间，检查未完成的项目等下次唤醒重试。确认隐藏、排名下降或目录版本落后属于有效观测，仍会报告异常。
+
+机器人分别维护宿主和市场提醒。原生定时超过 3 小时没有记录只写入运行诊断。补查前会检查上一有效结果的时间，宿主满 12 小时提醒，任一项满 24 小时标为重要提醒。若本次补查已恢复，间隔记在运行警告中。持续异常按状态变化更新对应 Issue，恢复后分别关闭。只有两个通知作业拥有 Issue 写权限，均不安装依赖或下载运行产物。通知接收取决于 GitHub 订阅设置。
+
+所有时限均在工作流被唤醒时判断。GitHub 完全没有事件时无法主动通知。需要立即检查时可在 main 上手动运行。
+
+### 发布前核对
+
+- `npm run host:check` 从 npm 官方源分别读取 `dsh-mcp-connector@latest` 和 `dsh-mcp-connector@next`，对照同一组 DSH 版本检查源码和两个标签的兼容性声明。插件标签可以指向不同版本。宿主和市场检查覆盖 `testedHosts` 列出的全部版本。
+- 如果插件 `next` 不兼容，宿主提醒会列出插件版本和受影响的 DSH 版本。标签查询返回 404 或无法取得有效声明时，保留上次有效检查记录并安排重查。检查不会改动 npm 标签。插件标签变化本身不会触发额外的市场搜索。
+- 遇到新版本，先用真实宿主验证加载和 MCP 会话。通过后同步调整 `scripts/dsh-monitor.mjs` 的 `testedHosts`、CI 和监测矩阵。核实通道变化后更新 `scripts/check-dsh-hosts.mjs` 的 `reviewedChannels`。只更新通道基线不会为新版本补上测试。
+- Release 工作流在上传 npm 前强制运行 `npm run host:check -- --candidate`，从项目目录执行常规发布也会检查。宿主元数据不可用、候选声明拒绝必测版本或出现未核验的新宿主时停止发布。候选检查独立于旧版连接器，允许发布兼容修复。恢复已发布版本的回读流程不会重复发布。
+
+### 默认搜索和排名
+
+`npm run market:visibility` 使用工作流中的 Node.js 24、隔离宿主和同版本的 dsh-market 后端与客户端。分别从全球和中国区加载目录，按 npm 包名和仓库地址确定唯一条目。以中文空白偏好搜索完整包名及排名脚本的核心关键词。保留原有目录排名检查，两份结果分别展示。
+
+1. 使用市场默认排序，截取第一页后应用宿主筛选。同时报告显示全部时的位置、默认筛选后的名次以及仅替换连接器版本的模拟结果。页面外的条目不会自动递补。
+2. 对前面的卡片按目录版本读取 npm 声明。已取到声明且市场判断为兼容性未知的卡片仍占位置。缺少前序卡片的精确元数据时，名次标记为未确认。连接器自身必须明确兼容。
+3. 插件条目缺失或身份冲突、收录版本与 npm 不一致、默认筛选异常、搜索不可见或排名不达标都会使检查失败。可在“筛选 → 宿主版本 → 显示全部”中对照查看。更新自有 Discover 索引不会刷新第三方目录。
+4. 检查始终使用固定的 dsh-market 版本。上游版本变化或无法读取上游最新版本时，仅在运行摘要和 JSON 报告中提示。候选版本的模拟结果也仅供参考。这些信息不触发市场故障告警。实际搜索所需的目录、连接器发布版本或排名数据不可用时，仍报告检查不完整并等待补查。
 
 ## 5. OAuth 一键授权要求
 
@@ -272,4 +303,3 @@ Exa 官方远程 MCP 为 `https://mcp.exa.ai/mcp`（Streamable HTTP；`initializ
 - https://auth.exa.ai/.well-known/oauth-authorization-server
 - https://exa.ai/docs/admin/pricing
 - https://dashboard.exa.ai/api-keys
-

@@ -56,7 +56,8 @@ test('installed DSH bridge: first-start failure, corrected args/env/cwd, guarded
         const actual = JSON.parse(result.content[0].text);
         pid = actual.pid;
         assert.deepEqual(actual.args, argsAppend);
-        assert.equal(actual.cwd, await realpath(dir));
+        // Windows runners can expose the same temp directory through its 8.3 alias.
+        assert.equal(await realpath(actual.cwd), await realpath(dir));
         assert.equal(actual.value, 'synthetic-value');
         assert.deepEqual(record.args, [fixture], 'catalog defaults remain untouched');
       } finally {

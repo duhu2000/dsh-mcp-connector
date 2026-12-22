@@ -3601,3 +3601,34 @@ test('legacy scope keeps the original placement when a reset write fails', async
   assert.equal(after.user?.entryLocation, "sidebar", "失败时 entryLocation 不变");
   assert.equal(after.user?.showSidebarEntry, false, "失败时 showSidebarEntry 不变");
 });
+
+test('会话选择器只投影 Host ids 中的元数据，主视图不唯一时不推测当前会话', async () => {
+  const plugin = await loadClient();
+  const { ctx, registrations } = clientContext();
+  let snapshot;
+  ctx.sessions.list.getSnapshot = () => snapshot;
+  plugin.apply(ctx);
+  const props = registrations.get('shell.overlay').options.inject();
+  for (const missing of [undefined, { phase: 'pending', ids: [] }, { phase: 'ready', byId: {} }]) {
+    snapshot = missing;
+    assert.equal(props.sessionOptions(), null);
+  }
+  const a = {
+    id: 'a', title: 'Same', updatedAt: 42, retainedBy: { mainView: 1 }, cwd: '/private',
+    get projectionValues() { throw new Error('no projections'); },
+  };
+  const b = { id: 'b', title: 'Same', origin: 'subagent', parentId: 'a' };
+  snapshot = {
+    phase: 'ready', ids: ['a', 'b', 'a', 'unknown', 'mismatch'],
+    byId: { a, b, mismatch: { id: 'unexpected' }, retained: { ...b, id: 'retained' } },
+    get projectionsBySession() { throw new Error('no session content'); },
+  };
+  assert.deepEqual(props.sessionOptions(), { current: 'a', items: [
+    { id: 'a', title: 'Same', updatedAt: 42, origin: null },
+    { id: 'b', title: 'Same', updatedAt: null, origin: 'subagent' },
+  ] });
+  b.retainedBy = { mainView: 1 };
+  assert.equal(props.sessionOptions().current, null);
+  snapshot.ids = [];
+  assert.deepEqual(props.sessionOptions(), { current: null, items: [] });
+});

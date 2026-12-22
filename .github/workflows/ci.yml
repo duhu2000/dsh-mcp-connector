@@ -11,8 +11,9 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: python3 test/verify-published.test.py -v
+      - run: python3 -B test/release-channels.test.py -v
       - run: ruby test/check-release-workflow.rb
       - run: node --test test/release-recovery.test.cjs
 
@@ -22,7 +23,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -38,8 +39,8 @@ jobs:
       matrix:
         node: [20, 22, 24]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
       # DSH 依赖由 Host 提供；legacy-peer-deps 避免 npm 尝试拼装一套不完整的 Host。
@@ -50,8 +51,8 @@ jobs:
     name: windows (24)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # 目标问题来自 Windows Desktop；使用与 Linux 相同的完整门禁防止平台回归。
@@ -64,8 +65,8 @@ jobs:
     name: zod compatibility (4.6.6)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
@@ -80,8 +81,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         host: [0.2.1-rc.2, 0.2.1-rc.3, 0.2.3-alpha.3]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # Isolated published Host code only: no profile, Desktop UI or real MCP.
@@ -119,6 +120,31 @@ jobs:
           DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
         run: node --test test/session-injection-host.test.mjs
 
+  host-03:
+    name: DSH ${{ matrix.host }} bundle and MCP (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3, 0.3.0-rc.4]
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Install isolated DSH runtime
+        run: npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
+      - name: Bundle admission, session isolation, stdio and loopback HTTP
+        env:
+          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+          DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
+        run: >-
+          node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
+          test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs
+
   smart-host:
     name: Smart mode Host (${{ matrix.os }}, 0.2.2-rc.1)
     runs-on: ${{ matrix.os }}
@@ -130,8 +156,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
@@ -160,14 +186,14 @@ jobs:
       - name: Actual package install, upgrade, process restart and stable downgrade
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
-          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/qmcp-4963-package-evidence
+          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/smart-mode-package-evidence
         run: node scripts/check-smart-mode-package-lifecycle.mjs
       - name: Windows Git Bash with GNU tar ahead of System32
         if: runner.os == 'Windows'
         shell: bash
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
-          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/qmcp-4963-package-evidence-msys
+          DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/smart-mode-package-evidence-msys
         run: |
           export PATH="/usr/bin:$PATH"
           tar --version
@@ -180,8 +206,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm install --global pnpm@11.1.1 --ignore-scripts
@@ -190,11 +216,11 @@ jobs:
   pr-package:
     name: PR test package
     if: github.event_name == 'pull_request'
-    needs: [test, windows, zod-compat, host-visibility, smart-host, fresh-install]
+    needs: [test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Stamp an installable prerelease version
@@ -214,7 +240,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: npm run pack:reviewed -- . --pr
       - run: shasum -a 256 dsh-mcp-connector-*.tgz > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-mcp-connector-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: |

@@ -166,6 +166,24 @@ for (const delivery of ['native', 'microtask', 'immediate']) {
             stats.totalReads = reads;
             stats.schemaReads = schemaReads;
             stats.events = events;
+            if (delivery === 'native') {
+              records[0].injectionMode = 'session-allowlist';
+              records[0].sessionAllowlist = { sessionIds: [agents[0].id] };
+              controllers.forEach(controller => controller.refresh());
+              const startReads = reads, startEvents = events;
+              for (let i = 0; i < 100; i++) {
+                const name = 'mcp__acme__burst_' + i;
+                register(name);
+                assert.equal(agents[1].ctx.tools.get(name, agents[1]), undefined, 'hidden during registration');
+                assert.ok(agents[0].ctx.tools.get(name, agents[0]), 'authorized Agent sees new names');
+              }
+              register('other_global_tool');
+              await settle();
+              assert.ok(agents[1].ctx.tools.get('other_global_tool', agents[1]));
+              assert.equal(agents[1].ctx.tools.get('mcp__acme__burst_99', agents[1]), undefined);
+              assert.ok(reads - startReads <= agents.length + 4, 'bounded Host reads per burst');
+              assert.ok(events - startEvents <= 101 + 4 * agents.length, 'bounded mask changes');
+            }
             assert.equal(schemaReads, 0, 'visibility controllers must never deep-clone schemas');
             t.diagnostic(JSON.stringify({ delivery, agents: agents.length, tools: 161, ...stats }));
           } catch (error) {

@@ -18,11 +18,11 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.event_name == 'release'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Check freshness
@@ -33,15 +33,16 @@ jobs:
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Require automatic PR credential
+      - name: Authenticate automatic PR credential
         if: steps.freshness.outputs.needed == 'true'
         env:
-          AUTO_PR_PUBLIC_REPO_PAT: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
+          GH_TOKEN: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
         run: |
-          if [ -z "$AUTO_PR_PUBLIC_REPO_PAT" ]; then
+          if [ -z "$GH_TOKEN" ]; then
             echo '::error::Configure the AUTO_PR_PUBLIC_REPO_PAT repository secret before publishing automated PRs.'
             exit 1
           fi
+          gh api user --silent
       - if: steps.freshness.outputs.needed == 'true'
         run: |
           npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
@@ -56,14 +57,14 @@ jobs:
           npm run storefront:freshness
           npm run check
           git diff --check
-      - uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7.0.11
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         if: steps.freshness.outputs.needed == 'true'
         with:
           token: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
           base: main
           branch: automation/product-media
-          commit-message: 'QMCP-2014 docs: refresh product media and generated versions'
-          title: 'QMCP-2014 docs: refresh product media and generated versions'
+          commit-message: 'docs: refresh product media and generated versions'
+          title: 'docs: refresh product media and generated versions'
           body: |
             Regenerated current screenshots/GIF from the isolated credential-free harness and synchronized package-derived documentation.
             Review all images before merging. This is Mock UI evidence, not real authorization or business acceptance.
