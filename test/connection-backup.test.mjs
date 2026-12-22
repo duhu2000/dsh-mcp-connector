@@ -4,10 +4,14 @@ import {
   REDACTED_LOCAL_VALUE,
   REDACTED_VALUE,
   exportRedactedConnections,
+  mergeConnectionUpdate,
+  sessionReselectionNotice,
   snapshotPublicSummary,
   unresolvedRedactions,
 } from '../lib/connection-backup.js';
 import { normalizeJsonImport } from '../lib/connectors/json-connector.js';
+import { buildManualRecord } from '../lib/connectors/manual-connector.js';
+import { connectionRecordSchema, connectionSnapshotSchema, normalizeConnectionRecord } from '../lib/schema.js';
 import { SnapshotStore, defineConnectorDomain } from '../lib/stores.js';
 
 function record(overrides = {}) {
@@ -99,6 +103,97 @@ test('脱敏导出保留不含凭据的工具注入模式', () => {
   assert.equal(exported.connections[0].injectionMode, 'session');
   const { records } = normalizeJsonImport(exported);
   assert.equal(records[0].injectionMode, 'session');
+});
+
+const restricted = {
+  injectionMode: 'session-allowlist',
+  sessionAllowlist: { sessionIds: ['Local-Only-A', 'local-only-a'] },
+};
+
+test('受保护的连接和快照保留精确 ID，摘要不含名单，损坏的配置拒绝解析', () => {
+  const connection = record(restricted);
+  const snapshot = {
+    key: 'snapshot-1', createdAt: 1, updatedAt: 1, reason: 'set-injection-mode',
+    targetKeys: [connection.key], absentKeys: [], records: [connection],
+  };
+  const saved = connectionSnapshotSchema.parse(JSON.parse(JSON.stringify(snapshot)));
+  assert.deepEqual(saved.records[0], connection);
+  const restored = normalizeConnectionRecord(saved.records[0]);
+  assert.equal(restored.injectionMode, 'session-allowlist');
+  assert.deepEqual(restored.sessionAllowlist, restricted.sessionAllowlist);
+  assert.doesNotMatch(JSON.stringify(snapshotPublicSummary(saved)), /sessionIds|local-only/i);
+  assert.ok(connectionRecordSchema.safeParse(record({ ...restricted, sessionAllowlist: { sessionIds: [] } })).success);
+  for (const sessionAllowlist of [undefined, null, {}, { sessionIds: 1 }, { sessionIds: ['A', 12] },
+    { sessionIds: [''] }, { sessionIds: [' A'] }, { sessionIds: ['A\nB'] },
+    { sessionIds: ['A'], inheritToSubagents: true }]) {
+    const invalid = { ...connection, sessionAllowlist };
+    assert.equal(connectionRecordSchema.safeParse(invalid).success, false);
+    assert.equal(connectionSnapshotSchema.safeParse({ ...snapshot, records: [invalid] }).success, false);
+  }
+  for (const injectionMode of [undefined, 'session', 'always', 'unknown']) {
+    assert.throws(() => normalizeConnectionRecord({ ...connection, injectionMode }));
+  }
+});
+
+test('脱敏导出 HTTP、stdio 和 OAuth 引用保留受限模式，导入空名单并提示重新选择', () => {
+  const exported = exportRedactedConnections([
+    record(restricted),
+    record({ ...restricted, key: 'local', transport: 'stdio', serverName: 'local', command: 'node' }),
+    record({ ...restricted, key: 'market', serverName: 'market', auth: { mode: 'oauth', grantKey: 'grant-secret' } }),
+  ]);
+  assert.doesNotMatch(JSON.stringify(exported), /sessionIds|sessionAllowlist|local-only|grant-secret/i);
+  assert.match(exported.instructions, /重新选择会话/);
+  for (const entry of [...exported.connections, ...exported.oauthConnections]) {
+    assert.equal(entry.injectionMode, 'session-allowlist');
+  }
+  const { records, skipped } = normalizeJsonImport(exported);
+  assert.equal(records.length, 2);
+  assert.match(skipped[0], /重新授权/);
+  for (const entry of records) {
+    assert.equal(entry.injectionMode, 'session-allowlist');
+    assert.deepEqual(entry.sessionAllowlist, { sessionIds: [] });
+  }
+  assert.match(sessionReselectionNotice(records), /空名单/);
+  assert.equal(sessionReselectionNotice([record()]), '');
+});
+
+test('外部 JSON 与手动参数不能授予本机会话权限，覆盖和重新授权不能解除限制', () => {
+  const existing = record(restricted);
+  for (const endpoint of [{ url: existing.url }, { transport: 'stdio', command: 'node' }]) {
+    const input = { ...endpoint, name: 'Demo', ...restricted };
+    for (const rebuilt of [
+      buildManualRecord(input),
+      normalizeJsonImport({ mcpServers: { demo: input } }).records[0],
+      normalizeJsonImport({ connections: [input] }).records[0],
+    ]) {
+      assert.equal(rebuilt.injectionMode, 'session-allowlist');
+      assert.deepEqual(rebuilt.sessionAllowlist, { sessionIds: [] });
+      assert.deepEqual(mergeConnectionUpdate(existing, rebuilt).sessionAllowlist, { sessionIds: [] });
+    }
+  }
+  for (const update of [{ auth: { mode: 'oauth', grantKey: 'replacement' } },
+    { injectionMode: 'always' }, { injectionMode: 'session' }, buildManualRecord({ name: 'Demo', url: existing.url })]) {
+    const merged = mergeConnectionUpdate(existing, update);
+    assert.equal(merged.injectionMode, 'session-allowlist');
+    assert.deepEqual(merged.sessionAllowlist, restricted.sessionAllowlist);
+  }
+  const revoked = { ...existing, sessionAllowlist: { sessionIds: [] } };
+  assert.deepEqual(mergeConnectionUpdate(revoked, existing).sessionAllowlist, revoked.sessionAllowlist);
+  assert.equal(mergeConnectionUpdate(record({ injectionMode: 'session' }), existing).injectionMode, 'session');
+});
+
+test('未知模式与缺失模式的孤立名单不能在导入、跳过的 OAuth 引用或导出中退化为始终注入', () => {
+  for (const policy of [
+    ...[null, '', false, 0, {}, 'future'].map(injectionMode => ({ injectionMode })),
+    { sessionAllowlist: restricted.sessionAllowlist },
+    { injectionMode: 'always', sessionAllowlist: restricted.sessionAllowlist },
+  ]) {
+    assert.throws(() => exportRedactedConnections([record(policy)]));
+    assert.throws(() => buildManualRecord(record(policy)));
+    assert.throws(() => normalizeJsonImport({ mcpServers: { valid: record(), bad: policy } }));
+    assert.throws(() => normalizeJsonImport({ connections: [record(), policy] }));
+    assert.throws(() => normalizeJsonImport({ connections: [record()], oauthConnections: [policy] }));
+  }
 });
 
 test('快照公开摘要只暴露恢复范围与 OAuth 可恢复性', () => {

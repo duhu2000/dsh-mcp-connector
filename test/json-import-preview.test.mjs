@@ -13,6 +13,19 @@ const fixtures = {
 };
 
 for (const [format, input] of Object.entries(fixtures)) {
+  test(`${format}: injection mode errors are localized to the entry, never echo the value`, () => {
+    const [invalid, valid] = previewJsonEntries(input({ ...http, injectionMode: 'unrecognized-value' }), options);
+    assert.equal(invalid.record, undefined);
+    assert.match(invalid.issues[0].path, /\.injectionMode$/);
+    assert.doesNotMatch(JSON.stringify(invalid.issues), /unrecognized-value/);
+    assert.ok(valid.record);
+    const [restricted] = previewJsonEntries(input({
+      ...stdio, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['forged'] },
+    }), options);
+    assert.equal(restricted.record.injectionMode, 'session-allowlist');
+    assert.deepEqual(restricted.record.sessionAllowlist, { sessionIds: [] });
+  });
+
   test(`B05 ${format}: eight limits at N−1, N, and N+1`, () => {
     const base = format === 'mcpServers' ? 'mcpServers.demo' : 'connections[0]';
     for (const [field, limit, make] of [
@@ -59,6 +72,14 @@ for (const [format, input] of Object.entries(fixtures)) {
     assert.deepEqual(entry.record.args, args);
   });
 }
+
+test('a skipped OAuth reference with an unsupported mode blocks JSON preview', () => {
+  const json = JSON.stringify({
+    connections: [{ name: 'demo', ...http }],
+    oauthConnections: [{ injectionMode: null }],
+  });
+  assert.throws(() => previewJsonEntries(json, options), /工具注入模式/);
+});
 
 test('B05 enforces the accepted httpHeaders alias before bearer extraction', () => {
   const input = fixtures.mcpServers;

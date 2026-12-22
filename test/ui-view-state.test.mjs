@@ -78,3 +78,108 @@ test('cross-origin parent is not accessed as a persistence destination', () => {
   assert.doesNotThrow(() => a.run('saveViewState(); restoreViewState()'));
   assert.equal(parent.__mcpConnectorViewStateV1, undefined);
 });
+
+for (const view of ['installed', 'tools']) {
+  for (const visible of [true, false]) {
+    test(`${view} remount rechecks the selected tool and restores only a visible target (${visible})`, async () => {
+      const parent = host();
+      const a = create(parent);
+      a.context.view = view;
+      a.run(`currentWorkspace = {workspaceId: 'A'};
+        rememberToolTarget({connectionKey:'key',serverName:'srv',toolName:'read',inputSchema:'private-old-schema'});`);
+      assert.doesNotMatch(JSON.stringify([...parent.__mcpConnectorViewStateV1]), /private-old-schema/);
+      const b = create(parent), opened = [], calls = [];
+      Object.assign(b.context, {
+        explorerDetailSequence: 0, installedItems: [{key:'key'}], workspaceParams: () => ({workspaceId:'A'}),
+        $: () => ({}), showToolParameters: (tool) => opened.push(tool.description),
+        call: async (method, params) => {
+          calls.push({method, ...params});
+          return visible ? {ok:true,detail:{tool:{connectionKey:'key',serverName:'srv',name:'read',description:'current'}}} : {ok:false};
+        },
+      });
+      b.context.window.__mcp = { showConnectionTools: (key) => opened.push(key) };
+      b.run(script.slice(script.indexOf('  async function openVisibleToolParameters('), script.indexOf('  function schemaSummary(')));
+      b.run(`currentWorkspace = {workspaceId:'A'}; restoreViewState(); finishViewRender(beginViewRender());`);
+      await new Promise(setImmediate);
+      b.run('finishViewRender(beginViewRender());');
+      assert.deepEqual(calls, [{method:'toolExplorerDetail',connectionKey:'key',serverName:'srv',toolName:'read',workspaceId:'A'}]);
+      assert.deepEqual(opened, visible ? [...(view === 'installed' ? ['key'] : []),'current'] : []);
+      assert.equal(!!b.run('viewStateMemory.get(viewStateKey()).tool'), visible);
+      b.run('rememberToolTarget(null); restoreViewState();');
+      assert.equal(b.run('pendingToolRestore'), false);
+    });
+  }
+}
+
+test('late tool lookup cannot open a detail after workspace navigation', async () => {
+  const a = create(host());
+  let resolve;
+  Object.assign(a.context, {view: 'tools', explorerDetailSequence: 0, workspaceParams: () => ({}),
+    call: () => new Promise((done) => { resolve = done; }), showToolParameters: assert.fail});
+  a.run(script.slice(script.indexOf('  async function openVisibleToolParameters('), script.indexOf('  function schemaSummary(')));
+  const result = a.run("openVisibleToolParameters({connectionKey:'key',serverName:'srv',toolName:'read'},true)");
+  a.run("currentWorkspace = {workspaceId:'B'}");
+  resolve({ok:true,detail:{tool:{connectionKey:'key',serverName:'srv',name:'read'}}});
+  await result;
+});
+
+
+function nativePanel() {
+  const fixture = create(host());
+  const { context, run } = fixture;
+  const masks = new Set();
+  const events = [];
+  Object.assign(context, {
+    $: selector => ({
+      classList: { contains: () => masks.has(selector) },
+      replaceChildren() { events.push('clear modal'); },
+    }),
+    pauseStatusEvents() { events.push('pause'); },
+    connectStatusEvents({ refreshOnResume }) { events.push(refreshOnResume ? 'resume' : 'connect'); },
+    closeModal() { run('rememberToolTarget(null)'); events.push('close modal'); },
+    closeDetail() { events.push('close detail'); },
+    promptRequestId: null,
+  });
+  const start = script.indexOf('    suspendNativePanel()');
+  const end = script.indexOf('    },', script.indexOf('    resumeNativePanel()', start));
+  assert.ok(start > 0 && end > start);
+  run('window.__mcp = { ' + script.slice(start, end + 5) + ' }');
+  run("currentWorkspace = { workspaceId: 'A' }; view = 'installed'; main.scrollTop = 643");
+  return { ...fixture, masks, events, panel: context.window.__mcp };
+}
+
+test('parking keeps scroll scoped to its confirmed workspace and resumes a single subscription', () => {
+  const { panel, context, run, events } = nativePanel();
+  assert.equal(panel.suspendNativePanel(), true);
+  context.main.scrollTop = 0;
+  run('saveViewState()');
+  assert.equal(run('viewStateMemory.get(viewStateKey()).scroll'), 643);
+  assert.equal(panel.canResumeNativePanel(undefined), false);
+  assert.equal(panel.canResumeNativePanel('B'), false);
+  assert.equal(panel.canResumeNativePanel('A'), true);
+  panel.resumeNativePanel();
+  assert.equal(context.main.scrollTop, 643);
+  assert.deepEqual(events, ['clear modal', 'pause', 'resume']);
+});
+
+test('open forms, confirmations and unfinished requests follow the normal unload path', () => {
+  const { panel, masks, events, run } = nativePanel();
+  for (const selector of ['#modalMask', '#confirmMask', '#detail-overlay']) {
+    masks.add(selector);
+    assert.equal(panel.suspendNativePanel(), false);
+    masks.delete(selector);
+  }
+  run('activeApiCalls++');
+  assert.equal(panel.suspendNativePanel(), false);
+  assert.deepEqual(events, []);
+});
+
+test('parking a parameter dialog hides it and queues its identity for fresh visibility validation', () => {
+  const { panel, run, masks, events } = nativePanel();
+  run("rememberToolTarget({connectionKey: 'one', serverName: 'srv', toolName: 'read'})");
+  masks.add('#modalMask');
+  assert.equal(panel.suspendNativePanel(), true);
+  assert.deepEqual(events, ['close modal', 'close detail', 'clear modal', 'pause']);
+  assert.equal(run('pendingToolRestore'), true);
+  assert.equal(run('toolDetailTarget.connectionKey'), 'one');
+});

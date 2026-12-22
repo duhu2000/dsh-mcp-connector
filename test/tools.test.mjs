@@ -172,10 +172,11 @@ test('健康检查精确定位参数原样传给后端（#218）', async () => {
   const tool = tools.get('mcp_connector_health_check');
   assert.equal(tool.parameters.properties.connectionKey.type, 'string');
   assert.equal(tool.parameters.properties.workspaceId.type, 'string');
-  await tool.execute({ connectorId: '__custom__', workspaceId: 'ws', connectionKey: 'custom-a' });
-  assert.deepEqual(calls[0], ['__custom__', 'ws', 'custom-a']);
+  const agent = { id: 'real' };
+  await tool.execute({ connectorId: '__custom__', workspaceId: 'ws', connectionKey: 'custom-a' }, { agent });
+  assert.deepEqual(calls[0], ['__custom__', 'ws', 'custom-a', { fromTool: true, agent }]);
   await tool.execute({});
-  assert.deepEqual(calls[1], [undefined, undefined, undefined]);
+  assert.deepEqual(calls[1], [undefined, undefined, undefined, { fromTool: true, agent: undefined }]);
   dispose();
 });
 

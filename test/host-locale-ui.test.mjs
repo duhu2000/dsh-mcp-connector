@@ -111,6 +111,7 @@ test('rapid Host switches preserve loaded list scroll without requests or loadin
       rowHtml: () => `<div class="row">${p.context.t.locale}</div>`, communityCtaHtml: () => '',
       firstUseBannerHtml: () => '', installedEmptyHtml: () => '', esc: String,
       viewStateKey: () => view, saveViewState() {}, viewRenderSequence: 0, viewStateLoading: false,
+      renderedMarket: null, installedRender: null, pendingToolRestore: false,
       call: async method => { calls.push(method); return { ok: true, detail: { items: [{ id: 'fixture' }] } }; },
       main: {
         get scrollTop() { return scrollTop; }, set scrollTop(value) { scrollTop = value; },
@@ -132,14 +133,16 @@ test('rapid Host switches preserve loaded list scroll without requests or loadin
     }
     let complete;
     p.context.call = method => { calls.push(method); return new Promise(resolve => { (complete ??= []).push(resolve); }); };
-    const loading = p.run(view === 'market' ? 'loadMarket({ checkHealth: false, preserveScroll: true })' : 'loadInstalled({ preserveScroll: true })');
-    assert.equal(p.context.main.scrollTop, 0, 'ordinary refresh simulates browser clamping');
+    const loading = p.run(view === 'market' ? 'loadMarket({ checkHealth: false, background: true })' : 'loadInstalled({ preserveScroll: true })');
+    assert.equal(p.context.main.scrollTop, 600);
     const pendingCalls = calls.length;
     p.receive('en'); p.flush(); p.receive('zh-CN'); p.flush(); p.receive('en'); p.flush();
     assert.equal(calls.length, pendingCalls, 'in-flight refresh must not be superseded by locale');
+    assert.match(content, /en/, 'retained cards follow the Host language while refreshing');
+    p.context.main.scrollTop = 720;
     complete.forEach(resolve => resolve({ ok: true, detail: { items: [{ id: 'fixture' }] } }));
     await loading;
-    assert.equal(p.context.main.scrollTop, 600);
+    assert.equal(p.context.main.scrollTop, 720);
     assert.match(content, /en/);
     assert.deepEqual(p.writes, []);
   }
@@ -187,7 +190,7 @@ test('out-of-order Explorer searches translate reused filters and retain the new
       },
     };
     Object.assign(p.context, {
-      $: node, main, view: 'tools', viewRenderSequence: 0, viewStateLoading: false,
+      $: node, main, view: 'tools', viewRenderSequence: 0, viewStateLoading: false, pendingToolRestore: false,
       viewStateKey: () => 'fixture', saveViewState() {}, currentWorkspace: null,
       explorerSequence: 0, explorerOffset: 0, explorerData: {}, explorerBusy: new Set(),
       explorerFilter: { connectionKey: 'fixture', serverName: 'server', status: 'success' },

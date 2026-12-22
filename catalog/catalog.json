@@ -7,7 +7,7 @@
       "vendor": "企查查 Qichacha",
       "icon": "/mcp-connector/ui/assets/qcc-logo.svg",
       "category": "企业数据",
-      "summary": "一站式企业工商 / 股权 / 经营信息查询",
+      "summary": "工商变更、股东出资、同名与曾用名核验",
       "description": "覆盖工商注册、股东、实际控制人、对外投资、经营异常、行政处罚等企业全景数据，适用于尽调、风控、营销获客场景。",
       "tags": ["工商", "风控", "尽调", "获客"],
       "published": true,
@@ -34,32 +34,384 @@
         { "serverKey": "executive", "url": "https://agent.qcc.com/mcp/executive/stream", "serverName": "qcc-executive", "transport": "streamable-http", "headers": {} }
       ],
       "prompts": [
-        { "title": "企业最新工商变更", "text": "查询 {{company}} 的最新工商变更记录", "server": "company" },
-        { "title": "股东结构", "text": "查询 {{company}} 的股东构成与出资信息", "server": "company" },
-        { "title": "实际控制人", "text": "查询 {{company}} 的实际控制人信息", "server": "company" },
-        { "title": "主要人员（高管团队）", "text": "查询 {{company}} 的主要人员信息", "server": "company" },
-        { "title": "对外投资", "text": "查询 {{company}} 的对外投资信息", "server": "company" },
-        { "title": "受益所有人识别", "text": "查询 {{company}} 的受益所有人识别信息", "server": "company" },
-        { "title": "企业风险全景扫描", "text": "对 {{company}} 做一次企业风险全景扫描", "server": "risk" },
-        { "title": "失信信息", "text": "查询 {{company}} 的失信信息", "server": "risk" },
-        { "title": "被执行人信息", "text": "查询 {{company}} 的被执行人信息", "server": "risk" },
-        { "title": "经营异常", "text": "查询 {{company}} 的经营异常信息", "server": "risk" },
-        { "title": "商标信息", "text": "查询 {{company}} 的商标信息", "server": "ipr" },
-        { "title": "专利信息", "text": "查询 {{company}} 的专利信息", "server": "ipr" },
-        { "title": "软件著作权", "text": "查询 {{company}} 的软件著作权信息", "server": "ipr" },
-        { "title": "作品著作权", "text": "查询 {{company}} 的作品著作权信息", "server": "ipr" },
-        { "title": "招投标信息", "text": "查询 {{company}} 的招投标信息", "server": "operation" },
-        { "title": "资质证书", "text": "查询 {{company}} 的资质证书信息", "server": "operation" },
-        { "title": "行政许可", "text": "查询 {{company}} 的行政许可信息", "server": "operation" },
-        { "title": "新闻舆情", "text": "查询 {{company}} 的新闻舆情信息", "server": "operation" },
-        { "title": "历史股东", "text": "查询 {{company}} 的历史股东变动记录", "server": "history" },
-        { "title": "历史法定代表人", "text": "查询 {{company}} 的历史法定代表人记录", "server": "history" },
-        { "title": "历史失信", "text": "查询 {{company}} 的历史失信记录（已移出名单）", "server": "history" },
-        { "title": "历史行政处罚", "text": "查询 {{company}} 的历史行政处罚记录", "server": "history" },
-        { "title": "董监高个人风险扫描", "text": "对 {{company}} 的董监高 {{person}} 做一次个人风险全景扫描", "server": "executive" },
-        { "title": "担任法定代表人", "text": "查询 {{company}} 的董监高 {{person}} 担任法定代表人的情况", "server": "executive" },
-        { "title": "在外任职", "text": "查询 {{company}} 的董监高 {{person}} 的在外任职信息", "server": "executive" },
-        { "title": "全部关联企业", "text": "查询 {{company}} 的董监高 {{person}} 的全部关联企业", "server": "executive" }
+        {
+          "title": "企业最新工商变更",
+          "text": "请使用企查查，核对「{{company}}」最近一次工商变更，列登记日期、事项、变更前、变更后和来源，同日多项并列。已有新闻按报道日期另列，无材料标待补。注明查询时间、覆盖范围及缺项，范围不足只报已见记录。",
+          "server": "company",
+          "scenario": {
+            "id": "P01",
+            "question": "这家公司最近一次工商变更是什么？请列出日期和变更前后内容，新闻报道另列。",
+            "tools": ["get_change_records"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。按返回记录筛选日期，无日期及翻页参数。",
+            "aliases": ["工商变更", "变更记录", "登记变更", "变更前后", "最近一次变更", "法人变更", "换法人", "注册资本变更", "变更日期", "改法人", "变更前", "变更后", "工商信息变动"],
+            "path": "/data/qcc-company/get_change_records",
+            "success": "主体、日期、事项及前后值可核对，同日变更齐列，新闻与登记分开。覆盖不明时只报告可见范围内最近记录。"
+          }
+        },
+        {
+          "title": "股东结构",
+          "text": "请使用企查查，核对{{company}}的直接股东，逐人或逐家列持股比例、认缴出资额及单位。实缴和持股数单列，缺项不反推，注明来源和返回范围。",
+          "server": "company",
+          "scenario": {
+            "id": "P02",
+            "question": "这家公司有哪些直接股东？他们各持股多少、认缴多少钱？",
+            "tools": ["get_shareholder_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["股东结构", "股东构成", "直接股东", "持股比例", "股权比例", "认缴出资", "认缴金额", "股东名单", "股东", "认缴", "股东占比", "出资额", "股权结构"],
+            "path": "/data/qcc-company/get_shareholder_info",
+            "success": "每位直接股东的持股比例与认缴金额都有依据。股东未列全或仅有持股数时，标出尚未核实的部分。"
+          }
+        },
+        {
+          "title": "实际控制人",
+          "text": "请使用企查查，查询{{company}}的实际控制人，分列姓名或名称、直接持股、总持股和表决权比例。注明范围和缺项，不以第一大股东推定实际控制人。",
+          "server": "company",
+          "scenario": {
+            "id": "P03",
+            "question": "谁实际控制这家公司？直接持股比例与表决权比例各是多少？",
+            "tools": ["get_actual_controller"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["实控人", "实际控制人", "实际控制权", "谁控制", "表决权", "总持股比例", "第一大股东"],
+            "path": "/data/qcc-company/get_actual_controller",
+            "success": "能区分控制人、直接持股、总持股及表决权，缺少控制依据时明确无法确认。"
+          }
+        },
+        {
+          "title": "主要人员（高管团队）",
+          "text": "请使用企查查，列出{{company}}主要人员姓名和职务，按返回记录标明任期。注明名单范围和缺项，不把任期缺失解释为仍在任。",
+          "server": "company",
+          "scenario": {
+            "id": "P04",
+            "question": "这家公司的董事、监事和高管分别是谁，担任什么职务？",
+            "tools": ["get_key_personnel"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["主要人员", "高管团队", "董监高", "董事名单", "监事", "高管名单", "任期"],
+            "path": "/data/qcc-company/get_key_personnel",
+            "success": "人员与职务能逐一对应。任期或名单范围不明时注明，避免推断任职状态。"
+          }
+        },
+        {
+          "title": "对外投资",
+          "text": "请使用企查查，查询{{company}}对外投资，列被投企业、状态及持股比例，按原单位区分认缴额与持股数。注明缺项和范围，不把参股企业都称为子公司。",
+          "server": "company",
+          "scenario": {
+            "id": "P05",
+            "question": "这家公司直接投资了哪些企业？分别持股多少？",
+            "tools": ["get_external_investments"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["对外投资", "被投资企业", "参股企业", "直接投资", "投资了哪些公司", "投资比例"],
+            "path": "/data/qcc-company/get_external_investments",
+            "success": "投资方向、被投企业及比例可核对，参股和控制关系分开。未返回的比例保留为空。"
+          }
+        },
+        {
+          "title": "受益所有人识别",
+          "text": "请使用企查查，查询{{company}}的受益所有人，按返回结果列受益类型、最终受益股份及表决权比例，另列日常经营管理人员。标注缺项和范围。",
+          "server": "company",
+          "scenario": {
+            "id": "P06",
+            "question": "这家公司的受益所有人有哪些，依据是什么？",
+            "tools": ["get_beneficial_owners"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。",
+            "aliases": ["受益所有人", "最终受益人", "最终受益股份", "受益类型", "UBO", "受益所有人识别"],
+            "path": "/data/qcc-company/get_beneficial_owners",
+            "success": "受益所有人和人员类别有明确依据，受益份额与直接持股分开，未列受益类型时标为待核。"
+          }
+        },
+        {
+          "title": "企业风险因子概览",
+          "text": "请使用企查查，汇总{{company}}企业风险扫描返回的因子、条数和可核对明细的工具，不追加查询。注明覆盖范围和缺项，零条仅表示该项本次未见记录。",
+          "server": "risk",
+          "scenario": {
+            "id": "P07",
+            "question": "这家公司在哪些风险类别下有记录？每类有几条？",
+            "tools": ["get_company_risk_scan"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。",
+            "aliases": ["企业风险扫描", "企业风险全景扫描", "风险因子", "风险概览", "企业风险排查", "风险记录"],
+            "path": "/data/qcc-risk/get_company_risk_scan",
+            "success": "每类数量与返回结果一致，明确哪些类别没有覆盖。扫描摘要不能代替单项明细。"
+          }
+        },
+        {
+          "title": "失信信息",
+          "text": "请使用企查查，查询{{company}}作为失信被执行人的记录，列案号、执行法院、涉案金额、立案日期和发布日期。注明查询范围和缺项，勿与普通被执行记录混列。",
+          "server": "risk",
+          "scenario": {
+            "id": "P08",
+            "question": "这家公司有失信被执行人记录吗？分别何时立案和发布？",
+            "tools": ["get_dishonest_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["失信信息", "失信名单", "失信被执行人", "企业失信", "失信记录", "失信发布日期"],
+            "path": "/data/qcc-risk/get_dishonest_info",
+            "success": "企业角色和案号可核对，立案日期与发布日期分开。空结果仅描述本次查询范围。"
+          }
+        },
+        {
+          "title": "被执行人信息",
+          "text": "请使用企查查，查询{{company}}作为被执行人的记录，列案号、执行法院、立案日期和执行标的，保留金额单位。注明范围与缺项，不据此推断失信。",
+          "server": "risk",
+          "scenario": {
+            "id": "P09",
+            "question": "这家公司作为被执行人有哪些案件？各案执行标的是多少？",
+            "tools": ["get_judgment_debtor_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["被执行人", "被执行记录", "执行标的", "执行法院", "被执行案件", "执行案号"],
+            "path": "/data/qcc-risk/get_judgment_debtor_info",
+            "success": "企业在案中的角色、案号和执行标的对应，未把被执行记录归为失信记录。"
+          }
+        },
+        {
+          "title": "经营异常",
+          "text": "请使用企查查，核对{{company}}经营异常记录，列出列入日期、列入原因和决定机关。标明范围与缺项，查不到记录时不推断企业从未被列入。",
+          "server": "risk",
+          "scenario": {
+            "id": "P10",
+            "question": "这家公司为什么被列入经营异常名录，何时列入？",
+            "tools": ["get_business_exception"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。",
+            "aliases": ["经营异常", "经营异常名录", "异常名录", "列入原因", "列入时间", "企业经营异常"],
+            "path": "/data/qcc-risk/get_business_exception",
+            "success": "有记录时列入日期、原因和机关对应。未给出移出材料时不判断移出日期。"
+          }
+        },
+        {
+          "title": "商标信息",
+          "text": "请使用企查查，查询{{company}}的商标，逐项列名称、申请号或注册号、国际分类、状态、申请日和注册公告日。注明返回范围与缺项，区分申请与注册。",
+          "server": "ipr",
+          "scenario": {
+            "id": "P11",
+            "question": "这家公司申请过哪些商标？哪些已注册，哪些仍在申请？",
+            "tools": ["get_trademark_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 status（商标状态数组）、cursor（后续页游标）。",
+            "aliases": ["商标信息", "企业商标", "注册商标", "商标注册", "商标申请", "商标状态", "国际分类"],
+            "path": "/data/qcc-ipr/get_trademark_info",
+            "success": "可以按记录区分申请与注册状态，申请日期和注册公告日期不混用。"
+          }
+        },
+        {
+          "title": "专利信息",
+          "text": "请使用企查查，查询{{company}}的专利，列发明名称、申请号、申请日、专利类型及法律状态。注明范围和缺项，分别呈现发明公布与发明授权。",
+          "server": "ipr",
+          "scenario": {
+            "id": "P12",
+            "question": "这家公司有哪些专利？能区分发明公布、发明授权和法律状态吗？",
+            "tools": ["get_patent_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 patent_type（类型）、status（法律状态）、cursor（后续页游标）。",
+            "aliases": ["专利信息", "专利申请", "发明公布", "发明授权", "实用新型", "外观设计", "专利状态"],
+            "path": "/data/qcc-ipr/get_patent_info",
+            "success": "专利类型、申请号与法律状态能逐项核对，不用申请数量代替授权数量。"
+          }
+        },
+        {
+          "title": "软件著作权",
+          "text": "请使用企查查，列出{{company}}已返回的软件著作权，按软件全称、版本、登记号和登记日期整理。注明年份范围和缺项，保留同名软件的不同登记记录。",
+          "server": "ipr",
+          "scenario": {
+            "id": "P13",
+            "question": "这家公司登记了哪些软件著作权？登记号和版本分别是什么？",
+            "tools": ["get_software_copyright_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 year（登记年份）、cursor（后续页游标）。",
+            "aliases": ["软件著作权", "软著", "软件版权", "软著登记", "软件登记号", "软件版本"],
+            "path": "/data/qcc-ipr/get_software_copyright_info",
+            "success": "软件名称、版本与登记号相互对应。登记年份或结果范围不全时说明。"
+          }
+        },
+        {
+          "title": "作品著作权",
+          "text": "请使用企查查，查询{{company}}的作品著作权，列作品名称、类别、登记号和登记日期。注明范围与缺项，软件著作权不混入作品登记清单。",
+          "server": "ipr",
+          "scenario": {
+            "id": "P14",
+            "question": "这家公司登记了哪些作品著作权？作品类别和登记号是什么？",
+            "tools": ["get_copyright_work_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 year（登记年份）、cursor（后续页游标）。",
+            "aliases": ["作品著作权", "作品版权", "作品登记", "作品登记号", "作品类别", "美术作品登记"],
+            "path": "/data/qcc-ipr/get_copyright_work_info",
+            "success": "每件作品的名称、类别及登记号可核对，无法归类的记录注明待核。"
+          }
+        },
+        {
+          "title": "招投标信息",
+          "text": "请使用企查查，查询{{company}}招投标记录，列项目、公告日期、招采单位、中标单位和中标金额。注明范围和缺项，仅将明确列明该企业中标的记录计为中标。",
+          "server": "operation",
+          "scenario": {
+            "id": "P15",
+            "question": "这家公司参与了哪些招投标项目？哪些由它中标？",
+            "tools": ["get_bidding_info"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 role（参与角色）、date_from（公告起始日 YYYY-MM-DD）、cursor（后续页游标）。",
+            "aliases": ["招投标信息", "中标记录", "中标项目", "招标项目", "企业中标", "中标金额", "投标记录"],
+            "path": "/data/qcc-operation/get_bidding_info",
+            "success": "能核对目标企业在项目中的角色，招采、投标、被提及与已中标分开。"
+          }
+        },
+        {
+          "title": "资质证书",
+          "text": "请使用企查查，核对{{company}}的资质证书，列资质名称、编号、类别与等级、发证日、有效期至和证书状态。注明范围及缺项，状态未知时不判断有效。",
+          "server": "operation",
+          "scenario": {
+            "id": "P16",
+            "question": "这家公司有哪些资质证书？分别是什么等级、到哪天有效？",
+            "tools": ["get_qualifications"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 status（证书状态）、year（发证年份）、cursor（后续页游标）。",
+            "aliases": ["资质证书", "企业资质", "证书状态", "证书有效期", "资质等级", "发证日期"],
+            "path": "/data/qcc-operation/get_qualifications",
+            "success": "证书编号、等级、有效期和状态相互对应。日期与状态冲突时明确列出冲突。"
+          }
+        },
+        {
+          "title": "行政许可",
+          "text": "请使用企查查，查询{{company}}的行政许可，列许可证或决定文书名称、编号、许可机关、有效期和状态。注明范围和缺项，普通资质证书另行区分。",
+          "server": "operation",
+          "scenario": {
+            "id": "P17",
+            "question": "这家公司有哪些行政许可？发证机关和有效期分别是什么？",
+            "tools": ["get_administrative_license"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 cursor（后续页游标）。",
+            "aliases": ["行政许可", "许可机关", "企业许可", "许可证", "许可编号", "许可有效期"],
+            "path": "/data/qcc-operation/get_administrative_license",
+            "success": "许可名称、编号、许可机关和起止日期能核对。无状态依据时不判断许可仍有效。"
+          }
+        },
+        {
+          "title": "新闻舆情",
+          "text": "请使用企查查，整理{{company}}的新闻舆情，列标题、来源、发布时间和链接。注明检索时段、返回范围和缺项。报道日期与登记日期分开，不额外查询工商数据。",
+          "server": "operation",
+          "scenario": {
+            "id": "P18",
+            "question": "近期有哪些新闻报道提到了这家公司？各自何时发布、来源是什么？",
+            "tools": ["get_news_sentiment"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。可选 sentiment（情感倾向）、date_from（发布起始日 YYYY-MM-DD）、cursor（后续页游标）。",
+            "aliases": ["新闻舆情", "企业新闻", "最近报道", "近期新闻", "舆情信息", "媒体报道", "新闻来源", "新闻报道", "新闻", "舆情"],
+            "path": "/data/qcc-operation/get_news_sentiment",
+            "success": "报道的标题、来源、日期和链接可追溯。报道与登记事件分开，缺少原文时仅列可核实的线索。"
+          }
+        },
+        {
+          "title": "历史股东",
+          "text": "请使用企查查历史信息（先核实企业认证权限），查询{{company}}的历史股东，列首次持股日期、退出日期和退出时持股比例，认缴与实缴分列。注明范围和缺项，不能由退出记录推断完整股权沿革。",
+          "server": "history",
+          "scenario": {
+            "id": "P19",
+            "question": "这家公司有哪些历史股东？何时退出，退出时的持股比例是多少？",
+            "tools": ["get_historical_shareholders"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。历史存档需企业认证并核对权限。",
+            "aliases": ["历史股东", "过往股东", "退出股东", "股东退出", "首次持股日期", "历史持股比例", "股东变动"],
+            "path": "/data/qcc-history/get_historical_shareholders",
+            "success": "能逐一对应股东、退出时间与退出时比例。未给出持股期间或缺少历史记录时保留缺口。"
+          }
+        },
+        {
+          "title": "历史法定代表人",
+          "text": "请使用企查查历史信息（先核实企业认证权限），按返回记录整理{{company}}历史法定代表人的姓名、任职和卸任日期。标注时段缺口与查询范围，不用报道日期补全任期。",
+          "server": "history",
+          "scenario": {
+            "id": "P20",
+            "question": "这家公司历任法定代表人是谁？分别何时任职、何时卸任？",
+            "tools": ["get_historical_legal_rep"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。历史存档需企业认证并核对权限。",
+            "aliases": ["历史法定代表人", "历任法定代表人", "历史法人", "历任法人", "前任法定代表人", "法定代表人卸任"],
+            "path": "/data/qcc-history/get_historical_legal_rep",
+            "success": "每段任期的人员和日期可核对，任期缺失、重叠或断档处单列。"
+          }
+        },
+        {
+          "title": "历史失信",
+          "text": "请使用企查查历史信息（先核实企业认证权限），查询{{company}}历史失信被执行人记录，列案号、执行法院、涉案金额、立案和发布日期。注明范围与缺项，不由历史记录推断是否移出名单。",
+          "server": "history",
+          "scenario": {
+            "id": "P21",
+            "question": "这家公司有哪些历史失信被执行人记录？相应案号和发布日期是什么？",
+            "tools": ["get_historical_dishonest"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。历史存档需企业认证并核对权限。",
+            "aliases": ["历史失信", "历史失信被执行人", "曾经失信", "过往失信记录", "历史失信案件"],
+            "path": "/data/qcc-history/get_historical_dishonest",
+            "success": "历史案件与发布日期逐条对应。移出状态和当前状态没有明确依据时保留为未知。"
+          }
+        },
+        {
+          "title": "历史行政处罚",
+          "text": "请使用企查查历史信息（先核实企业认证权限），核对{{company}}历史行政处罚，列决定文书号、处罚单位、日期、结果及金额。注明缺项与范围，未披露金额不作零处理，不推断当前效力。",
+          "server": "history",
+          "scenario": {
+            "id": "P22",
+            "question": "这家公司曾收到哪些行政处罚决定？处罚结果与金额分别是什么？",
+            "tools": ["get_historical_admin_penalty"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）。历史存档需企业认证并核对权限。",
+            "aliases": ["历史行政处罚", "历史处罚", "过往处罚", "处罚决定书", "处罚金额", "处罚结果"],
+            "path": "/data/qcc-history/get_historical_admin_penalty",
+            "success": "处罚单位、日期、结果能按文书号核对。缺少处罚金额时不计为零。"
+          }
+        },
+        {
+          "title": "董监高风险因子概览",
+          "text": "请使用企查查，用{{company}}和董监高姓名{{person}}核对本人，重名未消除则暂停。按风险因子列条数及覆盖范围，标出缺项，不追加明细查询。",
+          "server": "executive",
+          "scenario": {
+            "id": "P23",
+            "question": "如何核对这家公司某位高管名下有哪些风险记录？",
+            "tools": ["get_executive_risk_scan"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）和 personName（董监高姓名）。",
+            "aliases": ["董监高风险扫描", "董监高个人风险", "高管风险", "高管风险扫描", "董监高风险因子", "高管同名核查"],
+            "path": "/data/qcc-executive/get_executive_risk_scan",
+            "success": "人员与任职企业可对应，风险因子与数量可核对。身份有歧义时不归因给具体个人。"
+          }
+        },
+        {
+          "title": "担任法定代表人",
+          "text": "请使用企查查，用{{company}}与董监高姓名{{person}}确认身份，身份存疑则暂停。列其担任法定代表人的企业、企业状态及任职起止时间，注明范围和缺项。",
+          "server": "executive",
+          "scenario": {
+            "id": "P24",
+            "question": "这家公司的一名高管还在哪些企业担任法定代表人？",
+            "tools": ["get_executive_legal_rep_roles"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）和 personName（董监高姓名）。可选 cursor（后续页游标）。",
+            "aliases": ["担任法定代表人", "高管担任法人", "法定代表人任职", "法代任职", "高管法定代表人"],
+            "path": "/data/qcc-executive/get_executive_legal_rep_roles",
+            "success": "目标人员身份明确，企业与法定代表人角色对应，不能仅凭同名或企业状态推断任期。"
+          }
+        },
+        {
+          "title": "在外任职",
+          "text": "请使用企查查，用{{company}}和董监高姓名{{person}}核对身份，歧义未解则暂停。整理其在外任职的企业、职位及起止时间，注明范围和缺项。",
+          "server": "executive",
+          "scenario": {
+            "id": "P25",
+            "question": "这家公司的一名高管还在哪些企业任职，分别是什么职位？",
+            "tools": ["get_executive_positions"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）和 personName（董监高姓名）。可选 cursor（后续页游标）。",
+            "aliases": ["在外任职", "高管任职", "董监高任职", "对外任职", "兼职企业", "高管职位"],
+            "path": "/data/qcc-executive/get_executive_positions",
+            "success": "每家企业的职位和任职时间可核对，任期缺失时不自行判断在任或离任。"
+          }
+        },
+        {
+          "title": "关联企业与角色",
+          "text": "请使用企查查，用{{company}}和董监高姓名{{person}}核对身份，身份存疑则暂停。按企业列关联角色、状态及持股比例，注明范围和缺项，勿推定控制关系。",
+          "server": "executive",
+          "scenario": {
+            "id": "P26",
+            "question": "这家公司的一名高管关联了哪些企业？与每家企业是什么关系？",
+            "tools": ["get_executive_related_companies"],
+            "input": "必填 searchKey（企业全称或统一社会信用代码）和 personName（董监高姓名）。可选 cursor（后续页游标）。",
+            "aliases": ["全部关联企业", "高管关联企业", "董监高关联企业", "关联角色", "个人关联公司", "高管持股"],
+            "path": "/data/qcc-executive/get_executive_related_companies",
+            "success": "目标人员身份、关联企业和角色有依据。仅返回部分记录时明确标注，关联关系不能直接认定为控制关系。"
+          }
+        },
+        {
+          "title": "同名与曾用名核验",
+          "text": "请使用企查查，核对「{{company}}」的登记全称、统一社会信用代码、成立日期及返回的曾用名。结合原材料日期判断能否对应，名称相同不能证明主体相同。缺少标识或更名依据时请暂停，说明还缺什么。",
+          "server": "company",
+          "scenario": {
+            "id": "X01",
+            "question": "以前的企业和今天的同名公司，怎样核对是否为同一主体？",
+            "tools": ["get_company_registration_info"],
+            "input": "searchKey 填企业全称或统一社会信用代码。一次只核一个确定主体，优先使用原材料中的代码。",
+            "aliases": ["同名公司", "同名企业", "公司重名", "曾用名", "公司更名", "合同主体", "统一社会信用代码", "企业身份", "工商登记", "以前叫什么", "同名", "更名"],
+            "path": "/data/qcc-company/get_company_registration_info",
+            "success": "用双方可核的主体代码、登记时间和名称沿革比对。只出现一个曾用名时不能推断完整历史。"
+          }
+        }
       ]
     },
     {
@@ -90,10 +442,62 @@
         { "serverKey": "case", "url": "https://agent.qcc.com/mcp/case/stream", "serverName": "qcc-case", "transport": "streamable-http", "headers": {} }
       ],
       "prompts": [
-        { "title": "法规检索", "text": "检索与「{{topic}}」相关的法律法规", "server": "regulation" },
-        { "title": "法条检索", "text": "检索与「{{topic}}」相关的法条原文", "server": "regulation" },
-        { "title": "司法案例检索", "text": "检索与「{{topic}}」相关的司法案例", "server": "case" },
-        { "title": "权威案例检索", "text": "检索与「{{topic}}」相关的权威司法案例", "server": "case" }
+        {
+          "title": "法规检索",
+          "text": "用企查查检索与「{{topic}}」相关的法规，列出名称、发文机关、发布日期、施行日期和效力状态，附可核对的出处。未返回的字段请标明，不能据发布日期推断效力。",
+          "server": "regulation",
+          "scenario": {
+            "id": "P27",
+            "question": "和这个主题有关的法规有哪些，哪些还有效？",
+            "tools": ["get_legal_regulation_search"],
+            "input": "keyword 填法律主题或法规名。若要限定时点，分别指定发布日期或施行日期范围。",
+            "aliases": ["法律法规", "法规检索", "法规查询", "现行有效", "法规时效", "发文机关"],
+            "path": "/legal/qcc-legal-regulation/get_legal_regulation_search",
+            "success": "能逐项核对法规名称、时间及效力出处。缺少效力依据的法规保留待核。"
+          }
+        },
+        {
+          "title": "法条检索",
+          "text": "用企查查检索「{{topic}}」对应的法条，列明法规名、条号、版本和出处，将原文与解释分开。若只取得摘要，标明原文待核，不补写原文。",
+          "server": "regulation",
+          "scenario": {
+            "id": "P28",
+            "question": "这个规定出自哪部法律的哪一条，能查到条文原文吗？",
+            "tools": ["get_legal_article_search"],
+            "input": "keyword 填条文关键词，可用 regulationName 指定法规名。需要核对特定版本时另查详情。",
+            "aliases": ["法条检索", "条文原文", "法条原文", "法律条款", "条文出处", "法条查询"],
+            "path": "/legal/qcc-legal-regulation/get_legal_article_search",
+            "success": "条文原文可对应至法规及条号，并注明版本依据。仅有摘要或条号时未完成原文核对。"
+          }
+        },
+        {
+          "title": "司法案例检索",
+          "text": "用企查查按「{{topic}}」检索普通司法案例，列出案号、法院、裁判日期、案由及出处，说明检索范围。未返回的字段逐项注明，不将检索未命中写成没有相关案件。",
+          "server": "case",
+          "scenario": {
+            "id": "P29",
+            "question": "类似纠纷有哪些公开裁判案例，案号和裁判法院是什么？",
+            "tools": ["get_judicial_case_search"],
+            "input": "keyword 填争议主题。精确定位可用 caseNo 指定案号，party 指定当事人。",
+            "aliases": ["司法案例", "普通案例", "类案检索", "裁判文书检索", "案号查询", "裁判法院"],
+            "path": "/legal/qcc-legal-case/get_judicial_case_search",
+            "success": "能按案号和法院核对案例与主题的关联。缺少出处、主体不明或无匹配时说明限制。"
+          }
+        },
+        {
+          "title": "权威案例检索",
+          "text": "用企查查检索「{{topic}}」的权威司法案例，按返回的案例类型列出案号、发布来源及裁判要旨。缺少分类依据时不自行评定权威等级，不用普通案例替代。",
+          "server": "case",
+          "scenario": {
+            "id": "P30",
+            "question": "这个争议有没有指导性案例、公报案例或典型案例可供参考？",
+            "tools": ["get_judicial_authoritative_case_search"],
+            "input": "keyword 填争议主题。需限定案例类型时用 referenceLevel 数组，按返回分类核对。",
+            "aliases": ["权威案例", "指导性案例", "公报案例", "典型案例", "入库案例", "裁判要旨"],
+            "path": "/legal/qcc-legal-case/get_judicial_authoritative_case_search",
+            "success": "每条案例的分类、出处与裁判要旨有依据。检索无结果或权威类型无法确认时单列。"
+          }
+        }
       ]
     },
     {
@@ -124,9 +528,48 @@
         { "serverKey": "tender", "url": "https://agent.qcc.com/mcp/tender/stream", "serverName": "qcc-tender", "transport": "streamable-http", "headers": {} }
       ],
       "prompts": [
-        { "title": "招投标检索", "text": "检索与「{{keyword}}」相关的招投标、采购和中标标讯", "server": "tender" },
-        { "title": "拟建项目检索", "text": "检索与「{{keyword}}」相关的拟建项目", "server": "tender" },
-        { "title": "企业招投标检索", "text": "查询 {{company}} 相关的招标、投标、中标和采购标讯", "server": "tender" }
+        {
+          "title": "招投标检索",
+          "text": "用企查查检索「{{keyword}}」相关标讯，区分采购、招标、候选公示和中标结果，列出项目、公告日期、金额口径及来源。注明返回范围，不能将预算当作中标额。",
+          "server": "tender",
+          "scenario": {
+            "id": "P31",
+            "question": "有哪些相关采购、招标和中标公告，分别是什么时候发布的？",
+            "tools": ["search_tenders"],
+            "input": "keywords 填项目关键词数组，多个词按或匹配。beginDate 和 endDate 限定公告发布时间。",
+            "aliases": ["招投标检索", "采购公告", "招标公告", "中标公告", "中标结果", "标讯查询"],
+            "path": "/tender/qcc-tender/search_tenders",
+            "success": "项目、公告类型和发布日期可追溯，预算与中标金额分列。只有候选公示时中标结果待核。"
+          }
+        },
+        {
+          "title": "拟建项目检索",
+          "text": "用企查查检索「{{keyword}}」相关拟建项目，列出项目名称、地区、建设单位、阶段、审批进度及来源日期。缺失项标明未取得，不从立项推断已招标或已开工。",
+          "server": "tender",
+          "scenario": {
+            "id": "P32",
+            "question": "哪些拟建项目和这个方向有关，审批到了哪一步？",
+            "tools": ["search_proposed_projects"],
+            "input": "keywords 填拟建项目关键词数组。需要时限定地区或信息发布时间范围。",
+            "aliases": ["拟建项目", "项目立项", "前期项目", "项目审批", "审批进度", "建设单位"],
+            "path": "/tender/qcc-tender/search_proposed_projects",
+            "success": "能依据来源和日期核对项目阶段，未披露的进度保持未知。仅有招标公告不算完成拟建项目核验。"
+          }
+        },
+        {
+          "title": "企业招投标检索",
+          "text": "用企查查定位「{{company}}」的标讯企业，重名先确认。用返回的企业ID查相关公告，分列招采、投标、候选和中标，附公告日期、金额及出处。仅有投标记录不能认定中标。",
+          "server": "tender",
+          "scenario": {
+            "id": "P33",
+            "question": "这家公司参与过哪些招投标项目，哪些项目实际中标了？",
+            "tools": ["search_companies", "search_company_tenders"],
+            "input": "先用 keywords 数组查企业全称，核准唯一主体。再将标讯返回的企业 ID 填入 id，不直接传名称或信用代码。",
+            "aliases": ["企业招投标", "企业中标", "公司中标", "中标项目", "中标记录", "投标记录", "标讯企业"],
+            "path": "/tender/qcc-tender/search_company_tenders",
+            "success": "主体、项目和企业角色一致，实际中标有结果公告支持。主体歧义或只有候选信息时保留待核。"
+          }
+        }
       ]
     },
     {
@@ -162,9 +605,51 @@
         }
       ],
       "prompts": [
-        { "title": "解析在线文档", "text": "解析这份在线文档：请把公网可访问的 PDF 或图片 URL 粘贴到这里，并输出 Markdown 与关键字段。", "server": "document" },
-        { "title": "解析上传文件", "text": "解析我在对话中上传或粘贴的这份 PDF 或图片，提取正文、表格和关键字段。", "server": "document-local" },
-        { "title": "解析本机文件", "text": "解析本机文件：请把文件路径替换为 ~/Desktop/example.pdf，并输出 Markdown 与结构化摘要。", "server": "document-local" }
+        {
+          "title": "解析在线文档",
+          "text": "确认解析权限和费用后，用企查查远程文档服务解析公网直链「{{url}}」。处理中按原任务编号查结果，勿重复提交。完成后输出 Markdown 及关键字段，标注无法辨认处。",
+          "server": "document",
+          "variables": [{"name": "url", "label": "公开文档直链", "placeholder": "请勿填写带访问凭据的地址", "required": true}],
+          "scenario": {
+            "id": "P34",
+            "question": "如何从一个公开的 PDF 或图片链接提取正文、表格和关键字段？",
+            "tools": ["parse_document", "get_parse_result"],
+            "input": "file_url 填单个可直接读取的公网 HTTP(S) 文档链接。不要提交登录页、内网链接或本机路径。处理中用原 task_id 查询。",
+            "aliases": ["在线文档解析", "在线文档", "PDF链接", "图片链接", "文档直链", "在线OCR"],
+            "path": "/doc/examples/parse_document",
+            "success": "解析完成且正文、表格和字段可与原件核对。只返回任务编号或仍在处理中时不算完成。"
+          }
+        },
+        {
+          "title": "解析上传文件",
+          "text": "请确认附件「{{file}}」可读取，说明将上传至企查查。获得上传同意并确认权限和费用后，用本地文档服务提交。处理中凭原任务编号查询，完成后提取正文和表格，标明不清晰处。",
+          "server": "document-local",
+          "variables": [{"name": "file", "label": "对话附件", "placeholder": "请确认宿主能取得这份附件的路径", "required": true}],
+          "scenario": {
+            "id": "P35",
+            "question": "怎样提取我在会话里上传的 PDF 或图片里的文字和表格？",
+            "tools": ["parse_document", "get_parse_result"],
+            "input": "原会话附件不会随草稿带入。请在目标会话重新附上文件或提供宿主可读的路径。本地 Agent 需 Node.js 20+。file_path 取宿主可读的本机附件路径，无法取得时先停止。异步查询用原 task_id。",
+            "aliases": ["解析上传文件", "对话附件", "上传PDF", "粘贴图片", "附件识别", "提取表格"],
+            "path": "/doc#doc-local",
+            "success": "确认上传许可及目标附件后，正文和表格可按原件校对。仅收到附件或任务编号时不算解析成功。"
+          }
+        },
+        {
+          "title": "解析本机文件",
+          "text": "核对本机文件「{{path}}」，说明将上传至企查查。获同意并确认权限和费用后，用本地文档服务提交。处理中按原任务编号查询，完成后输出 Markdown 和摘要，标注缺项。",
+          "server": "document-local",
+          "variables": [{"name": "path", "label": "本机文件路径", "placeholder": "填写允许上传至企查查的文件路径", "required": true}],
+          "scenario": {
+            "id": "P36",
+            "question": "我电脑上的 PDF 或扫描图片怎样转成 Markdown 和结构化摘要？",
+            "tools": ["parse_document", "get_parse_result"],
+            "input": "本地 Agent 需 Node.js 20+。file_path 填用户指定且可读取的单个文件路径，不传给远程链接入口。异步查询用原 task_id。",
+            "aliases": ["本机文件", "本地文件解析", "本地PDF", "扫描件识别", "图片转文字", "文档转Markdown"],
+            "path": "/doc#doc-local",
+            "success": "经同意上传的文件与指定路径一致，Markdown 和摘要可回查原件。路径不可用或解析失败时明确说明。"
+          }
+        }
       ]
     },
     {

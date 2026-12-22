@@ -9,7 +9,8 @@ const anchor = process.env.DSH_SESSION_HOST_INTEGRATION_ANCHOR;
 let host;
 if (anchor) {
   const require = createRequire(anchor);
-  assert.equal(require('@deepseek-ai/dsh-tools/package.json').version, '0.2.3-alpha.3');
+  assert.equal(require('@deepseek-ai/dsh-tools/package.json').version,
+    process.env.DSH_SESSION_HOST_VERSION ?? '0.2.3-alpha.3');
   const load = (name) => import(pathToFileURL(require.resolve(name)).href);
   host = {
     ...await load('@deepseek-ai/cordis'),
@@ -21,7 +22,7 @@ if (anchor) {
 
 // Exercise the published registry, prompt projection, scope restrictions and
 // dispatcher with local tools and no credentials, model, or live MCP server.
-test('alpha.3 session tools are hidden, activated per Agent, and guarded at dispatch', {
+test('session tools are hidden, activated per Agent, and guarded at dispatch', {
   skip: !host, timeout: 20000,
 }, async () => {
   const root = new host.Context();

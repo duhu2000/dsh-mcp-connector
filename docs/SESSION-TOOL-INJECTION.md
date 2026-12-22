@@ -8,12 +8,36 @@
 
 - **始终注入**：兼容旧版的默认模式。工具在满足启用状态、Workspace 范围和治理规则时对 Agent 可见。
 - **按会话启用（实验）**：连接保持在线，但业务工具默认不进入 Agent 工具集；只在当前会话显式激活精确工具名后临时可见。
+- **指定会话可用**。只向名单内的会话提供这条连接的工具。按本机连接配置持久化，不受临时激活计时器影响。
 
-旧连接在升级后仍按“始终注入”处理。模式会进入本机脱敏导出和快照，但不包含会话激活状态。OAuth 导出只携带连接引用和模式偏好；目标设备重新授权后需重新选择该模式。
+未指定模式的旧连接在升级后仍按“始终注入”处理。模式会进入本机脱敏导出和快照，但不包含会话激活状态。OAuth 导出只携带连接引用和模式偏好；目标设备重新授权后需重新选择该模式。
+
+## 指定会话可用
+
+在“已安装”选中该模式，添加当前会话或搜索、多选会话，预览并确认。返回“管理会话”可撤权。“仅看已选”包括已无法列出的旧项。清空后所有会话均不可用。详见[用户手册](USER-GUIDE.md)。
+
+- 连接仅保存 `injectionMode` 为 `session-allowlist` 和 `sessionAllowlist.sessionIds`。以执行 Agent 的精确 ID 为准，缺失、冲突或名单损坏时拒绝。目录、标题、固定状态和父会话均不授予权限。
+- 只有通过 Host 验证的浏览器所有者可以管理名单。面板按需请求客户端获准列出的会话元数据，保存新增项时校验 Host 会话头。插件不读取会话正文，不提供全局枚举接口。机器凭据、受限访问者或缺少可靠身份的旧版界面无法设置名单。
+- 工作区范围、连接停用、治理拒绝和 Host 审批继续生效。智能模式只能进一步限制访问。分叉、侧边会话和子代理均需单独授权，即使继承了智能模式也一样。更改受限连接、恢复相关快照或调整相关策略请在面板中操作。
+- 撤权会刷新活跃 Agent 并阻止后续派发。已发送给模型的历史和已经到达服务的请求无法撤回。脱敏导出不含名单，导入后需重选。本机快照可恢复完整名单，回滚前请核对授权。不要用不识别新模式的旧版插件直接打开含新记录或快照的存储。
+
+- 关闭持久化时，已保存在磁盘的连接仍沿用原名单。请先开启持久化，再修改长期权限或断开受限连接。新建的纯内存连接可设置名单，重启后连接和名单一起消失。
+- 本版本的多个 Host 共享同一 DSH 单文件 JSON 存储时，名单变更后，旧实例会拒绝受影响的调用和整个存储域的写入。请重新加载旧实例，再继续操作。派发会直接核对存储，其他进程的工具列表可能稍后刷新。请勿与旧版写入程序共用该文件。异常退出后如果持续提示存储被占用，先退出所有共用该存储的 Host，确认无写入进程后再清理同目录的 `mcp_connector.json.session-write.lock`。
+- 名单损坏时，插件保留原记录并阻止相应工具。无法确定归属时会阻止所有 MCP 业务工具。请先备份存储，修复异常记录或从可信备份恢复后重启。
+
+### Selected sessions only
+
+Under **Installed**, select **Selected sessions only**, then add the current session or search and select several. Review the changes and save. Use **Manage sessions** to revoke access. **An empty list blocks everyone.** [Step-by-step guide](USER-GUIDE.md)
+
+Only an authenticated Host browser owner can edit this list. The picker uses Host-listed metadata and checks new IDs against session headers. It reads no messages. A saved connection matches the exact executing session ID without activation or expiry. Titles, directories, pins and parent sessions confer no rights. Forks, side sessions and subagents each need their own entry. Missing or conflicting identity and malformed lists deny access.
+
+Workspace scope, governance, connection state, smart loading and Host approval still apply. Revocation blocks subsequent dispatch, including calls based on earlier tool definitions. It cannot recall past results or requests already sent. Redacted imports require a new selection. A protected local snapshot restores the original grants. Older builds may reject storage containing a new-mode connection or snapshot.
+
+With persistence off, existing disk-backed session policies are read-only. New in-memory connections and their lists expire on restart. When several Hosts running this version share one DSH JSON file, a policy change blocks affected calls and all writes from stale instances until reload. Dispatch checks storage directly. Tool lists in other processes may refresh later. Never mix writers from older builds. If a crash leaves a persistent lock, stop all Hosts sharing the file and confirm no writer remains before clearing `mcp_connector.json.session-write.lock`. Invalid records stay on disk. Repair them or restore a trusted backup before restarting.
 
 ## 在对话中激活
 
-对话元工具 `mcp_connector_session_tools` 支持：
+以下操作只用于“按会话启用（实验）”。对话元工具 `mcp_connector_session_tools` 支持：
 
 1. `status`：查看当前会话的 revision、激活工具和到期时间。
 2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；不会执行业务工具。
@@ -23,9 +47,17 @@
 
 激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。TTL 为 1–30 分钟，默认 30 分钟。
 
+### `/mcp` 命令
+
+`/mcp` 是用户在会话中显式执行的斜杠命令（模型不能代为触发），只管理“按会话启用（实验）”连接的临时激活：
+
+- `/mcp` 列出可见连接与可用分组；`/mcp add <selector>...`（兼容旧写法 `/mcp <selector>...`）激活；`/mcp drop` 撤销当前会话的全部临时激活；`/mcp drop <selector>...` 定向撤销。“指定会话可用”连接及其名单不受 `/mcp` 管理。
+- 选择器：`server:<serverName>` 只按可见连接的 serverName 精确匹配，不展开分组，也不匹配连接 key；`group:<别名>` 或 `@<别名>` 按分组别名展开（不区分大小写）；裸名依次按可见连接的 serverName、连接 key、分组别名兜底，存在同名时先命中的一项生效（例如同名连接与分组只激活该连接），需要明确语义时请使用 `server:`、`group:` 或 `@` 前缀。含空格、逗号或引号的选择器请加引号。
+- 用户显式执行 `server:`、`group:` 或 `@` 目标时，授权的是**该连接或该分组内当前 Host 已观测且治理策略允许的全部工具**，并非单个工具名；激活时按当时策略裁剪，后续变更仍经过每 Agent 限制与执行边界校验。这与上文 `mcp_connector_session_tools` 由模型按精确 `publicName` 搜索、预览、确认并激活的路径不同，仍受 TTL、Workspace、停用、治理 `deny` 与 Host 审批等全部边界约束。
+
 ## 安全边界
 
-有效工具必须同时满足：
+临时激活的工具必须同时满足：
 
 ```text
 Host 已观察到
