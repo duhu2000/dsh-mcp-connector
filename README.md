@@ -179,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.132（2026-12-23）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.133（2026-12-23）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -202,12 +202,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 重复执行安装命令即可升级。安装或升级后需完全退出并重启 DeepSeek Harness Desktop；使用 `dsh web` 时需先停止原进程再启动，`EADDRINUSE 127.0.0.1:3080` 表示已有实例正在运行。
 
+### 升级到 0.2.133
+
+- 先备份配置和本机存储。共用同一存储的 Desktop 和 Web 实例请统一升级、完全退出并重启。脱敏导出不含会话名单，导入后请重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的访问权。
+- 核对 `serverName`。DSH 仅支持 1 至 32 个英文字母、数字、下划线或连字符。旧记录不合规时会保留，但启动时会跳过。可保留显示名，换用合规且唯一的标识重新配置，再核对工作区、治理规则和会话名单。
+- 远程目录下载仍支持代理。从 URL 安装定义以及远端连接的校验、工具发现、OAuth 和旧版 SSE 桥接会校验公网目标。代理路径无法验证最终地址时，请求会被拒绝，不会自动改为直连。仅在网络策略允许时，为相应域名设置 `NO_PROXY`。
+
 ## 使用
 
 1. 点击左侧“MCP连接器”，或从“设置 → 插件 → 插件配置 → MCP连接器”点击“打开 MCP连接器”。
 2. 在市场中选择连接器，确认“当前项目”或“所有项目（全局）”，再完成授权或配置。
 3. 打开卡片详情，可点击示例 Prompt 的发送按钮，在当前工作区创建/复用空白会话并写入草稿。已有文字或附件时会保留原草稿并另建会话；核对后再自行发送。
-4. 在“已安装”或对话工具中查看、停用、恢复或断开连接。
+4. 在“已安装”中查看、停用、恢复或断开连接。使用“指定会话可用”的连接由宿主所有者在面板管理。其他连接也可通过已启用的对话管理工具操作。
 5. 连接后打开“工具”页，按工具名或描述查找能力，使用连接/服务筛选定位来源；授权、费用及正式调用仍由相应服务与 DSH Host 管理。
 
 连接成功后，工具按 `mcp__<serverName>__*` 前缀提供给模型。
@@ -297,7 +303,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
 | 治理与执行 | Connection / Server / Tool allow/deny，预览、revision 提交与回滚；暂无工具试运行 |
-| 会话注入 | 默认 always；可对单条连接显式选择 session，由 Host restriction + guard 按 Agent 隔离，内存 TTL 最长 30 分钟 |
+| 会话注入 | 默认“始终注入”。“按会话启用”临时激活最长 30 分钟。“指定会话可用”仅限名单内的会话，分叉和子代理需单独授权。 |
 
 插件负责目录、授权、连接记录、官方客户端条目、治理规则、只读健康检查、工具发现和诊断；DSH Host 与官方 MCP 客户端负责 transport、stdio 子进程、工具注册、正式工具执行及权限/审批链。治理通过 Host 官方 restriction/guard 生效，插件不会从浏览器旁路调用 MCP 工具。详细状态语义、限制与排障见[用户手册第 7–10 节](docs/USER-GUIDE.md#75-如何理解连接诊断)。
 
@@ -316,7 +322,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.132`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.132](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.132)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.133`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.133](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.133)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。

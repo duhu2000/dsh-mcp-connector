@@ -165,7 +165,7 @@ As of 2026-12-02, the public Registry publishes 145 connector descriptors. After
 | Connection diagnostics and last-success cache |  |
 | ![Connection diagnostics](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/en/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.132 (2026-12-23), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
+<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.133 (2026-12-23), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
 
 ## Installation
 
@@ -188,12 +188,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 Run the same command again to upgrade. Fully quit and restart DeepSeek Harness Desktop after installation or upgrade. For `dsh web`, stop the original process before starting it again; `EADDRINUSE 127.0.0.1:3080` means another instance is already listening.
 
+### Upgrading to 0.2.133
+
+- Back up your configuration and local storage first. Upgrade all Desktop and Web instances that share storage together, then fully quit and restart each one. Redacted exports omit session IDs. Select sessions again after import. Local snapshots restore the original list and may grant access again to sessions you removed.
+- Check `serverName`. DSH accepts 1–32 ASCII letters, digits, underscores or hyphens. The connector keeps incompatible records in storage and skips them at startup. You can keep the display name. Reconfigure the connection with a valid, unique identifier and check its workspace, governance rules and session list.
+- Remote catalog downloads still support proxies. When installing a definition from a URL or handling validation, tool discovery, OAuth or legacy SSE bridging for a remote connection, the connector checks that the destination is public. If it cannot verify the destination through a proxy, it refuses the request without switching to a direct connection. Add the destination to `NO_PROXY` only if your network policy permits direct access.
+
 ## Usage
 
 1. Select **MCP Connector** in the primary sidebar, or choose **Open MCP Connector** from **Settings → Plugins → Plugin Configuration → MCP Connector**.
 2. Choose a connector, confirm **Current project** or **All projects (global)**, and complete authorization or configuration.
 3. Open its details to inspect tools or send an example prompt to a conversation draft in the current workspace. Only an empty draft is reused; existing text or attachments are preserved and the example goes into a separate conversation. Review the draft before submitting it yourself.
-4. Use Installed or the conversation tools to enable, disable, inspect, or disconnect a connection.
+4. Use **Installed** to enable, disable, inspect or disconnect a connection. The Host owner manages **Selected sessions only** connections in the panel. For other connections, you can also use conversation management tools when enabled.
 5. After connecting, open **Tools** to search by tool name or description and filter by connection or service. Provider authorization, fees, and actual execution remain under the provider and DSH Host.
 
 Connected tools are exposed to the model with the `mcp__<serverName>__*` prefix.
@@ -290,7 +296,7 @@ This is a deliberate security trade-off, not an oversight: `frame-ancestors` can
 | Configuration scope | Workspace project / profile global, with Host enforcement, impact preview, copy/move, and revision rollback |
 | Configuration exchange | JSON import, redacted export, up to 20 local snapshots, preview, and atomic restore |
 | Governance and execution | Connection / Server / Tool allow/deny with preview, revision commits, and rollback; no tool trial yet |
-| Session injection | Existing connections default to always; an explicit session mode uses per-Agent Host restriction + guard with a memory-only TTL of at most 30 minutes |
+| Session injection | **Always inject** is the default. **Enable per session** activates tools for up to 30 minutes. **Selected sessions only** limits access to listed sessions. Forks and subagents need separate grants. |
 
 The plugin owns the catalog, authorization, connection records, governance rules, official-client provisioning, read-only health checks, tool discovery, and diagnostics. DSH Host and the official MCP client own transport, stdio subprocesses, tool registration, real tool execution, and permission/approval flows. Governance uses the Host's official restriction/guard boundary; the plugin never invokes MCP tools from the browser. See the [user guide](docs/USER-GUIDE.md#75-如何理解连接诊断) for status semantics, limitations, and troubleshooting.
 
@@ -309,7 +315,7 @@ npm run dev:ui
 
 Every Registry merge regenerates `catalog-stats.json`; an hourly workflow in this repository synchronizes the Chinese and English product copy plus a local stats snapshot. The static npm README updates with package releases, while the live badges above read the Registry directly and therefore stay current without another npm release.
 
-<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.132`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.132](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.132).<!-- /generated:version -->
+<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.133`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.133](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.133).<!-- /generated:version -->
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md) for the Desktop release checklist.
 
