@@ -65,8 +65,12 @@ test('scheduleStatusRefresh 保留滚动，其余调用点保持默认归零', (
   assert.match(uiSource, /else await loadInstalled\(\{ preserveScroll: true \}\);/);
   const preservedCalls = uiSource.match(/loadInstalled\(\{ preserveScroll: true \}\)/g) ?? [];
   assert.equal(preservedCalls.length, 1, '只有 SSE 状态刷新走 preserveScroll');
-  const bareAwaitCalls = uiSource.match(/await loadInstalled\(\);/g) ?? [];
-  assert.equal(bareAwaitCalls.length, 5, '编辑配置 / 本地参数 / 重命名 / 迁移两处仍不保留滚动');
+  const handler = name => uiSource.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0];
+  for (const action of ['submitReconfigure', 'submitLocalOverrides', 'submitRename', 'migrateLegacy', 'scanLegacy', 'confirmRecordLaunch', 'toggle']) {
+    assert.match(handler(action), /await loadInstalled\(\);/, action);
+  }
+  // 重新连接及其 stdio 确认分支均按当前页面刷新，已安装页仍走默认归零。
+  assert.match(handler('reconnect'), /else await refresh\(\);/);
   assert.match(uiSource, /function refresh\(\) \{ return view === 'tools' \? loadToolExplorer\(\) : view === 'market' \? loadMarket\(\) : loadInstalled\(\); \}/);
 });
 

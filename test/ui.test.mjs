@@ -63,7 +63,11 @@ test('首次连接参数入口仅展示于无凭据 stdio；失败留在原表�
   const connectEnd = uiSource.indexOf('    confirmConnect()', connectStart);
   const connect = uiSource.slice(connectStart, connectEnd);
   assert.match(connect, /localOverrides \? \{ localOverrides \} : \{\}/);
-  assert.ok(connect.indexOf('if (r.ok) {') < connect.indexOf('closeModal();'));
+  // 连接成功才关闭弹窗并进入后续流程；失败必须留在原表单（复审 P1-3 新增的
+  // 「被门禁拦下 → 就地确认」分支会在成功重试后再关闭，语义不变）。
+  const okBranch = connect.indexOf('if (r.ok) {');
+  assert.ok(okBranch > 0, '连接流程必须保留 if (r.ok) 分支');
+  assert.ok(connect.indexOf('closeModal();', okBranch) > okBranch, '成功分支内必须先 closeModal 再继续');
 });
 
 test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍可选择始终注入', () => {
@@ -110,6 +114,11 @@ test('installed rows localize pending visibility and retry only the current conn
     const record = { key: 'json-reports', injectionMode: 'session-allowlist', sessionVisibilityPending: true };
     const html = rowHtml(record);
     assert.match(html, warning);
+    const gated = rowHtml({ ...record, stdioGateState: 'pending' });
+    assert.match(gated, warning);
+    for (const action of ['editSessionAllowlist', 'retrySessionVisibility', 'confirmRecordLaunch']) {
+      assert.ok(gated.includes(action + '(&quot;json-reports&quot;'));
+    }
     assert.ok(html.includes('retrySessionVisibility(&quot;json-reports&quot;, this)">' + button));
     assert.match(rowHtml({ ...record, injectionMode: 'always' }), warning);
     assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false }), /retrySessionVisibility/);
@@ -349,21 +358,23 @@ for (const locale of ['zh-CN', 'en']) {
   });
 }
 
-function reconnectPanel(view, call) {
-  const handlers = ['showConnectionTools', 'reconnect'].map(name =>
+function reconnectPanel(view, call, confirmDialog = () => true) {
+  const handlers = ['showConnectionTools', 'reconnect', 'toggle', 'confirmRecordLaunch'].map(name =>
     uiSource.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0]);
-  const helpers = ['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail'].map(name =>
+  const helpers = ['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail', 'confirmStdioLaunchFlow'].map(name =>
     uiSource.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0]);
   const listener = uiSource.slice(uiSource.indexOf("  $('#detail-try-btn').addEventListener("),
     uiSource.indexOf("  $('#detail-disconnect-btn').addEventListener("));
-  return new Function('view', 'call', 't', `
+  return new Function('view', 'call', 't', 'confirmDialog', `
     const installedItems = [{ key: 'first', connectorId: 'shared' }], marketItems = {};
     let detailConnector = { id: 'shared', connected: ['first', 'second'] }, detailLoadId = 1;
     let detailFailureState, detailNeedsReconfigure, detailReconnectKey = 'first', detailToolServers;
     const button = { addEventListener(name, callback) { this[name] = callback; } };
     const $ = selector => selector === '#detail-try-btn' ? button : { classList: { contains: () => true } };
     const workspaceParams = () => ({ workspaceId: 'workspace' });
-    const renderTools = () => {}, showToast = () => {};
+    const renderTools = () => {}, loadInstalled = () => {}, closeModal = () => {};
+    const toasts = [], showToast = (message, ok) => toasts.push({ message, ok });
+    const showModalError = message => showToast(message, false);
     const sessionInjectionIssueText = () => '';
     const loadMarket = ({ checkHealth = true } = {}) => checkHealth && call('healthCheck', {});
     const refresh = () => view === 'market' && loadMarket();
@@ -377,9 +388,55 @@ function reconnectPanel(view, call) {
       },
     } };
     ${listener}
-    return { ...window.__mcp, button, refreshOpenToolDetail };
-  `)(view, call, tZh);
+    return { ...window.__mcp, button, refreshOpenToolDetail, toasts };
+  `)(view, call, tZh, confirmDialog);
 }
+
+test('stdio confirmation refreshes only the selected connection and keeps the open detail scope', async () => {
+  const localOverrides = { argsAppend: ['--local'] };
+  const launchCommands = [{ command: 'demo', serverKey: 'one', fingerprint: 'current', localOverrides }];
+  const detail = { connectorId: 'shared', requiresManualConfirmation: true, launchCommands };
+  const scope = { connectorId: 'shared', connectionKey: 'first', workspaceId: 'workspace' };
+  for (const [action, view] of [['toggle', 'installed'], ['confirmRecordLaunch', 'installed'],
+    ['reconnect', 'installed'], ['reconnect', 'market']]) {
+    const calls = [];
+    const api = reconnectPanel(view, async (method, params) => {
+      calls.push([method, params]);
+      if (['reconnect', 'setEnabled', 'stdioPendingLaunch'].includes(method)) {
+        return { ok: method === 'stdioPendingLaunch', detail };
+      }
+      return { ok: true };
+    });
+    if (view === 'installed' && action === 'reconnect') await api.showConnectionTools('first');
+    calls.length = 0;
+    await api[action]('first', true);
+    assert.deepEqual(calls[1], ['confirmStdioLaunch', {
+      connectorId: 'shared', serverKey: 'one', acknowledgedFingerprint: 'current', localOverrides,
+    }]);
+    const probes = calls.filter(([method]) => ['healthCheck', 'toolsList'].includes(method));
+    assert.deepEqual(probes, action === 'reconnect' ? [
+      ['toolsList', scope],
+      ['toolsList', { ...scope, connectionKey: view === 'installed' ? 'first' : undefined, cachedOnly: true }],
+    ] : [['healthCheck', scope]]);
+    assert.equal(api.toasts.at(-1).ok, true);
+  }
+});
+
+test('cancelled or stale stdio confirmation never reports success or probes a server', async () => {
+  for (const accept of [false, true]) {
+    const calls = [];
+    const api = reconnectPanel('market', async (method, params) => {
+      if (!params.cachedOnly) calls.push(method);
+      if (method === 'reconnect') return { ok: false, detail: {
+        connectorId: 'shared', requiresManualConfirmation: true, launchCommands: [{ command: 'demo', serverKey: 'one' }],
+      } };
+      return { ok: false, message: 'stale command' };
+    }, () => accept);
+    await api.reconnect('first');
+    assert.deepEqual(calls, accept ? ['reconnect', 'confirmStdioLaunch'] : ['reconnect']);
+    assert.deepEqual(api.toasts, [{ message: accept ? 'stale command' : '尚未确认启动命令，连接保持未挂载', ok: false }]);
+  }
+});
 
 test('single reconnect refreshes the selected tools and keeps the open detail scope', async () => {
   for (const view of ['market', 'installed']) {
@@ -968,8 +1025,9 @@ test('连接、配置、导入或 URL 安装成功后显示克制的社区入口
   assert.match(uiSource, /\$\{t\('参与贡献'\)\}<\/a>/);
   assert.match(uiSource, /\$\{communityCtaHtml\(\)\}/);
   assert.match(connectSource, /if \(r\.ok\) \{\s*markCommunityCtaEligible\(\);/);
-  assert.equal((configureSource.match(/call\('configure'/g) || []).length, 2, '市场配置和自定义配置都必须受测');
-  assert.equal((configureSource.match(/markCommunityCtaEligible\(\);/g) || []).length, 2, '两种配置成功后都应显示 CTA');
+  // 3 = 市场配置 + 自定义配置 + 市场凭据路径确认 stdio 启动命令后的重试。
+  assert.equal((configureSource.match(/call\('configure'/g) || []).length, 3, '市场配置、自定义配置与确认后重试都必须受测');
+  assert.equal((configureSource.match(/markCommunityCtaEligible\(\);/g) || []).length, 3, '两种配置成功以及确认后重试成功都应显示 CTA');
   assert.match(importSource, /call\('enableJsonImport'[\s\S]*?if \(!result\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.match(installFromUrlSource, /call\('installFromUrl'[\s\S]*?if \(!r\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.doesNotMatch(uiSource, /openModal\([^\n]*连接顺利/);

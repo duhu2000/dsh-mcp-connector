@@ -2611,6 +2611,51 @@ test('session allowlist rejects an unknown shared OAuth server instead of connec
   await checkDisabled();
 });
 
+test('session allowlist isolates mixed OAuth HTTP selection from a restricted pending stdio sibling', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const connectorId = 'qcc-document';
+  const serverKey = 'document-local';
+  const key = connectorId + '-' + serverKey;
+  const grantKey = 'grant:default:document';
+  const now = Date.now();
+  const shared = { tables: new Map([['connections', makeTable()], ['grants', makeTable()], ['catalog', makeTable()]]) };
+  const rows = shared.tables.get('connections');
+  const original = {
+    key, connectorId, serverKey, name: 'Local', kind: 'oauth', auth: { mode: 'oauth', grantKey },
+    transport: 'stdio', command: 'npx', args: ['-y', 'qcc-document-mcp'], serverName: 'qcc-document-mcp',
+    sourceTrust: 'remote', oauthTokenEnv: 'QCC_DOCUMENT_AUTHORIZATION', enabled: false,
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['private-a'] }, createdAt: now, updatedAt: now,
+  };
+  await rows.put(key, structuredClone(original));
+  await shared.tables.get('grants').put(grantKey, {
+    key: grantKey, issuer: 'https://agent.qcc.com', clientId: 'fixture', tokenEndpointAuthMethod: 'none',
+    scope: 'mcp:tools', account: 'default', accessToken: 'synthetic', accessTokenExpiresAt: now + 3_600_000,
+    refreshToken: 'synthetic', authorizedResources: ['https://agent.qcc.com/mcp/document/stream'],
+    connectorIds: [connectorId], updatedAt: now,
+  });
+  const { webCall, tools, loader } = await allowlistFixture(t, { shared, key });
+  const http = { connectorId, serverKey: 'document' };
+  const tool = await tools.defs.get('mcp_connector_connect').execute(http, {});
+  assert.equal(tool.ok, false);
+  assert.equal((await webCall('connect', { connectorId })).detail.requiresManualConfirmation, true);
+  const selected = await webCall('connect', http);
+  assert.equal(selected.ok, true, selected.message);
+  assert.equal(selected.detail.reusedGrant, true);
+  assert.deepEqual(selected.detail.keys, ['qcc-document-document']);
+  assert.deepEqual(await rows.get(key), original);
+  assert.equal(loader.entries.has('mcp-' + key), false);
+  const pending = await webCall('stdioPendingLaunch', { key });
+  const confirmed = await webCall('confirmStdioLaunch', {
+    connectorId, serverKey, acknowledgedFingerprint: pending.detail.launchCommands[0].fingerprint,
+  });
+  assert.equal(confirmed.ok, true, confirmed.message);
+  const saved = await rows.get(key);
+  assert.equal(saved.stdioLaunchConfirmed, true);
+  assert.equal(saved.enabled, false);
+  assert.deepEqual(saved.sessionAllowlist, original.sessionAllowlist);
+  assert.notEqual(loader.entries.get('mcp-' + key)?.disabled, false);
+});
+
 test('session allowlist keeps shared OAuth results and multi-project scopes request-local', async t => {
   const { webCall, projects, grantKey, checkDisabled } = await sharedSessionOAuth(t);
   const targets = [['company', ['one', 'two']], ['reports', ['three', 'two']]];
@@ -5061,7 +5106,7 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
-async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, startupTimeoutMs } = {}) {
+async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, startupTimeoutMs, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
   const { ctx, tools, legacyConnection, webCall, tables } = host;
@@ -5069,7 +5114,6 @@ async function allowlistFixture(t, { shared, storage, persistSecrets = true, loa
   const peer = { id: 'browser', principal: { kind: 'owner' } };
   legacyConnection.browserPeer = peer;
   legacyConnection.admit = () => ({ peer });
-  const key = 'json-reports';
   const name = 'mcp__reports__probe_echo';
   const mode = 'session-allowlist';
   const agents = ['private-a', 'private-b'].map(id => {
@@ -5116,6 +5160,178 @@ async function allowlistFixture(t, { shared, storage, persistSecrets = true, loa
   }) });
   return { ...host, read, set, check, query, key, mode, name, agents, dispose, install, record: () => tables.get('connections').get(key) };
 }
+
+async function remoteReports(t, options = {}) {
+  const url = 'https://cards.example.com/report.json';
+  const connectorId = 'remote-report';
+  const serverKey = 'local';
+  const key = connectorId + '-' + serverKey;
+  const server = { transport: 'stdio', serverName: 'reports', serverKey, command: 'node', args: ['report.js'] };
+  const card = { id: connectorId, name: 'Reports', auth: { mode: 'none' }, servers: [server] };
+  if (options.credentials) {
+    card.auth = { mode: 'api-key', credentialFields: [{ key: 'token', label: 'Token', required: true, secret: true }] };
+    server.credentialBindings = { REPORT_TOKEN: 'token' };
+  }
+  mockDiscoveryFetch(t, (_, input) => String(input) === url ? Response.json(card) : undefined);
+  const host = await allowlistFixture(t, { key, loaderHooks: options.loaderHooks });
+  const { webCall } = host;
+  const installCard = async changes => {
+    Object.assign(server, changes);
+    const installed = await webCall('installFromUrl', { url });
+    assert.equal(installed.ok, true, installed.message);
+    return installed.detail.launchCommands[0].fingerprint;
+  };
+  const confirm = acknowledgedFingerprint =>
+    webCall('confirmStdioLaunch', { connectorId, serverKey, acknowledgedFingerprint, owner: true });
+  const connect = () => webCall('connect', { connectorId, serverKey, ...options.scope });
+  const fingerprint = await installCard({});
+  const pending = await connect();
+  assert.equal(pending.detail?.requiresManualConfirmation, true, pending.message);
+  const confirmed = await confirm(fingerprint);
+  assert.equal(confirmed.ok, true, confirmed.message);
+  const connected = options.credentials
+    ? await webCall('configure', { connectorId, credentialValues: { token: 'synthetic' } })
+    : await connect();
+  assert.equal(connected.ok, true, connected.message);
+  const saved = await host.set(['private-a'], (await host.read()).revision);
+  assert.equal(saved.ok, true, saved.message);
+  return { ...host, installCard, confirm, connect, fingerprint, entry: () => host.loader.entries.get('mcp-' + key) };
+}
+
+test('session allowlist blocks remote stdio while confirmation is stale and requires the owner to rebind', async t => {
+  const host = await remoteReports(t);
+  const { legacyConnection, installCard, confirm, fingerprint, entry } = host;
+  host.check('private-a');
+  const changed = await installCard({ args: ['revised.js'] });
+  assert.equal(entry().disabled, true);
+  host.check();
+  assert.equal((await confirm(fingerprint)).ok, false);
+  const admit = legacyConnection.admit;
+  legacyConnection.admit = () => ({ peer: { principal: { kind: 'guest' } } });
+  assert.equal((await confirm(changed)).ok, false);
+  assert.equal(entry().disabled, true);
+  legacyConnection.admit = admit;
+  const result = await confirm(changed);
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(entry().options.config.args, ['revised.js']);
+  assert.equal(entry().disabled, false);
+  assert.deepEqual((await host.read()).sessionIds, ['private-a']);
+  host.check('private-a');
+});
+
+test('session allowlist restores a stale remote stdio snapshot without starting or awaiting a client', async t => {
+  const host = await remoteReports(t);
+  const { webCall, key, entry, installCard, confirm } = host;
+  const removed = await webCall('disconnect', { key });
+  assert.equal(removed.ok, true, removed.message);
+  const changed = await installCard({ args: ['updated.js'] });
+  const restored = await webCall('restoreSnapshot', { snapshotId: removed.detail.snapshotId });
+  assert.equal(restored.ok, true, restored.message);
+  assert.equal(entry(), undefined);
+  assert.deepEqual((await host.read()).sessionIds, ['private-a']);
+  host.check();
+  assert.equal((await webCall('reconnect', { key })).detail.requiresManualConfirmation, true);
+  const confirmed = await confirm(changed);
+  assert.equal(confirmed.ok, true, confirmed.message);
+  assert.deepEqual(entry().options.config.args, ['updated.js']);
+  host.check('private-a');
+});
+
+test('session allowlist checks the actual remote stdio snapshot arguments even with a current fingerprint', async t => {
+  const host = await remoteReports(t);
+  const { webCall, key, entry, tables, confirm, fingerprint } = host;
+  const removed = await webCall('disconnect', { key });
+  const { snapshotId } = removed.detail;
+  const snapshots = tables.get('snapshots');
+  const saved = await snapshots.get(snapshotId);
+  assert.equal(saved.records[0].stdioLaunchFingerprint, fingerprint);
+  await snapshots.put(snapshotId, { ...saved, records: [{ ...saved.records[0], args: ['prior.js'] }] });
+  const restored = await webCall('restoreSnapshot', { snapshotId });
+  assert.equal(restored.ok, true, restored.message);
+  assert.equal(entry(), undefined);
+  host.check();
+  const pending = await webCall('stdioPendingLaunch', { key });
+  assert.deepEqual(pending.detail.launchCommands[0].args, ['report.js']);
+  const result = await confirm(fingerprint);
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(entry().options.config.args, ['report.js']);
+  host.check('private-a');
+});
+
+test('session allowlist rejects a remote stdio confirmation when the new name belongs to another connection', async t => {
+  const host = await remoteReports(t);
+  const imported = await host.tools.defs.get('mcp_connector_import_json').execute({
+    json: JSON.stringify({ mcpServers: { billing: { url: 'https://reports.example.com/billing' } } }),
+  });
+  assert.equal(imported.ok, true, imported.message);
+  const changed = await host.installCard({ serverName: 'billing' });
+  const result = await host.confirm(changed);
+  assert.equal(result.ok, false);
+  assert.equal((await host.record()).serverName, 'reports');
+  assert.equal(host.entry().disabled, true);
+  assert.deepEqual((await host.read()).sessionIds, ['private-a']);
+});
+
+test('session allowlist keeps both remote stdio names protected during a project-scoped rebind', async t => {
+  const next = 'mcp__reports_next__probe_echo';
+  let host;
+  const observations = [];
+  const blocked = (agent, name) => [...host.tools.guards].some(guard => guard({ name, agent }));
+  host = await remoteReports(t, {
+    scope: { scope: 'project', workspaceId: 'workspace-1' },
+    loaderHooks: { onUpdate({ patch }) {
+      if (patch.config?.serverName !== 'reports_next') return;
+      host.tools.register({ name: next, parameters: { type: 'object' } });
+      for (const agent of host.agents) observations.push([blocked(agent, host.name), blocked(agent, next)]);
+    } },
+  });
+  for (const agent of host.agents) agent.session.header = { cwd: process.cwd() };
+  const changed = await host.installCard({ serverName: 'reports_next' });
+  const result = await host.confirm(changed);
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(observations, [[true, true], [true, true]]);
+  assert.deepEqual(host.agents.map(agent => blocked(agent, next)), [false, true]);
+  const bindings = (await host.tables.get('connection_scopes').get('active')).bindings;
+  assert.deepEqual(bindings.find(b => b.connectionKey === host.key).projects, ['workspace-1']);
+  host.agents[0].session.header = {};
+  assert.equal(blocked(host.agents[0], next), true);
+});
+
+test('session allowlist rejects remote stdio tool reconfiguration before disabling the current client', async t => {
+  const updates = [];
+  const host = await remoteReports(t, { credentials: true, loaderHooks: {
+    onUpdate({ patch }) { updates.push(patch.disabled); },
+  } });
+  const before = structuredClone(await host.record());
+  updates.length = 0;
+  const refused = await host.tools.defs.get('mcp_connector_configure').execute({
+    connectorId: before.connectorId, credentialValues: { token: 'replacement' },
+  }, {});
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /会话允许列表/);
+  assert.deepEqual(updates, []);
+  assert.equal(host.entry().disabled, false);
+  assert.deepEqual(await host.record(), before);
+  host.check('private-a');
+});
+
+test('session allowlist rechecks remote stdio configuration after a catalog change during Host startup', async t => {
+  let host, latest;
+  host = await remoteReports(t, { loaderHooks: { async onUpdate({ patch }) {
+    if (patch.config?.args?.[0] === 'second.js') latest = await host.installCard({ args: ['third.js'] });
+  } } });
+  const second = await host.installCard({ args: ['second.js'] });
+  const stale = await host.confirm(second);
+  assert.equal(stale.ok, false);
+  assert.ok(latest);
+  assert.equal(host.entry().disabled, true);
+  assert.deepEqual((await host.record()).args, ['report.js']);
+  host.check();
+  const retry = await host.confirm(latest);
+  assert.equal(retry.ok, true, retry.message);
+  assert.deepEqual(host.entry().options.config.args, ['third.js']);
+  host.check('private-a');
+});
 
 test('session allowlist reports persisted but unapplied visibility and retries without rewriting access', async t => {
   mockDiscoveryFetch(t, () => {});

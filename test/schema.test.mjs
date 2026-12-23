@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   connectionRecordSchema,
+  connectionSnapshotSchema,
   normalizeConnectorDescriptor,
   normalizeConnectionRecord,
   serverRefSchema,
@@ -432,6 +433,35 @@ test('serverName is checked after normalization without truncating identities or
     const { records } = normalizeJsonImport({ mcpServers: { [longer]: { ...input, serverName: boundary } } });
     assert.equal(records[0].key, 'json-' + boundary);
     assert.equal(records[0].name, longer);
+  }
+});
+
+test('本机快照保留 stdio 启动确认和会话名单，手工与 JSON 导入不沿用授权', () => {
+  const record = {
+    ...buildManualRecord({ name: 'Reports', transport: 'stdio', command: 'node' }),
+    sourceTrust: 'remote', stdioLaunchConfirmed: true, stdioLaunchFingerprint: 'fixture',
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['session-a'] },
+  };
+  const snapshot = connectionSnapshotSchema.parse({
+    key: 'previous', reason: 'update', createdAt: 1, updatedAt: 1,
+    targetKeys: [record.key], records: [record], absentKeys: [],
+  });
+  const restored = normalizeConnectionRecord(snapshot.records[0]);
+  assert.equal(restored.sourceTrust, 'remote');
+  assert.equal(restored.stdioLaunchConfirmed, true);
+  assert.equal(restored.stdioLaunchFingerprint, 'fixture');
+  assert.equal(restored.injectionMode, 'session-allowlist');
+  assert.deepEqual(restored.sessionAllowlist, record.sessionAllowlist);
+  assert.throws(() => normalizeConnectionRecord({ ...restored, sessionAllowlist: undefined }), /sessionAllowlist/);
+
+  const [fromMap] = normalizeJsonImport({ mcpServers: { reports: record } }).records;
+  const [fromList] = normalizeJsonImport({ connections: [record] }).records;
+  for (const imported of [buildManualRecord(record), fromMap, fromList]) {
+    assert.equal(imported.sourceTrust, 'local');
+    assert.equal(imported.stdioLaunchConfirmed, undefined);
+    assert.equal(imported.stdioLaunchFingerprint, undefined);
+    assert.equal(imported.injectionMode, 'session-allowlist');
+    assert.deepEqual(imported.sessionAllowlist, { sessionIds: [] });
   }
 });
 
