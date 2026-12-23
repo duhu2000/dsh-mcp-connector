@@ -1419,7 +1419,7 @@ for (const compactManagementTools of [false, true]) {
   });
 }
 
-test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有续页 (#329)', async (t) => {
+async function pagedSessionFixture(t, config = {}) {
   const names = Array.from({ length: 55 }, (_, i) => `lookup_${String(i).padStart(2, '0')}`);
   mockDiscoveryFetch(t, (request) => request.method === 'tools/list'
     ? Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: names.map((name) => ({ name, inputSchema: { type: 'object' } })) } })
@@ -1433,13 +1433,18 @@ test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有�
     ? callback({ agents: { list: () => [agent] }, effect: host.ctx.effect })
     : inject(deps, callback);
   const { apply } = await import('../lib/index.js');
-  await apply(host.ctx, baseConfig());
+  await apply(host.ctx, baseConfig(config));
   const configured = await host.webCall('configure', {
     name: 'Paged', serverName: 'paged', url: 'https://paged.example/mcp', injectionMode: 'session',
   });
   assert.equal(configured.ok, true, configured.message);
   await waitFor(() => [...host.tables.get('tool_catalog').entries()].some(([key, entry]) => key === 'custom-paged' && entry.tools?.length === 55));
   const session = host.tools.defs.get('mcp_connector_session_tools');
+  return { session, agent, names };
+}
+
+test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有续页 (#329)', async (t) => {
+  const { session, agent, names } = await pagedSessionFixture(t);
   const seen = [];
   let offset = 0;
   for (let page = 0; page < 3; page += 1) {
@@ -1453,6 +1458,9 @@ test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有�
     seen.push(...result.detail.items.map((item) => item.name));
     assert.equal(result.detail.nextOffset, page === 2 ? null : offset + 20);
     const rendered = session.output.render(args, result).map((block) => block.text).join('\n');
+    const summary = `连接 "custom-paged" 的缓存中共有 55 个工具，本页返回 ${result.detail.items.length} 个`;
+    assert.ok(result.message.startsWith(summary), result.message);
+    assert.equal(rendered.split('\n')[0], result.message);
     assert.match(rendered, new RegExp(`range=${offset + 1}-${offset + result.detail.items.length}.*total=55`));
     if (page < 2) {
       assert.match(rendered, new RegExp(`nextOffset=${offset + 20}`));
@@ -1465,6 +1473,22 @@ test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有�
   }
   assert.equal(new Set(seen).size, 55);
   assert.deepEqual([...seen].sort(), [...names].sort());
+});
+
+test('精简模式的英文会话摘要区分缓存总数与本页数量，空页仍保留总数', async (t) => {
+  const { session, agent } = await pagedSessionFixture(t, { compactManagementTools: true, locale: 'en' });
+  for (const [offset, count] of [[0, 50], [50, 5], [55, 0]]) {
+    const args = { action: 'search', connectionKey: 'custom-paged', limit: 50, offset };
+    const result = await session.execute(args, { agent });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.detail.total, 55);
+    assert.equal(result.detail.items.length, count);
+    assert.equal(result.detail.unavailableCount, count);
+    const summary = `Cached tools for connection "custom-paged" (55 total, ${count} on this page)`;
+    assert.ok(result.message.startsWith(summary), result.message);
+    const rendered = session.output.render(args, result).map((block) => block.text).join('\n');
+    assert.equal(rendered.split('\n')[0], result.message);
+  }
 });
 
 test('会话搜索只统计当前可见连接的待发现和失败服务', async (t) => {
