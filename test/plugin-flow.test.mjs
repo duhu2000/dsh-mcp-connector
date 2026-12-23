@@ -3303,6 +3303,54 @@ for (const phase of ['auth pause', 'late 401', 'lost resource']) {
   });
 }
 
+for (const shared of [false, true]) {
+  test('snapshot preview warns before replacing an ' + (shared ? 'OAuth grant still in use' : 'exclusive OAuth grant'),
+    { timeout: 15000 }, async t => {
+      const tokenResources = ['company', 'ipr'];
+      const host = await rotatingSharedGrant(t, { tokenResources, seedPrivate: false });
+      setOAuthOwner(host);
+      const { webCall, tables, key, journal, logs, oauth, loader } = host;
+      const companyGrant = async () => (await tables.get('connections').get('company-main')).auth.grantKey;
+
+      // The disabled peer keeps the snapshot's grant available during reauthorization.
+      assert.equal((await webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+      assert.ok((await webCall('setEnabled', { key: 'ipr-main', enabled: false })).ok);
+      const snapshotId = (await webCall('createSnapshot')).detail.id;
+      const preview = () => webCall('previewSnapshot', { snapshotId });
+      const unchanged = await preview();
+      assert.equal(unchanged.detail.oauthRemovalCount, 0);
+      assert.doesNotMatch(unchanged.message, /撤销/);
+
+      tokenResources.push('risk');
+      const connecting = webCall('connect', { connectorId: 'risk' });
+      await autoApproveAt(logs, 1);
+      const connected = await connecting;
+      assert.ok(connected.ok, connected.message);
+      const replacement = connected.detail.grantKey;
+      assert.notEqual(replacement, key);
+      assert.equal(await companyGrant(), replacement);
+      if (!shared) assert.ok((await webCall('disconnect', { key: 'risk-main' })).ok);
+      const grant = await journal.get(replacement);
+      const before = await preview();
+      assert.deepEqual(before.detail.removeKeys, []);
+      assert.equal(before.detail.oauthRemovalCount, 1);
+      assert.match(before.message, /解除 1 条连接与原 OAuth 授权的绑定/);
+      assert.match(before.message, /尝试撤销不再被其他连接使用的授权/);
+      assert.equal(oauth.state.revokedRefresh.has(grant.refreshToken), false);
+
+      const restored = await webCall('restoreSnapshot', { snapshotId });
+      assert.ok(restored.ok, restored.message);
+      assert.equal(await companyGrant(), key);
+      assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
+      assert.equal(restored.detail.retiredGrantCount, shared ? 0 : 1);
+      assert.equal(Boolean(await tables.get('grants').get(replacement)), shared);
+      assert.equal(Boolean(await journal.get(replacement)), shared);
+      assert.equal(oauth.state.revokedRefresh.has(grant.refreshToken), !shared);
+      if (shared) assert.equal(await mountedOAuthStatus(loader, 'risk'), 200);
+      assert.equal((await preview()).detail.oauthRemovalCount, 0);
+    });
+}
+
 for (const change of ['scheduled rotation', 'journal rotation', 'resource loss', 'second rotation']) {
   test('shared OAuth snapshot reconciles ' + change + ' during Host startup', { timeout: 15000 }, async t => {
     const host = await rotatingSharedGrant(t);
@@ -7929,6 +7977,28 @@ for (const source of ['manual', 'json']) {
       assert.equal(denied(), false);
     });
 }
+
+test('snapshot preview warns when the same key returns to non-OAuth authentication', async t => {
+  const oauth = await createMockQccServer();
+  t.after(() => oauth.close());
+  const host = oauthSessionHost(t);
+  setOAuthOwner(host);
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig({ locale: 'en', __grantJournalDir: null }));
+  const input = { name: 'reports', url: oauth.base + '/mcp/company/stream' };
+  const key = 'custom-reports';
+  assert.ok((await host.webCall('configure', { ...input, authMode: 'bearer', bearerToken: 'mock-at-reports' })).ok);
+  const { snapshotId } = (await host.webCall('disconnect', { key })).detail;
+  assert.ok((await host.webCall('configure', input)).ok);
+  const pending = host.webCall('authorizeCustom', { key });
+  await autoApproveAt(host.logs, 0);
+  assert.ok((await pending).ok);
+  const preview = await host.webCall('previewSnapshot', { snapshotId });
+  assert.deepEqual(preview.detail.removeKeys, []);
+  assert.equal(preview.detail.oauthRemovalCount, 1);
+  assert.match(preview.message, /unlink.*OAuth/i);
+  assert.match(preview.message, /try to revoke.*no longer in use/i);
+});
 
 test('custom OAuth draft restore preview distinguishes credential removal from connection deletion', async t => {
   const { authorize, restore } = await customOAuthDraft(t);
