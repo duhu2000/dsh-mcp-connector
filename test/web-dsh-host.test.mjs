@@ -35,6 +35,7 @@ async function mountHost(t, anchor, { bindIp, trustedHosts }) {
   ctx.provide('webStartup', { trustedHosts });
   const credentials = new Map();
   ctx.provide('credentials', {
+    async readRecord(key) { return credentials.get(key); },
     async modifyRecord(key, modify) {
       const record = await modify(credentials.get(key));
       if (record) credentials.set(key, record);
@@ -43,6 +44,12 @@ async function mountHost(t, anchor, { bindIp, trustedHosts }) {
   });
   const fiber = ctx.plugin(hostConnection, { trustedHosts });
   await fiber.await();
+  const connection = ctx.get('connection');
+  const separateAuth = typeof connection.authenticatedUrl !== 'function';
+  if (separateAuth) {
+    const token = await load('@deepseek-ai/dsh-host-authentication-token');
+    await ctx.plugin(token, {}).await();
+  }
 
   let dispatches = 0;
   let subscriptions = 0;
@@ -51,11 +58,22 @@ async function mountHost(t, anchor, { bindIp, trustedHosts }) {
   });
   await new Promise((resolve) => setImmediate(resolve));
 
-  const connection = ctx.get('connection');
-  function browserCookie(host) {
-    const launch = new URL(connection.authenticatedUrl(`http://${host}/`));
+  async function browserCookie(host) {
+    const base = `http://${host}/`;
     const res = response();
-    connection.authorizeIndex({ method: 'GET', url: launch.pathname + launch.search, headers: { host } }, res);
+    const request = href => {
+      const launch = new URL(href);
+      return { method: 'GET', url: launch.pathname + launch.search, headers: { host } };
+    };
+    if (separateAuth) {
+      // Newer hosts contribute the launch URL and exchange it through WebServer.
+      const entries = [];
+      ctx.emit('webserver/entry-url', base, entries);
+      assert.equal(entries.length, 1);
+      await ctx.waterfall('webserver/request', request(entries[0].url), res, async () => assert.fail('No login handler'));
+    } else {
+      await connection.authorizeIndex(request(connection.authenticatedUrl(base)), res);
+    }
     assert.equal(res.status, 303);
     const cookie = res.headers['set-cookie']?.split(';', 1)[0];
     assert.ok(cookie);
@@ -90,7 +108,7 @@ test('DSH Connection admits signed browser sessions on the bind IP and configure
   });
   const host = `${bindIp}:6731`;
   const otherPort = `${bindIp}:48152`;
-  const cookie = browserCookie(host);
+  const cookie = await browserCookie(host);
   assert.deepEqual(await statuses(host), [401, 401, 401]);
   assert.deepEqual(await statuses(host, { cookie: `${cookie}invalid` }), [401, 401, 401]);
   assert.deepEqual(await statuses(otherPort, { cookie }), [401, 401, 401]);
@@ -103,7 +121,7 @@ test('DSH Connection admits signed browser sessions on the bind IP and configure
   assert.equal(subscriptions(), 0);
 
   for (const authority of [host, otherPort, 'trusted.example:48152', 'pinned.example:6731', '127.0.0.1:6731']) {
-    assert.deepEqual(await statuses(authority, { cookie: browserCookie(authority) }), [200, 200, 200]);
+    assert.deepEqual(await statuses(authority, { cookie: await browserCookie(authority) }), [200, 200, 200]);
   }
   assert.equal(dispatches(), 5);
   assert.equal(subscriptions(), 5);
@@ -117,14 +135,14 @@ test('older DSH webStartup authenticates all Connector routes before Connection.
   assert.equal(typeof connection.admit, 'undefined');
   assert.equal(typeof connection.requestRejection, 'function');
 
-  const cookie = browserCookie(host);
+  const cookie = await browserCookie(host);
   assert.deepEqual(await statuses(host, { cookie }), [200, 200, 200]);
   assert.deepEqual(await statuses(host), [401, 401, 401]);
   assert.deepEqual(await statuses(host, { cookie: `${cookie}invalid` }), [401, 401, 401]);
   assert.deepEqual(await statuses(host, { cookie, origin: 'http://127.0.0.1:48152' }), [403, 403, 403]);
   assert.deepEqual(await statuses(host, { cookie, 'sec-fetch-site': 'cross-site' }), [403, 403, 403]);
   assert.deepEqual(await statuses('pinned.example:48152'), [403, 403, 403]);
-  assert.deepEqual(await statuses('pinned.example:6731', { cookie: browserCookie('pinned.example:6731') }), [200, 200, 200]);
+  assert.deepEqual(await statuses('pinned.example:6731', { cookie: await browserCookie('pinned.example:6731') }), [200, 200, 200]);
   assert.equal(dispatches(), 2);
   assert.equal(subscriptions(), 2);
 });

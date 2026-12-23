@@ -58,6 +58,7 @@ Bearer/API Key 型连接器可在卡片上点「配置」，一次填写凭据�
 - `npm run host:check` 从 npm 官方源分别读取 `dsh-mcp-connector@latest` 和 `dsh-mcp-connector@next`，对照同一组 DSH 版本检查源码和两个标签的兼容性声明。插件标签可以指向不同版本。宿主和市场检查覆盖 `testedHosts` 列出的全部版本。
 - 如果插件 `next` 不兼容，宿主提醒会列出插件版本和受影响的 DSH 版本。标签查询返回 404 或无法取得有效声明时，保留上次有效检查记录并安排重查。检查不会改动 npm 标签。插件标签变化本身不会触发额外的市场搜索。
 - 遇到新版本，先用真实宿主验证加载和 MCP 会话。通过后同步调整 `scripts/dsh-monitor.mjs` 的 `testedHosts`、CI 和监测矩阵。核实通道变化后更新 `scripts/check-dsh-hosts.mjs` 的 `reviewedChannels`。只更新通道基线不会为新版本补上测试。
+- DSH `0.4.0-alpha.1` 已用[官方源码](https://github.com/deepseek-ai/deepseek-harness/commit/c6539ebc8944965a06ebcc78df817f79feaea9fb)验证。源码验证不计入 npm 宿主矩阵。该版本发布到 npm 后，仍须用发布包复测并补齐两区市场监测。
 - Release 工作流在上传 npm 前强制运行 `npm run host:check -- --candidate`，从项目目录执行常规发布也会检查。宿主元数据不可用、候选声明拒绝必测版本或出现未核验的新宿主时停止发布。候选检查独立于旧版连接器，允许发布兼容修复。恢复已发布版本的回读流程不会重复发布。
 
 ### 默认搜索和排名
