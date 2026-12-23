@@ -95,10 +95,12 @@ function createSlashHarness({
     registered,
     restrictions,
     sessionInjection,
-    async run(rawInput, targetAgent = agent) {
+    async run(line, targetAgent = agent) {
       const cmd = registered.get('mcp');
       assert.ok(cmd, '/mcp command should be registered');
-      return cmd.handler({ rawInput, agent: targetAgent });
+      const match = /^\/mcp(?=\s|$)/i.exec(line);
+      assert.ok(match, 'test input should start with /mcp');
+      return cmd.handler({ rawInput: line.slice(match[0].length), agent: targetAgent });
     },
     dispose() {
       disposeSlash();
@@ -141,25 +143,25 @@ test('tokenizeSelectors 按引号切分目标，formatSelector 可原样回填',
 });
 
 test('parseSlashInput 区分 add/drop 子命令与带引号的同名连接', () => {
-  assert.deepEqual(parseSlashInput('/mcp'), { action: 'list', targets: [] });
-  assert.deepEqual(parseSlashInput('/mcp   '), { action: 'list', targets: [] });
-  assert.deepEqual(parseSlashInput('/mcp drop'), { action: 'drop', targets: [] });
+  assert.deepEqual(parseSlashInput(''), { action: 'list', targets: [] });
+  assert.deepEqual(parseSlashInput('   '), { action: 'list', targets: [] });
+  assert.deepEqual(parseSlashInput('drop'), { action: 'drop', targets: [] });
   assert.deepEqual(
-    parseSlashInput('/mcp drop server:drop').targets.map((token) => token.value),
+    parseSlashInput('drop server:drop').targets.map((token) => token.value),
     ['server:drop'],
   );
-  assert.equal(parseSlashInput('/mcp drop server:drop').action, 'drop');
-  assert.deepEqual(parseSlashInput('/mcp "drop"'), {
+  assert.equal(parseSlashInput('drop server:drop').action, 'drop');
+  assert.deepEqual(parseSlashInput('"drop"'), {
     action: 'activate',
     targets: [{ value: 'drop', quoted: true }],
   });
-  assert.equal(parseSlashInput('/mcp add drop').action, 'activate');
+  assert.equal(parseSlashInput('add drop').action, 'activate');
   assert.deepEqual(
-    parseSlashInput('/mcp add drop').targets.map((token) => token.value),
+    parseSlashInput('add drop').targets.map((token) => token.value),
     ['drop'],
   );
   // 未加引号的普通目标仍然是激活路径，保持旧写法兼容
-  assert.equal(parseSlashInput('/mcp crm docs').action, 'activate');
+  assert.equal(parseSlashInput('crm docs').action, 'activate');
 });
 
 test('expandTargets 展开分组并按顺序去重（含含空格别名的引号写法）', () => {
@@ -351,6 +353,16 @@ test('/mcp 展示的选择器可以原样回填，drop 子命令与同名连接�
       const res = await harness.run('/mcp ' + selector);
       assert.equal(res.kind, 'success', selector + ' -> ' + res.text);
       assert.doesNotMatch(res.text, /未找到连接|未观测到可用工具/, selector + ' -> ' + res.text);
+    }
+
+    // Host strips exactly one command prefix. A second one is invalid, not a drop-all.
+    const beforeInvalid = harness.sessionInjection.status(harness.agent);
+    for (const input of ['/mcp /mcp', '/mcp /mcp drop', '/mcp /MCP DROP', '/mcp /mcp add crm']) {
+      const malformed = await harness.run(input);
+      assert.equal(malformed.kind, 'error', input);
+      const afterInvalid = harness.sessionInjection.status(harness.agent);
+      assert.equal(afterInvalid.revision, beforeInvalid.revision, input);
+      assert.deepEqual(afterInvalid.active, beforeInvalid.active, input);
     }
 
     // drop 不带目标：撤销全部，且不会把名为 drop 的连接当成目标
