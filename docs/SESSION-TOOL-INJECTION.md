@@ -43,7 +43,9 @@ With persistence off, existing disk-backed session policies are read-only. New i
 2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；只给 `connectionKey` 即可分页浏览该连接的缓存工具，不必依赖可能重复或已改名的显示名；不会执行业务工具。
 3. `preview-activate`：预览精确工具集、TTL 和 `baseRevision`，不改变状态。
 4. `activate`：在用户已明确确认后，携带预览返回的 `expectedRevision`、精确 `publicNames` 和 `confirmed=true` 提交。
-5. `deactivate`：停用指定工具、某条连接的工具，或清空当前会话。
+5. 用 `deactivate` 停用指定工具或某条连接的工具。省略目标时，清空当前会话在此工作区可见的临时激活项。
+
+`deactivate` 和 `/mcp drop` 都只影响当前工作区可见的连接，包括全局连接。无法识别工作区时，只能撤销全局连接的激活。其他工作区专属的激活项保留原到期时间，切回后仍在有效期内的工具可继续使用。
 
 插件在系统提示中只写入一条固定的发现提示（指向 `status` 的实时目录与 `connectionKey` 浏览），不写入任何工作区、连接或工具数据。Host 会把注册的段落作为 system 消息保留在会话历史中，因此动态目录只经 `status` 按请求返回：切换工作区或重命名连接后，历史里不会残留上一份目录文本。
 
@@ -55,7 +57,7 @@ With persistence off, existing disk-backed session policies are read-only. New i
 
 `/mcp` 是用户在会话中显式执行的斜杠命令（模型不能代为触发），只管理“按会话启用（实验）”连接的临时激活：
 
-- `/mcp` 列出可见连接与可用分组；`/mcp add <selector>...`（兼容旧写法 `/mcp <selector>...`）激活；`/mcp drop` 撤销当前会话的全部临时激活；`/mcp drop <selector>...` 定向撤销。“指定会话可用”连接及其名单不受 `/mcp` 管理。
+- `/mcp` 列出可见连接与可用分组。用 `/mcp add <selector>...` 激活工具，也可沿用 `/mcp <selector>...`。用 `/mcp drop` 撤销当前会话在此工作区可见的全部临时激活，或用 `/mcp drop <selector>...` 定向撤销。“指定会话可用”连接及其名单不受 `/mcp` 管理。
 - 选择器：`server:<serverName>` 只按可见连接的 serverName 精确匹配，不展开分组，也不匹配连接 key；`group:<别名>` 或 `@<别名>` 按分组别名展开（不区分大小写）；裸名依次按可见连接的 serverName、连接 key、分组别名兜底，存在同名时先命中的一项生效（例如同名连接与分组只激活该连接），需要明确语义时请使用 `server:`、`group:` 或 `@` 前缀。含空格、逗号或引号的选择器请加引号。
 - 用户显式执行 `server:`、`group:` 或 `@` 目标时，授权的是**该连接或该分组内当前 Host 已观测且治理策略允许的全部工具**，并非单个工具名；激活时按当时策略裁剪，后续变更仍经过每 Agent 限制与执行边界校验。这与上文 `mcp_connector_session_tools` 由模型按精确 `publicName` 搜索、预览、确认并激活的路径不同，仍受 TTL、Workspace、停用、治理 `deny` 与 Host 审批等全部边界约束。
 
