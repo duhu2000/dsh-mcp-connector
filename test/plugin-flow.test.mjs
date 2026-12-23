@@ -3690,15 +3690,13 @@ test('session allowlist shared OAuth rotation protection prevents a stale DSH JS
   const { key, original, config, tables, journal, apply, dispose } = await rotatingSharedGrant(t);
   const connection = await tables.get('connections').get('company-main');
   await dispose();
-  const { openDomain } = await realStorageFixture(t);
+  const { openDomain, openOAuthHost } = await realStorageFixture(t);
   const initial = await openDomain();
   await initial.tables.get('connections').put(connection.key, connection);
   await initial.tables.get('grants').put(key, original);
   await initial.close();
   const boot = async () => {
-    const shared = await openDomain();
-    const host = oauthSessionHost(t, { shared });
-    host.ctx.storageDomain.open = async () => shared;
+    const host = await openOAuthHost();
     await apply(host.ctx, config);
     return host;
   };
@@ -3719,7 +3717,7 @@ for (const covered of [true, false]) {
     const company = await seed.tables.get('connections').get('company-main');
     const disabled = await seed.tables.get('connections').get('risk-main');
     await seed.dispose();
-    const { openDomain } = await realStorageFixture(t);
+    const { openDomain, openOAuthHost } = await realStorageFixture(t);
     const initial = await openDomain();
     const sessionIds = ['private-a', 'private-c'];
     await initial.tables.get('connections').put(company.key, {
@@ -3730,11 +3728,9 @@ for (const covered of [true, false]) {
     await initial.close();
 
     const boot = async () => {
-      const shared = await openDomain();
-      const host = oauthSessionHost(t, { shared, workspaces: [
+      const host = await openOAuthHost({ workspaces: [
         { id: 'one', sessionIds: ['private-a', 'private-b'] }, { id: 'two', sessionIds: ['private-c'] },
       ] });
-      host.ctx.storageDomain.open = async () => shared;
       setOAuthOwner(host);
       await apply(host.ctx, config);
       return host;
@@ -7034,7 +7030,16 @@ async function realStorageFixture(t) {
     hosts.push(host);
     return host;
   };
-  return { open, openDomain, file: join(root, 'mcp_connector.json') };
+  const openOAuthHost = async (options = {}) => {
+    const shared = await openDomain();
+    const host = oauthSessionHost(t, { ...options, shared });
+    host.ctx.storageDomain.open = async () => shared;
+    // The fixture's after hook runs before the host's own hook. Drain its
+    // queued JSON writes before removing the shared directory, even if apply fails.
+    hosts.push(host);
+    return host;
+  };
+  return { open, openDomain, openOAuthHost, file: join(root, 'mcp_connector.json') };
 }
 
 test('session allowlist keeps an outdated always Host blocked after switching back to session or disconnecting', async t => {
