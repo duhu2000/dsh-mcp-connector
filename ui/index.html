@@ -1167,6 +1167,8 @@
       "会话允许列表": "Session allowlist",
       "管理会话": "Manage sessions",
       "配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。": "Settings saved. Tool visibility is out of sync in some active sessions. Calls still use the current permissions. Retry sync.",
+      "写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。": "Access changes were saved and applied, but the write lock could not be cleaned up. If later saves fail, check other Hosts sharing this storage.",
+      "写锁清理异常，请检查共享存储的 Host。": "The write lock could not be cleaned up. Check other Hosts sharing this storage.",
       "重试同步": "Retry sync",
       "工具可见性待同步": "Visibility sync pending",
       "快照已恢复，部分会话的工具可见性尚未同步。请在“已安装”中点击“重试同步”。": "Snapshot restored. Tool visibility is out of sync in some sessions. Under Installed, choose Retry sync.",
@@ -1340,8 +1342,9 @@
       "按会话启用": "Enable per session",
       "按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活，最长 30 分钟。确认继续？": "Session mode does not drop the MCP connection, but it hides this connection's business tools by default in all sessions.\n\nYou must then explicitly select the tools in a conversation to activate them temporarily, for up to 30 minutes. Continue?",
       "断开连接": "Disconnect",
-      "确认断开该连接？OAuth 授权会被撤销。": "Disconnect this connection? The OAuth authorization will be revoked.",
-      "确认断开「{name}」的连接？OAuth 授权会被撤销。": "Disconnect “{name}”? The OAuth authorization will be revoked.",
+      "确认断开该连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect this connection? The connector will try to revoke any OAuth authorization not shared with other connections.",
+      "确认断开「{name}」的连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect “{name}”? The connector will try to revoke any OAuth authorization not shared with other connections.",
+      "已断开 {count}/{total} 条连接": "Disconnected {count} of {total} connections",
       "已复制脱敏配置": "Copied the redacted configuration",
       "请按 Ctrl/Cmd+C 复制脱敏配置": "Press Ctrl/Cmd+C to copy the redacted configuration",
       "恢复配置快照": "Restore configuration snapshot",
@@ -1764,6 +1767,16 @@
     toast.className = 'toast show ' + (ok === false ? 'bad' : 'ok');
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => { toast.className = 'toast'; }, 3200);
+  }
+
+  function showDisconnectResults(results) {
+    const issues = results.filter(({ ok, detail }) => !ok || detail?.warning || detail?.localCleanupFailed
+      || ['failed', 'unknown'].includes(detail?.remoteRevocation));
+    if (results.length === 1) return showToast(results[0].message, !issues.length);
+    const summary = t('已断开 {count}/{total} 条连接', { count: results.filter(r => r.ok).length, total: results.length });
+    if (!issues.length) return showToast(summary, true);
+    openModal(summary, issues.map(r => `<div class="inline-error show">${esc(r.message)}</div>`).join('')
+      + `<div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('关闭')}</button></div>`);
   }
 
   function esc(s) {
@@ -3341,6 +3354,18 @@
     return mode === 'session' ? t('按会话启用（实验）') : t('始终注入');
   }
 
+  function showInjectionResult(result, success = t(result.message)) {
+    const { lockCleanupFailed, visibilityPending } = result.detail ?? {};
+    if (visibilityPending) {
+      const message = t('配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。');
+      showToast(lockCleanupFailed ? message + ' ' + t('写锁清理异常，请检查共享存储的 Host。') : message, false);
+    } else if (result.ok && lockCleanupFailed) {
+      showToast(t('写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。'), false);
+    } else {
+      showToast(result.ok ? success : t(result.message), result.ok);
+    }
+  }
+
   async function editSessionAllowlist(key, mode = 'session-allowlist') {
     const record = installedItems.find(item => item.key === key);
     if (!record) return;
@@ -3450,7 +3475,7 @@
       const success = leaving
         ? t('工具注入模式已更新为“{mode}”', { mode: injectionModeName(mode) })
         : t('已保存会话允许列表，已选择 {count} 个会话', { count: selected.size });
-      showToast(saved.ok ? success : t(saved.message), saved.ok);
+      showInjectionResult(saved, success);
       if (root.isConnected) {
         if (saved.ok || saved.detail?.saved) closeModal();
         else preview.disabled = false;
@@ -4190,7 +4215,7 @@
       }
       select.disabled = true;
       const result = await call('setInjectionMode', { key, mode });
-      showToast(t(result.message), result.ok);
+      showInjectionResult(result);
       if (!result.ok && !result.detail?.saved) select.value = previous;
       select.disabled = false;
       if (result.ok || result.detail?.saved) await refresh();
@@ -4198,11 +4223,11 @@
     async disconnect(key) {
       if (!await confirmDialog({
         title: t('断开连接'),
-        message: t('确认断开该连接？OAuth 授权会被撤销。'),
+        message: t('确认断开该连接？连接器会尝试撤销未共享的 OAuth 授权。'),
         confirmLabel: t('断开'),
       })) return;
       const r = await call('disconnect', { key });
-      showToast(r.message, r.ok);
+      showDisconnectResults([r]);
       await refresh();
     },
     openAdd(mode) { openAddConnection(mode); },
@@ -4686,24 +4711,22 @@
       }, 10000);
     },
     async disconnectCurrent() {
+      const connectorId = detailConnector?.id;
       const name = detailConnector?.name || $('#detail-name').textContent;
       if (!await confirmDialog({
         title: t('断开连接'),
-        message: t('确认断开「{name}」的连接？OAuth 授权会被撤销。', { name }),
+        message: t('确认断开「{name}」的连接？连接器会尝试撤销未共享的 OAuth 授权。', { name }),
         confirmLabel: t('断开'),
       })) return;
       // Find connection keys for this connector
       const r = await call('status', workspaceParams());
-      if (r.ok) {
-        const items = r.detail?.items ?? [];
-        for (const item of items) {
-          if (item.connectorId === detailConnector?.id) {
-            const dr = await call('disconnect', { key: item.key });
-            showToast(dr.message, dr.ok);
-          }
-        }
+      if (!r.ok) return showToast(r.message, false);
+      const results = [];
+      for (const item of r.detail?.items ?? []) {
+        if (item.connectorId === connectorId) results.push(await call('disconnect', { key: item.key }));
       }
       closeDetail();
+      if (results.length) showDisconnectResults(results);
       await refresh();
     },
   };

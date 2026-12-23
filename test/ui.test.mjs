@@ -127,6 +127,88 @@ test('installed rows localize pending visibility and retry only the current conn
   }
 });
 
+async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previous = 'session-allowlist') {
+  const helpers = ['esc', 'injectionModeName', 'showInjectionResult', 'editSessionAllowlist']
+    .map(name => uiSource.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0]).join('\n');
+  const change = uiSource.match(/^    async changeInjectionMode\([^]*?^    },/m)[0];
+  const panel = new Function('t', '$', 'call', 'showToast', 'closeModal', 'refresh', 'installedItems', helpers + `
+    const openModal = () => {}, confirmDialog = async () => true;
+    const requestSessionOptions = async () => ({ items: [{ id: 'first' }] });
+    return { ${change} };`);
+  const nodes = new Map();
+  const $ = selector => {
+    if (!nodes.has(selector)) nodes.set(selector, { isConnected: true, value: '', focus() {} });
+    return nodes.get(selector);
+  };
+  const toasts = [], saves = [];
+  let refreshed = 0, closed = false;
+  const actions = panel(t, $, async (method, params) => {
+    if (method === 'sessionAllowlist') return { ok: true, detail: {
+      sessionIds: ['first'], injectionMode: previous, revision: 'r1', persistent: true,
+    } };
+    assert.equal(method, 'setInjectionMode');
+    saves.push(params);
+    return result;
+  }, (message, ok) => toasts.push({ message, ok }), () => { closed = true; }, () => refreshed++,
+    [{ key: 'reports', name: 'Reports', injectionMode: previous }]);
+  const select = { value: mode };
+  await actions.changeInjectionMode('reports', mode, select);
+  if (previous === 'session-allowlist') {
+    if (mode === previous) $('#session-rows').onchange({ target: { dataset: { index: '0' }, checked: false } });
+    const preview = $('#session-preview');
+    assert.equal(preview.disabled, false);
+    await preview.onclick();
+    assert.deepEqual(saves, [{ key: 'reports', mode, expectedRevision: 'r1', sessionIds: [] }]);
+    assert.equal(closed, Boolean(result.ok || result.detail?.saved));
+    if (!closed) assert.equal(preview.disabled, false, 'allow retry after a failed or unconfirmed save');
+  } else {
+    assert.deepEqual(saves, [{ key: 'reports', mode }]);
+    assert.equal(select.value, mode);
+    assert.equal(select.disabled, false);
+  }
+  assert.equal(refreshed, 1);
+  assert.equal(toasts.length, 1);
+  return toasts[0];
+}
+
+test('session allowlist editor preserves write lock warnings when saving or leaving the allowlist', async () => {
+  const message = '写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。';
+  const result = { ok: true, message, detail: { lockCleanupFailed: true } };
+  for (const mode of ['session-allowlist', 'always']) {
+    assert.deepEqual(await saveInjectionInPanel(tZh, result, mode), { message, ok: false });
+  }
+});
+
+test('ordinary injection mode changes display committed write lock warnings without reverting the selection', async () => {
+  const message = '写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。';
+  const result = { ok: true, message, detail: { lockCleanupFailed: true } };
+  assert.deepEqual(await saveInjectionInPanel(tZh, result, 'session', 'always'), { message, ok: false });
+});
+
+test('session allowlist editor distinguishes clean saves, pending visibility and unsuccessful saves', async () => {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const t = createTranslator('en', { en: new Function('return ' + dictionary + '};')() });
+  const success = await saveInjectionInPanel(t, { ok: true, message: 'saved' });
+  assert.deepEqual(success, { message: 'Session allowlist saved with 0 selected', ok: true });
+  const warning = await saveInjectionInPanel(t, { ok: true, message: '清锁异常', detail: { lockCleanupFailed: true } });
+  assert.equal(warning.ok, false);
+  assert.match(warning.message, /saved and applied.*write lock.*other Hosts/);
+  for (const lockCleanupFailed of [false, true]) {
+    const detail = { saved: true, visibilityPending: true, lockCleanupFailed };
+    const pending = await saveInjectionInPanel(t, { ok: false, message: '待同步', detail });
+    assert.equal(pending.ok, false);
+    assert.match(pending.message, /Settings saved.*out of sync.*Retry sync/);
+    assert.equal(pending.message.includes('write lock'), lockCleanupFailed);
+    assert.doesNotMatch(pending.message, /saved and applied/);
+  }
+  for (const failure of [
+    { ok: false, message: 'Save failed. Original settings retained.' },
+    { ok: false, message: 'Request timed out.', detail: { kind: 'timeout' } },
+  ]) {
+    assert.deepEqual(await saveInjectionInPanel(t, failure), { message: failure.message, ok: false });
+  }
+});
+
 test('saved imports and snapshot restores surface only pending visibility and lead to Installed for retry', async () => {
   const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
   const en = new Function('return ' + dictionary + '};')();
@@ -188,6 +270,84 @@ test('已安装页说明旧授权检测的作用域，并为非健康连接提�
   assert.ok(uiSource.includes("call('reconnect', { key }"), '重新连接应调用同源 API');
   assert.ok(uiSource.includes("'🔄 重新连接'"), '状态未知且已配置的详情主按钮应改为重新连接');
 });
+
+function disconnectPanel(locale, results, confirmed = true) {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const en = new Function('return ' + dictionary + '};')();
+  const helpers = [...uiSource.matchAll(/^  function (?:esc|showDisconnectResults)\([^]*?^  }/gm)].map(match => match[0]);
+  const handlers = [...uiSource.matchAll(/^    async disconnect(?:Current)?\([^]*?^    },/gm)].map(match => match[0]);
+  const prompts = [], calls = [], toasts = [], modals = [];
+  const panel = new Function('t', 'confirmDialog', 'call', 'showToast', 'openModal', `
+    const detailConnector = { id: 'reports', name: 'Reports' };
+    const workspaceParams = () => ({ workspaceId: 'project' }), closeDetail = () => {}, refresh = () => {};
+    ${helpers.join('\n')}
+    return { ${handlers.join('\n')} };`);
+  const actions = panel(createTranslator(locale, { en }), prompt => { prompts.push(prompt.message); return confirmed; },
+    (method, params) => {
+      if (method === 'status') {
+        assert.deepEqual(params, { workspaceId: 'project' });
+        return { ok: true, detail: { items: [
+          { key: 'unrelated', connectorId: 'other' },
+          ...results.map((_, i) => ({ key: String(i), connectorId: 'reports' })),
+        ] } };
+      }
+      assert.equal(method, 'disconnect');
+      calls.push(params.key);
+      return results[Number(params.key)];
+    }, (message, ok) => toasts.push({ message, ok }), (title, body) => modals.push({ title, body }));
+  return { ...actions, prompts, calls, toasts, modals };
+}
+
+for (const locale of ['zh-CN', 'en']) {
+  test(`both disconnect confirmations describe conditional OAuth revocation (${locale})`, async () => {
+    const panel = disconnectPanel(locale, [], false);
+    await panel.disconnect('0');
+    await panel.disconnectCurrent();
+    assert.deepEqual(panel.calls, []);
+    assert.equal(panel.prompts.length, 2);
+    assert.match(panel.prompts[1], /Reports/);
+    for (const prompt of panel.prompts) {
+      assert.match(prompt, locale === 'en' ? /try to revoke.*OAuth.*not shared/i : /尝试撤销未共享的 OAuth 授权/);
+    }
+  });
+
+  test(`single disconnect preserves warnings even when the connection was removed (${locale})`, async () => {
+    for (const detail of [{ remoteRevocation: 'failed' }, { remoteRevocation: 'unknown' },
+      { warning: true }, { localCleanupFailed: true, remoteRevocation: 'succeeded' }]) {
+      const message = locale === 'en' ? 'Disconnected. Check authorization.' : '已断开，请检查授权。';
+      const panel = disconnectPanel(locale, [{ ok: true, message, detail }]);
+      await panel.disconnect('0');
+      assert.deepEqual(panel.toasts, [{ message, ok: false }]);
+    }
+    const success = disconnectPanel(locale, [{ ok: true, message: 'OK', detail: { remoteRevocation: 'not-attempted' } }]);
+    await success.disconnect('0');
+    assert.deepEqual(success.toasts, [{ message: 'OK', ok: true }]);
+  });
+
+  test(`batch disconnect retains warnings and failures after later success (${locale})`, async () => {
+    const panel = disconnectPanel(locale, [
+      { ok: true, message: 'Warning <A>', detail: { remoteRevocation: 'failed', token: 'must-not-render' } },
+      { ok: false, message: 'Failure B' },
+      { ok: true, message: 'Success C' },
+    ]);
+    await panel.disconnectCurrent();
+    assert.deepEqual(panel.calls, ['0', '1', '2']);
+    assert.deepEqual(panel.toasts, []);
+    assert.equal(panel.modals.length, 1);
+    const { title, body } = panel.modals[0];
+    assert.match(title, locale === 'en' ? /Disconnected 2 of 3/ : /已断开 2\/3/);
+    assert.match(body, /Warning &lt;A&gt;/);
+    assert.match(body, /Failure B/);
+    assert.doesNotMatch(body, /must-not-render/);
+    if (locale === 'en') assert.doesNotMatch(body, /\p{Script=Han}/u);
+
+    const success = disconnectPanel(locale, [{ ok: true }, { ok: true }]);
+    await success.disconnectCurrent();
+    assert.equal(success.toasts.length, 1);
+    assert.equal(success.toasts[0].ok, true);
+    assert.match(success.toasts[0].message, locale === 'en' ? /Disconnected 2 of 2/ : /已断开 2\/2/);
+  });
+}
 
 function reconnectPanel(view, call) {
   const handlers = ['showConnectionTools', 'reconnect'].map(name =>

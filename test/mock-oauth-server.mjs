@@ -100,7 +100,7 @@ export function createMockQccServer({
     if (tokenResources) {
       const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
       const payload = Buffer.from(
-        JSON.stringify({ client_name: 'DeepSeek Harness - QCC MCP', scope: 'mcp:tools', resource: tokenResources.map((r) => `${base}/mcp/${r}/stream`) }),
+        JSON.stringify({ jti: randomBytes(12).toString('hex'), client_name: 'DeepSeek Harness - QCC MCP', scope: 'mcp:tools', resource: tokenResources.map((r) => `${base}/mcp/${r}/stream`) }),
       ).toString('base64url');
       return `${header}.${payload}.mock-signature`;
     }
@@ -286,7 +286,11 @@ export function createMockQccServer({
       const [, resource] = mcpMatch;
       if (!RESOURCES.includes(resource)) return json(res, 404, { error: 'not_found' });
       const auth = req.headers.authorization ?? '';
-      const valid = auth.startsWith('Bearer mock-at-');
+      // Resource-scoped tests issue JWTs. Accept only an active token actually
+      // issued by this fixture and only for one of its advertised resources.
+      const valid = tokenResources
+        ? tokenResources.includes(resource) && [...state.refreshTokens.values()].some(row => auth === 'Bearer ' + row.accessToken)
+        : auth.startsWith('Bearer mock-at-');
       if (!valid) {
         res.writeHead(401, {
           'Content-Type': 'application/json',

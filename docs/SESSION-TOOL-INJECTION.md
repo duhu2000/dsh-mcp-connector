@@ -22,7 +22,7 @@
 - 撤权会刷新活跃 Agent 并阻止后续派发。已发送给模型的历史和已经到达服务的请求无法撤回。脱敏导出不含名单，导入后需重选。本机快照可恢复完整名单，回滚前请核对授权。不要用不识别新模式的旧版插件直接打开含新记录或快照的存储。
 - 首次升级后请完整退出并重启使用该配置的 DSH Desktop 和 Web 宿主，避免旧版创建的客户端继续运行。之后停用或重载连接器时，受管客户端会随之停止。重载期间，即使已获授权的会话也需等待工具重新就绪。
 - 如提示工具可见性尚未同步，说明配置已保存，但部分活跃会话仍显示旧的工具列表。调用时会检查当前权限。在“已安装”中点击该连接的“重试同步”以刷新可见性。重试不会改写名单或创建快照。
-- 受限连接启动超时后，宿主可能仍在清理新客户端或恢复原连接。这段时间内相关工具会保持不可用。若工具一直没有恢复，请完整重启宿主并核对已保存的连接和名单。
+- 受限连接启动超时后，面板会先报告超时，宿主可能仍在后台清理新客户端或恢复原连接。在确认清理完成前，相关工具对所有会话保持不可用。请稍后核对连接状态。若工具一直没有恢复，请完整重启宿主并核对已保存的连接和名单。
 - 关闭持久化时，已保存在磁盘的连接仍沿用原名单。请先开启持久化，再修改长期权限或断开受限连接。新建的纯内存连接可设置名单，重启后连接和名单一起消失。
 - 多个 Host 共享同一 DSH 单文件 JSON 存储时，请统一升级写入程序。每次保存连接都会更新本机记录的版本。即使中途改过的名单又恢复原样，旧实例也会拒绝受影响的调用和整个存储域的写入。批量变更中途启动的实例也需在操作结束后重新加载。派发会直接核对存储，其他进程的工具列表可能稍后刷新。
 - 共用 JSON 存储时，一台 Host 修改或回滚治理规则后，其他已打开的实例需要重载。重载前，这些旧实例会阻止连接器管理的工具调用和整个存储域的写入，避免用旧规则覆盖新规则。
@@ -44,7 +44,7 @@ After upgrading, fully quit and restart each DSH Desktop and Web host using the 
 
 If tool visibility is out of sync, some active sessions still show an outdated tool list. Calls use the saved permissions. Under **Installed**, choose **Retry sync** on that connection to refresh visibility without rewriting the list or creating a snapshot.
 
-After a restricted connection times out during startup, its tools stay unavailable while the Host cleans up the new client or restores the previous connection. If access does not return, restart the Host and check the saved connection and session list.
+The panel can report a startup timeout while the Host is still cleaning up the new client or restoring the previous connection. Tools on the affected restricted connection stay unavailable to all sessions until cleanup is confirmed. Check the connection status again shortly. If access does not return, restart the Host and check the saved connection and session list.
 
 With persistence off, existing disk-backed session policies are read-only. New in-memory connections and their lists expire on restart. Invalid records stay on disk. Legacy migration skips the affected grant group. Disconnecting another connection preserves its grant if references cannot be verified. Repair damaged records or restore a trusted backup before restarting.
 

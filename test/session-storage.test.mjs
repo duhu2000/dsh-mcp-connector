@@ -19,7 +19,7 @@ function memoryTable() {
 }
 
 function sharedDomain() {
-  return { tables: new Map(['connections', 'tool_catalog', 'governance'].map(name => [name, memoryTable()])) };
+  return { tables: new Map(['connections', 'connection_scopes', 'tool_catalog', 'governance'].map(name => [name, memoryTable()])) };
 }
 
 // Intentionally keep timestamps identical. An observer may never see the intermediate state.
@@ -59,6 +59,59 @@ test('legacy rows remain readable and a removal blocks both old dispatch and cac
   await active.tables.get('connections').delete(row.key);
   assert.equal(idle.blocked()[0]?.serverName, row.serverName);
   await assert.rejects(idle.tables.get('tool_catalog').delete(row.key), /重新加载/);
+});
+
+function workspaceScope(project, history = []) {
+  return {
+    key: 'active', version: 1, revision: 1, updatedAt: 1, history,
+    bindings: [{ connectionKey: row.key, global: false, projects: [project] }],
+  };
+}
+
+test('scope-only changes at the same revision block just the affected memory-only server', async () => {
+  const domain = sharedDomain();
+  const live = [{ ...row, serverName: 'runtime-reports' }, { ...row, key: 'other', serverName: 'other' }];
+  const open = () => protectSessionStorage(domain, message => message, undefined, () => live);
+  const active = open();
+  const scopes = active.tables.get('connection_scopes');
+  await scopes.put('active', workspaceScope('A'));
+  const stale = open();
+  await scopes.put('active', workspaceScope('B'));
+  assert.deepEqual(stale.blocked().map(record => record.serverName), ['runtime-reports']);
+  await assert.rejects(stale.tables.get('tool_catalog').delete('other'), /重新加载/);
+  const next = open();
+  await scopes.delete('active');
+  assert.deepEqual(next.blocked().map(record => record.serverName), ['runtime-reports']);
+  assert.deepEqual(active.blocked(), []);
+  open().assertCurrent();
+});
+
+test('scope document history protects against stale writes without hiding unchanged bindings', async () => {
+  const domain = sharedDomain();
+  const open = () => protectSessionStorage(domain, message => message, undefined, () => [row]);
+  const scopes = open().tables.get('connection_scopes');
+  const history = project => [{ revision: 0, createdAt: 1, bindings: workspaceScope(project).bindings }];
+  await scopes.put('active', workspaceScope('A', history('B')));
+  const stale = open();
+  await scopes.put('active', workspaceScope('A', history('C')));
+  assert.deepEqual(stale.blocked(), []);
+  await assert.rejects(stale.tables.get('connection_scopes').put('active', workspaceScope('C')), /重新加载/);
+  open().assertCurrent();
+});
+
+test('an unreadable scope document cannot fall back to global access in a stale JSON reader', async t => {
+  const root = await fs.mkdtemp(join(tmpdir(), 'dsh-scope-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const path = join(root, 'mcp_connector.json');
+  const domain = protectSessionStorage({ ...sharedDomain(), unit: { path } }, message => message, undefined, () => [row]);
+  const write = tables => fs.writeFile(path, JSON.stringify({ unit: { name: 'mcp_connector', version: 1 }, tables }));
+  await write({});
+  domain.assertCurrent(); // Older files can lack the entire table.
+  for (const value of [null, [], { active: null }, { active: { bindings: [] } }]) {
+    await write({ connection_scopes: value });
+    assert.equal(domain.blocked(true), null);
+    assert.throws(() => domain.assertCurrent(), /重新加载/);
+  }
 });
 
 function governance(effect, revision = 1) {

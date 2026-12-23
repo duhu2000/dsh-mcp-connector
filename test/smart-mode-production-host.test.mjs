@@ -244,6 +244,48 @@ contract('a registration change during discovery discards the old result and ref
 contract('consecutive registration changes during a refresh discard the intermediate definition',
   t => checkRegistrationChange(t, true));
 
+contract('replacing a registration during reconnect preserves the discovery rate limit', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  await search(f, sessionId, 4);
+  const source = f.h.sources[0];
+  const { connectionKey } = source;
+  const plan = async () => (await f.legacy('toolExplorer', { connectionKey })).detail.selectedConnections[0];
+  const syntheticFetch = globalThis.fetch;
+  let limited = true;
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (limited && JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        return new Response(null, { status: 429, headers: { 'retry-after': '600' } });
+      }
+      return syntheticFetch(url, init);
+    };
+    assert.equal((await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey })).ok, false);
+    const before = await plan();
+    assert.equal(before.retryReason, 'rate-limit');
+    limited = false;
+    const update = f.services.loader.update.bind(f.services.loader);
+    let replaced = false;
+    t.mock.method(f.services.loader, 'update', async (id, patch) => {
+      await update(id, patch);
+      if (patch.config) {
+        f.h.replaceRegistration(source);
+        replaced = true;
+      }
+    });
+    const start = f.metadataCalls;
+    ok(await f.legacy('reconnect', { key: connectionKey }));
+    assert.equal(replaced, true);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const after = await plan();
+    assert.equal(after.retryReason, 'rate-limit');
+    assert.equal(after.nextDiscoveryAt, before.nextDiscoveryAt);
+    assert.equal(f.metadataCalls - start, 1, 'only the explicit handshake should run');
+  } finally { globalThis.fetch = syntheticFetch; }
+});
+
 contract('a registration returning after a completed removal refresh uses fresh metadata', async t => {
   const f = await productionHarness(t);
   await f.enable();
