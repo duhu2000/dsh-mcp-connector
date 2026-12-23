@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -32,7 +33,14 @@ assert.equal(installedManifest.version, expectedVersion);
 if (expectedVersion === inputs.candidateVersion) {
   assert.equal(createHash('sha256').update(await fs.readFile(join(installedDir, 'lib', 'index.js'))).digest('hex'), inputs.candidateIndexHash);
 }
-const implementation = await import(pathToFileURL(join(installedDir, 'lib', 'index.js')).href);
+const implementation = { ...await import(pathToFileURL(join(installedDir, 'lib', 'index.js')).href) };
+// The installed plugin has its own module cache. The published baseline may predate public egress.
+const egressPath = join(installedDir, 'lib', 'public-egress.js');
+if (expectedVersion === inputs.candidateVersion || existsSync(egressPath)) {
+  const { setPublicEgressTestHooks } = await import(pathToFileURL(egressPath).href);
+  assert.equal(typeof setPublicEgressTestHooks, 'function');
+  implementation.setPublicEgressTestHooks = setPublicEgressTestHooks;
+}
 const stateFile = join(profile, '.synthetic-connector-state.json'), knownFile = join(profile, '.synthetic-session-ids.json');
 const readOptional = async (file) => { try { return JSON.parse(await fs.readFile(file, 'utf8')); } catch (e) { if(e.code==='ENOENT') return undefined; throw e; } };
 const snapshot = await readOptional(stateFile), known = await readOptional(knownFile) ?? {};
