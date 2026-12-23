@@ -1380,6 +1380,16 @@ for (const compactManagementTools of [false, true]) {
     assert.deepEqual(outsideStatus.detail.active, []);
     assert.equal(outsideStatus.detail.hiddenCount, 1);
 
+    const deactivate = (args) => session.execute({
+      action: 'deactivate', expectedRevision: activated.detail.revision, ...args,
+    }, { agent });
+    const missing = await deactivate({ connectionKey: 'missing' });
+    assert.equal(missing.ok, true, missing.message);
+    assert.equal(missing.detail.changed, false);
+    assert.equal(missing.detail.revision, activated.detail.revision);
+    assert.deepEqual(await deactivate({ connectionKey: target.connectionKey }), missing);
+    assert.deepEqual(await deactivate({}), missing, '清空时保留未知工作区下不可见的激活项');
+
     const manage = (args = {}) => compactManagementTools
       ? tools.defs.get('mcp_connector_discover').execute({ action: 'search', query: 'probe_echo', ...args }, { agent })
       : tools.defs.get('mcp_connector_tool_search').execute({ query: 'probe_echo', ...args }, { agent });
@@ -1392,11 +1402,20 @@ for (const compactManagementTools of [false, true]) {
 
     cwd = join(process.cwd(), 'a');
     assert.deepEqual(servers(await search({ workspaceId: 'b' })), ['shared']);
+    const byName = await deactivate({ publicNames: target.publicNames });
+    assert.deepEqual(byName, await deactivate({ publicNames: ['mcp__missing__probe_echo'] }));
+    assert.equal(byName.detail.changed, false);
+    assert.equal(byName.detail.revision, activated.detail.revision);
     cwd = join(process.cwd(), 'b');
     assert.deepEqual((await search()).detail.session.active.map((item) => item.publicName), target.publicNames);
     const restoredStatus = await session.execute({ action: 'status' }, { agent });
     assert.deepEqual(restoredStatus.detail.active.map((item) => item.publicName), target.publicNames);
     assert.deepEqual(restoredStatus.detail.connections.map((item) => item.connectionKey).sort(), ['custom-project', 'custom-shared']);
+    assert.deepEqual(restoredStatus.detail.active, activated.detail.active);
+    const removed = await deactivate({ connectionKey: target.connectionKey });
+    assert.equal(removed.detail.changed, true);
+    assert.equal(removed.detail.revision, activated.detail.revision + 1);
+    assert.equal(removed.detail.activeCount, 0);
   });
 }
 

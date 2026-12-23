@@ -368,7 +368,7 @@ test('/mcp 展示的选择器可以原样回填，drop 子命令与同名连接�
     // drop 不带目标：撤销全部，且不会把名为 drop 的连接当成目标
     const dropAll = await harness.run('/mcp drop');
     assert.equal(dropAll.kind, 'success');
-    assert.match(dropAll.text, /已撤销当前会话的 MCP 工具激活（本次撤销 4 个，剩余 0 个）/);
+    assert.match(dropAll.text, /已撤销当前会话在此工作区可见的 MCP 工具激活（本次撤销 4 个，剩余 0 个）/);
     assert.match(dropAll.text, /未受影响：1 个自动注入（always）连接/);
     assert.equal(harness.sessionInjection.status(harness.agent).activeCount, 0);
 
@@ -403,6 +403,37 @@ test('/mcp 展示的选择器可以原样回填，drop 子命令与同名连接�
     harness.dispose();
   }
   assert.equal(harness.registered.has('mcp'), false);
+});
+
+test('/mcp drop 只撤销当前工作区可见的激活，切回原工作区后仍可定向撤销', async (t) => {
+  let workspace = 'ws-2';
+  const harness = createSlashHarness({
+    records: primaryRecords(),
+    toolNames: primaryToolNames,
+    isRecordVisible: (record) => record.workspace === workspace,
+  });
+  t.after(() => harness.dispose());
+  const status = () => harness.sessionInjection.status(harness.agent);
+  assert.equal((await harness.run('/mcp add other_ws')).kind, 'success');
+  const initial = status();
+  assert.equal(initial.activeCount, 1);
+
+  workspace = 'ws-1';
+  const empty = await harness.run('/mcp drop');
+  assert.equal(empty.kind, 'success');
+  assert.match(empty.text, /当前会话在此工作区没有已激活的 MCP 工具/);
+  assert.equal(status().revision, initial.revision);
+  assert.equal((await harness.run('/mcp add docs')).kind, 'success');
+  const drop = await harness.run('/mcp drop');
+  assert.equal(drop.kind, 'success');
+  assert.match(drop.text, /本次撤销 1 个，剩余 0 个/);
+  assert.doesNotMatch(drop.text, /other_ws/);
+  assert.equal(status().activeCount, 0);
+
+  workspace = 'ws-2';
+  assert.deepEqual(status().active, initial.active);
+  assert.equal((await harness.run('/mcp drop other_ws')).kind, 'success');
+  assert.equal(status().activeCount, 0);
 });
 
 test('/mcp 对隐藏/停用与不存在目标给出同一结果（激活与定向撤销都一致）', async () => {
@@ -476,7 +507,7 @@ test('/mcp supports English locale and degrades cleanly when commands service is
     assert.match(list.text, /\[session·active 1\/1\] server:crm/);
     assert.match(list.text, /Tip: enter selectors exactly as shown/);
     const dropped = await enHarness.run('/mcp drop');
-    assert.match(dropped.text, /Deactivated session MCP tools/);
+    assert.match(dropped.text, /Deactivated session MCP tools visible in this workspace/);
     const unknown = await enHarness.run('/mcp ghost_srv');
     assert.match(unknown.text, /ghost_srv\(connection not found\)/);
   } finally {
@@ -677,7 +708,7 @@ test('混合分组与 drop 全量：只激活 session 连接，不改动 allowli
 
     const dropAll = await harness.run('/mcp drop');
     assert.equal(dropAll.kind, 'success');
-    assert.match(dropAll.text, /已撤销当前会话的 MCP 工具激活（本次撤销 1 个，剩余 0 个）/);
+    assert.match(dropAll.text, /已撤销当前会话在此工作区可见的 MCP 工具激活（本次撤销 1 个，剩余 0 个）/);
     assert.match(dropAll.text, /未受影响：1 个自动注入（always）连接/);
     assert.match(dropAll.text, /未受影响：3 个指定会话可用连接（名单由“已安装”面板管理）/);
     assert.equal(harness.sessionInjection.status(harness.agent).activeCount, 0);

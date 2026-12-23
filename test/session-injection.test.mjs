@@ -822,6 +822,34 @@ test('status.connections 按可见性/启用状态过滤，排除拒绝工具、
   assert.equal(agentRestrictionsCleared, 0);
 });
 
+test('deactivate 只移除可见范围内的激活项，混合选择和清空都保留范围外的工具', (t) => {
+  const read = 'mcp__shared__read';
+  const write = 'mcp__shared__write';
+  const other = 'mcp__other__read';
+  const host = sessionHost([read, write, other]);
+  const agent = host.makeAgent('scoped');
+  const records = ['shared', 'other'].map((key) => ({
+    key, name: key, serverName: key, enabled: true, injectionMode: 'session',
+  }));
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => records });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  controller.activate(agent, { connectionKey: 'shared', publicNames: [read, write], expectedRevision: 0, confirmed: true });
+  const before = controller.activate(agent, { connectionKey: 'other', publicNames: [other], expectedRevision: 1, confirmed: true });
+
+  // A caller's scope can be narrower than the workspace alone.
+  const scope = { workspaceId: agent.workspaceId, visibleKeys: new Set(['shared']) };
+  const mixed = controller.deactivate(agent, { expectedRevision: 2, publicNames: [read, other] }, scope);
+  assert.equal(mixed.changed, true);
+  assert.equal(mixed.revision, 3);
+  assert.deepEqual(mixed.active.map((item) => item.publicName), [write]);
+  const cleared = controller.deactivate(agent, { expectedRevision: 3 }, scope);
+  assert.equal(cleared.changed, true);
+  assert.equal(cleared.revision, 4);
+  assert.deepEqual(cleared.active, []);
+  assert.deepEqual(controller.status(agent).active, before.active.filter((item) => item.publicName === other));
+});
+
 test('status 的工作区范围同时约束激活、隐藏数量和连接目录，切回不丢失激活', () => {
   const globalTool = 'mcp__shared__read';
   const projectTool = 'mcp__project__read';
