@@ -126,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3, 0.3.0-rc.4]
+        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3, 0.3.0-rc.4, 0.3.0-rc.5]
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -144,8 +144,13 @@ jobs:
         run: >-
           node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
           test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs
+      - name: Check browser sessions with the separate DSH authentication provider
+        if: matrix.host == '0.3.0-rc.5'
+        env:
+          DSH_WEB_TEST_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+        run: node --test --test-name-pattern='DSH Connection admits' test/web-dsh-host.test.mjs
       - name: Check session allowlist changes with the DSH JSON backend
-        if: matrix.host == '0.3.0-rc.4'
+        if: matrix.host == '0.3.0-rc.4' || matrix.host == '0.3.0-rc.5'
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
         run: >-
