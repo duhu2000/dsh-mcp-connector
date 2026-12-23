@@ -116,8 +116,10 @@ test('session tools are hidden, activated per Agent, and guarded at dispatch', {
           assert.equal(expired.isError, true);
           assert.match(JSON.stringify(expired), /未在当前会话激活或已过期/);
           assert.deepEqual(calls, [read, always], 'the execution guard stops the tool before dispatch');
-          controller.refresh();
+          // A status read can observe expiry before the timer runs.
+          assert.equal(controller.status(first).activeCount, 0);
           assert.deepEqual(projectedNames(first), [always]);
+          assert.equal(first.ctx.tools.get(read, first), undefined);
 
           const next = controller.previewActivation(first, input);
           controller.activate(first, { ...input, expectedRevision: next.baseRevision, confirmed: true });
