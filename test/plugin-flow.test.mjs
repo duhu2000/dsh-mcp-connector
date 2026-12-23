@@ -1350,6 +1350,7 @@ for (const compactManagementTools of [false, true]) {
 
     const initial = await search();
     assert.deepEqual(servers(initial), ['shared']);
+    assert.ok(initial.detail.items.every((item) => item.cached === true && item.hostObserved === true && item.activatable === true));
     assert.equal(initial.detail.session.hiddenCount, 1);
     cwd = join(process.cwd(), 'b');
     assert.deepEqual(servers(await search()), ['project', 'shared']);
@@ -1370,6 +1371,13 @@ for (const compactManagementTools of [false, true]) {
     assert.equal(outside.detail.session.hiddenCount, 1);
     assert.deepEqual(servers(await search({ limit: 1 })), ['shared']);
     assert.deepEqual(await search({ connectionKey: 'custom-project' }), await search({ connectionKey: 'missing' }));
+    const browse = (connectionKey) => session.execute({ action: 'search', connectionKey }, { agent });
+    assert.deepEqual(await browse('custom-project'), await browse('missing'), '按 key 浏览不暴露隐藏连接的存在');
+    const outsideStatus = await session.execute({ action: 'status' }, { agent });
+    assert.equal(outsideStatus.detail.workspaceId, null);
+    assert.deepEqual(outsideStatus.detail.connections.map((item) => item.connectionKey), ['custom-shared']);
+    assert.deepEqual(outsideStatus.detail.active, []);
+    assert.equal(outsideStatus.detail.hiddenCount, 1);
 
     const manage = (args = {}) => compactManagementTools
       ? tools.defs.get('mcp_connector_discover').execute({ action: 'search', query: 'probe_echo', ...args }, { agent })
@@ -1385,8 +1393,59 @@ for (const compactManagementTools of [false, true]) {
     assert.deepEqual(servers(await search({ workspaceId: 'b' })), ['shared']);
     cwd = join(process.cwd(), 'b');
     assert.deepEqual((await search()).detail.session.active.map((item) => item.publicName), target.publicNames);
+    const restoredStatus = await session.execute({ action: 'status' }, { agent });
+    assert.deepEqual(restoredStatus.detail.active.map((item) => item.publicName), target.publicNames);
+    assert.deepEqual(restoredStatus.detail.connections.map((item) => item.connectionKey).sort(), ['custom-project', 'custom-shared']);
   });
 }
+
+test('仅凭连接 key 可分页浏览全部 55 个工具，最后一页没有续页 (#329)', async (t) => {
+  const names = Array.from({ length: 55 }, (_, i) => `lookup_${String(i).padStart(2, '0')}`);
+  mockDiscoveryFetch(t, (request) => request.method === 'tools/list'
+    ? Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: names.map((name) => ({ name, inputSchema: { type: 'object' } })) } })
+    : undefined);
+  const host = makePluginContext({ withWeb: true });
+  t.after(async () => { for (const dispose of host.disposers.reverse()) await dispose(); });
+  const agent = { id: 'pagination-agent', ctx: { tools: { restrict: () => () => {} } } };
+  host.tools.restrict = () => () => {};
+  const inject = host.ctx.inject;
+  host.ctx.inject = (deps, callback) => deps.includes('agents')
+    ? callback({ agents: { list: () => [agent] }, effect: host.ctx.effect })
+    : inject(deps, callback);
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig());
+  const configured = await host.webCall('configure', {
+    name: 'Paged', serverName: 'paged', url: 'https://paged.example/mcp', injectionMode: 'session',
+  });
+  assert.equal(configured.ok, true, configured.message);
+  await waitFor(() => [...host.tables.get('tool_catalog').entries()].some(([key, entry]) => key === 'custom-paged' && entry.tools?.length === 55));
+  const session = host.tools.defs.get('mcp_connector_session_tools');
+  const seen = [];
+  let offset = 0;
+  for (let page = 0; page < 3; page += 1) {
+    const args = { action: 'search', connectionKey: 'custom-paged', limit: 20, offset };
+    const result = await session.execute(args, { agent });
+    assert.equal(result.ok, true, result.message);
+    assert.equal(result.detail.total, 55);
+    assert.equal(result.detail.offset, offset);
+    assert.equal(result.detail.items.length, page === 2 ? 15 : 20);
+    assert.ok(result.detail.items.every((item) => item.connectionKey === 'custom-paged'));
+    seen.push(...result.detail.items.map((item) => item.name));
+    assert.equal(result.detail.nextOffset, page === 2 ? null : offset + 20);
+    const rendered = session.output.render(args, result).map((block) => block.text).join('\n');
+    assert.match(rendered, new RegExp(`range=${offset + 1}-${offset + result.detail.items.length}.*total=55`));
+    if (page < 2) {
+      assert.match(rendered, new RegExp(`nextOffset=${offset + 20}`));
+      assert.match(rendered, new RegExp(`设置 offset=${offset + 20}`));
+      offset = result.detail.nextOffset;
+    } else {
+      assert.doesNotMatch(rendered, /nextOffset=/);
+      assert.doesNotMatch(rendered, /继续浏览/);
+    }
+  }
+  assert.equal(new Set(seen).size, 55);
+  assert.deepEqual([...seen].sort(), [...names].sort());
+});
 
 test('会话搜索只统计当前可见连接的待发现和失败服务', async (t) => {
   let release;
@@ -6195,7 +6254,7 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
-async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, startupTimeoutMs, key = 'json-reports' } = {}) {
+async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, commands, startupTimeoutMs, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
   const { ctx, tools, legacyConnection, webCall, tables } = host;
@@ -6221,6 +6280,7 @@ async function allowlistFixture(t, { shared, storage, persistSecrets = true, loa
   tools.restrict = () => () => {};
   const inject = ctx.inject;
   ctx.inject = (deps, callback) => {
+    if (deps.length === 1 && deps[0] === 'commands' && commands) return callback({ commands });
     if (deps.length === 1 && deps[0] === 'sessionQuery') return callback({ sessionQuery: query, effect: ctx.effect });
     if (deps.length === 1 && deps[0] === 'agents') return callback({ agents: { list: () => agents }, effect: ctx.effect });
     return inject(deps, callback);
@@ -6262,7 +6322,7 @@ async function remoteReports(t, options = {}) {
     server.credentialBindings = { REPORT_TOKEN: 'token' };
   }
   mockDiscoveryFetch(t, (_, input) => String(input) === url ? Response.json(card) : undefined);
-  const host = await allowlistFixture(t, { key, loaderHooks: options.loaderHooks });
+  const host = await allowlistFixture(t, { key, loaderHooks: options.loaderHooks, commands: options.commands });
   const { webCall } = host;
   const installCard = async changes => {
     Object.assign(server, changes);
@@ -8107,6 +8167,373 @@ test('HTTP market card binds both credentials, validates before request, and red
     assert.equal(records[0].headers['X-Client-Secret'], 'synthetic-secret');
     assert.doesNotMatch(JSON.stringify({ result, catalog, status, logs: host.logs, backup: exportRedactedConnections(records) }), /synthetic-(id|secret)/);
   } finally { for (const dispose of host.disposers.reverse()) await dispose(); }
+});
+
+test('会话目录只经 session_tools status 实时返回，systemPrompt 保持固定发现提示，并可用 connectionKey 单独浏览 (#320/#329)', async (t) => {
+  mockDiscoveryFetch(t, (request, url) => {
+    if (request.method !== 'tools/list' || new URL(url).hostname !== 'crm.example') return;
+    return Response.json({ jsonrpc: '2.0', id: request.id, result: {
+      tools: [{ name: 'read' }, { name: 'write' }, { name: 'denied' }],
+    } });
+  });
+  const host = makePluginContext({
+    withWeb: true,
+    workspaces: [
+      { id: 'workspace-1', title: 'WS 1', path: process.cwd(), sessionIds: ['a1'] },
+      { id: 'workspace-2', title: 'WS 2', path: join(process.cwd(), 'ws-2'), sessionIds: ['a2'] },
+    ],
+  });
+  const registeredSections = new Map();
+  const sectionsDisposed = [];
+  const agents = [];
+  const baseInject = host.ctx.inject;
+  host.ctx.inject = (dependencies, callback) => {
+    if (dependencies.includes('systemPrompt')) {
+      const inner = {
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') host.disposers.push(d);
+        },
+        systemPrompt: {
+          getSectionOrder: (name) => (name === 'MCP_SERVERS' ? 3100 : 9999),
+          section(def) {
+            registeredSections.set(def.name, def);
+            return () => {
+              registeredSections.delete(def.name);
+              sectionsDisposed.push(def.name);
+            };
+          },
+        },
+      };
+      callback(inner);
+      return;
+    }
+    if (dependencies.includes('agents')) {
+      callback({
+        agents: { list: () => agents },
+        on: () => () => {},
+        effect(fn) {
+          const d = fn();
+          if (typeof d === 'function') host.disposers.push(d);
+        },
+      });
+      return;
+    }
+    return baseInject?.(dependencies, callback);
+  };
+
+  // 注册业务工具到 Host tools registry（测试工具计数与不泄漏 schema）。
+  host.tools.restrict = () => () => {};
+  const sensitiveSchema = {
+    type: 'object',
+    properties: { secretFieldNameMustNotLeak: { type: 'string', description: 'UNIQUE_SCHEMA_LEAK_MARKER' } },
+  };
+  for (const name of ['mcp__crm__read', 'mcp__crm__write', 'mcp__crm__denied', 'mcp__notes__list', 'mcp__ws2__query']) {
+    host.tools.defs.set(name, { name, description: 'biz', parameters: sensitiveSchema });
+  }
+  const makeAgent = (id, workspaceId) => {
+    const a = {
+      id,
+      workspaceId,
+      sessionId: id === 'a1' ? 's1' : 's2',
+      ctx: { tools: { restrict: () => () => {} } },
+    };
+    agents.push(a);
+    return a;
+  };
+  const agent1 = makeAgent('a1', 'workspace-1');
+  const agent2 = makeAgent('a2', 'workspace-2');
+
+  const connectors = [
+    {
+      id: 'conn-summary',
+      name: 'CRM\nINJECTED',
+      summary: '  Short\n\tsummary   from   catalog  ',
+      description: 'Longer fallback description',
+      auth: { mode: 'none' },
+      servers: [{ serverKey: 'main', serverName: 'crm', url: 'https://crm.example/mcp' }],
+    },
+    {
+      id: 'conn-desc-only',
+      name: 'Notes',
+      description: `First line\r\nSecond line\u0007 {{unsafe_var}} ${'x'.repeat(240)}`,
+      auth: { mode: 'none' },
+      servers: [{ serverKey: 'main', serverName: 'notes', url: 'https://notes.example/mcp' }],
+    },
+  ];
+  const { apply, SESSION_CATALOG_HINT } = await import('../lib/index.js');
+  const execute = (name, args = {}, exec = {}) => host.tools.defs.get(`mcp_connector_${name}`).execute(args, exec);
+  try {
+    await apply(host.ctx, baseConfig({ connectors }));
+    const section = registeredSections.get('mcp-connector:session-catalog');
+    assert.ok(section, 'registers the fixed systemPrompt section');
+    assert.equal(section.order, 3100);
+    assert.equal(section.interpolate, false);
+
+    // 固定发现提示：逐字等于导出的常量，不含任何工作区/连接/工具数据 (#329 P1)。
+    // Host 会把段落作为 system 消息写进历史，动态目录会在切换工作区后残留旧文本。
+    assert.equal(section.text(), SESSION_CATALOG_HINT);
+    assert.equal(section.text({}), SESSION_CATALOG_HINT);
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+    assert.equal(section.text({ scope: agent2 }), SESSION_CATALOG_HINT);
+    assert.match(SESSION_CATALOG_HINT, /mcp_connector_session_tools/);
+    assert.match(SESSION_CATALOG_HINT, /action=status/);
+    assert.match(SESSION_CATALOG_HINT, /connectionKey/);
+
+    // 配置两个 session 连接与一个 ws2 专属连接 + 治理拒绝条
+    const connectCrm = await host.webCall('connect', { connectorId: 'conn-summary' });
+    assert.equal(connectCrm.ok, true, connectCrm.message);
+    const crmKey = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'crm').key;
+    const modeCrm = await host.webCall('setInjectionMode', { key: crmKey, mode: 'session' });
+    assert.equal(modeCrm.ok, true, modeCrm.message);
+
+    const connectNotes = await host.webCall('connect', { connectorId: 'conn-desc-only' });
+    assert.equal(connectNotes.ok, true, connectNotes.message);
+    const notesKey = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'notes').key;
+    const modeNotes = await host.webCall('setInjectionMode', { key: notesKey, mode: 'session' });
+    assert.equal(modeNotes.ok, true, modeNotes.message);
+
+    const cfgWs2 = await execute('configure', {
+      name: 'Custom WS2', serverName: 'ws2', url: 'https://ws2.example/mcp',
+      description: '  Custom   purpose\nline2  ', injectionMode: 'session',
+    });
+    assert.equal(cfgWs2.ok, true, cfgWs2.message);
+    const ws2Key = [...host.tables.get('connections').entries()].map(([, r]) => r).find((r) => r.serverName === 'ws2').key;
+    const previewScope = await execute('scope', {
+      action: 'preview', key: ws2Key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'workspace-2',
+    });
+    assert.equal((await execute('scope', {
+      action: 'apply', key: ws2Key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'workspace-2',
+      expectedRevision: previewScope.detail.baseRevision,
+    })).ok, true);
+
+    const govPreview = await execute('policy', {
+      action: 'preview', scope: 'tool', connectorId: 'conn-summary', serverName: 'crm', toolName: 'denied', effect: 'deny',
+    });
+    assert.equal((await execute('policy', {
+      action: 'apply', scope: 'tool', connectorId: 'conn-summary', serverName: 'crm', toolName: 'denied', effect: 'deny',
+      expectedRevision: govPreview.detail.baseRevision,
+    })).ok, true);
+
+    // 实时目录只经 status 返回：净化后的描述、真实工具计数、稳定 connectionKey。
+    const sessStatus = await execute('session_tools', { action: 'status' }, { agent: agent1 });
+    assert.equal(sessStatus.ok, true, sessStatus.message);
+    const crmEntry = sessStatus.detail.connections.find((item) => item.connectionKey === crmKey);
+    assert.equal(crmEntry.description, 'Short summary from catalog');
+    assert.equal(crmEntry.toolCount, 2);
+    assert.equal(Object.hasOwn(crmEntry, 'key'), false, '目录条目只暴露 connectionKey，不再复制 key');
+    const notesEntry = sessStatus.detail.connections.find((item) => item.connectionKey === notesKey);
+    assert.equal(notesEntry.toolCount, 1);
+    assert.equal(notesEntry.description.length, 200, '描述在 status 里仍按单行截断');
+    // 工作区 2 的 Agent 看到全局 CRM/Notes 与工作区 2 专属 WS2。
+    const sessStatusWs2 = await execute('session_tools', { action: 'status' }, { agent: agent2 });
+    assert.deepEqual(sessStatusWs2.detail.connections.map((item) => item.connectionKey).sort(), [crmKey, notesKey, ws2Key].sort());
+    // 提示文本在任何工作区、任何 Agent 下都不含这些目录内容。
+    for (const text of [section.text({ agent: agent1 }), section.text({ agent: agent2 })]) {
+      assert.doesNotMatch(text, /CRM|Notes|Custom WS2|probe_echo/);
+    }
+
+    // mcp_connector_status 仍展示连接用途摘要（工具结果，不进入 system prompt）。
+    const statusRes = await execute('status');
+    assert.equal(statusRes.detail.items.find((it) => it.key === crmKey).description, 'Short summary from catalog');
+
+    // 只给 connectionKey 就能浏览该连接的工具：显示名可改可重名，复制它匹配不到工具 (#329 P2)。
+    await waitFor(() => [...host.tables.get('tool_catalog').entries()].length >= 2);
+    const browseNotes = await execute('session_tools', { action: 'search', connectionKey: notesKey }, { agent: agent1 });
+    assert.equal(browseNotes.ok, true, browseNotes.message);
+    assert.ok(browseNotes.detail.items.length >= 1, 'connectionKey 单独即可浏览该连接的工具');
+    assert.ok(browseNotes.detail.items.every((item) => item.connectionKey === notesKey));
+    assert.equal(browseNotes.detail.items[0].injectionMode, 'session');
+    assert.equal(browseNotes.detail.items[0].cached, true);
+    assert.equal(browseNotes.detail.items[0].hostObserved, false);
+    assert.equal(browseNotes.detail.items[0].activatable, false);
+    assert.equal(browseNotes.detail.items[0].unavailableReason, 'host-not-observed');
+    assert.match(browseNotes.message, /Host 尚未观察到/);
+    const previewNotes = await execute('session_tools', {
+      action: 'preview-activate', connectionKey: notesKey, publicNames: [browseNotes.detail.items[0].publicName],
+    }, { agent: agent1 });
+    assert.equal(previewNotes.ok, false);
+    assert.match(previewNotes.message, /Host 尚未观察到工具/);
+
+    // 负对照：同一不可见工具名仅切换 Host 全局注册状态，可见连接 key 的
+    // preview/activate 归属拒绝必须逐字一致，不能泄露隐藏工具的注册状态。
+    const hiddenProbe = 'mcp__ws2__query';
+    const hiddenDef = host.tools.defs.get(hiddenProbe);
+    assert.ok(hiddenDef, '负对照工具初始已注册到 Host');
+    const hiddenOutcomes = [];
+    try {
+      host.tools.defs.delete(hiddenProbe);
+      hiddenOutcomes.push(await execute('session_tools', {
+        action: 'preview-activate', connectionKey: crmKey, publicNames: [hiddenProbe],
+      }, { agent: agent1 }));
+      hiddenOutcomes.push(await execute('session_tools', {
+        action: 'activate', connectionKey: crmKey, publicNames: [hiddenProbe],
+        expectedRevision: sessStatus.detail.revision, confirmed: true,
+      }, { agent: agent1 }));
+      host.tools.defs.set(hiddenProbe, hiddenDef);
+      hiddenOutcomes.push(await execute('session_tools', {
+        action: 'preview-activate', connectionKey: crmKey, publicNames: [hiddenProbe],
+      }, { agent: agent1 }));
+      hiddenOutcomes.push(await execute('session_tools', {
+        action: 'activate', connectionKey: crmKey, publicNames: [hiddenProbe],
+        expectedRevision: sessStatus.detail.revision, confirmed: true,
+      }, { agent: agent1 }));
+    } finally {
+      host.tools.defs.set(hiddenProbe, hiddenDef);
+    }
+    for (const outcome of hiddenOutcomes) {
+      assert.equal(outcome.ok, false);
+      assert.match(outcome.message, /不属于连接/);
+      assert.doesNotMatch(outcome.message, /Host 尚未观察到工具/);
+    }
+    assert.equal(hiddenOutcomes[0].message, hiddenOutcomes[2].message, '未注册/已注册的 preview 归属拒绝一致');
+    assert.equal(hiddenOutcomes[1].message, hiddenOutcomes[3].message, '未注册/已注册的 activate 归属拒绝一致');
+    assert.equal((await execute('session_tools', { action: 'status' }, { agent: agent1 })).detail.revision,
+      sessStatus.detail.revision, '归属拒绝不得改变激活状态');
+
+    const browseCrm = await execute('session_tools', { action: 'search', connectionKey: crmKey }, { agent: agent1 });
+    assert.equal(browseCrm.ok, true, browseCrm.message);
+    const allowedCrm = browseCrm.detail.items.find((item) => item.publicName === 'mcp__crm__read');
+    assert.equal(allowedCrm.activatable, true, '可激活项才给出正向承诺');
+    const deniedCrm = browseCrm.detail.items.find((item) => item.publicName === 'mcp__crm__denied');
+    assert.ok(deniedCrm, '搜索仍列出治理拒绝工具并说明不可激活');
+    assert.equal(deniedCrm.hostObserved, true);
+    assert.equal(deniedCrm.activatable, false);
+    assert.equal(deniedCrm.unavailableReason, 'policy-denied');
+    assert.match(browseCrm.message, /当前不可激活/);
+    assert.doesNotMatch(browseCrm.message, /Host 尚未观察到/);
+    const previewDenied = await execute('session_tools', {
+      action: 'preview-activate', connectionKey: crmKey, publicNames: ['mcp__crm__denied'],
+    }, { agent: agent1 });
+    assert.equal(previewDenied.ok, false);
+    assert.match(previewDenied.message, /治理策略拒绝/);
+    const directBrowse = await execute('tool_search', { connectionKey: notesKey }, { agent: agent1 });
+    assert.equal(directBrowse.ok, true, directBrowse.message);
+    assert.ok(directBrowse.detail.items.length >= 1);
+    assert.ok(directBrowse.detail.items.every((item) => item.connectionKey === notesKey));
+    assert.equal(directBrowse.detail.items[0].injectionMode, 'session');
+    const byDisplayName = await execute('session_tools', { action: 'search', query: 'Notes' }, { agent: agent1 });
+    assert.equal(byDisplayName.detail.items.length, 0, '显示名不是工具关键词');
+    const emptySearch = await execute('session_tools', { action: 'search' }, { agent: agent1 });
+    assert.equal(emptySearch.ok, false);
+    assert.match(emptySearch.message, /connectionKey/);
+    const unknownKey = await execute('session_tools', { action: 'search', connectionKey: 'missing-connection' }, { agent: agent1 });
+    assert.equal(unknownKey.ok, false);
+
+    // 切换注入模式 always -> 实时目录立即移除该连接，但提示文本保持逐字不变。
+    assert.equal((await host.webCall('setInjectionMode', { key: crmKey, mode: 'always' })).ok, true);
+    const afterMode = await execute('session_tools', { action: 'status' }, { agent: agent1 });
+    assert.equal(afterMode.detail.connections.some((item) => item.connectionKey === crmKey), false);
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+
+    // 提示文本不读 Host 工具注册表：注册表读取失败时仍稳定、不抛错。
+    const origDefs = host.tools.definitions;
+    host.tools.definitions = () => { throw new Error('definitions down'); };
+    assert.equal(section.text({ agent: agent1 }), SESSION_CATALOG_HINT);
+    host.tools.definitions = origDefs;
+  } finally {
+    for (const dispose of host.disposers.reverse()) await dispose();
+  }
+  assert.ok(sectionsDisposed.includes('mcp-connector:session-catalog'));
+});
+
+test('session allowlist shares activation with /mcp and hides a stale connection after a peer edit', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const registered = new Set();
+  const first = await installReports(t, { commands: { register(command) {
+    registered.add(command);
+    return () => registered.delete(command);
+  } } });
+  assert.equal(registered.size, 1);
+  const [command] = registered;
+  assert.equal(command.name, 'mcp');
+  const agent = first.agents[1];
+  const run = rawInput => command.handler({ rawInput, agent });
+  const summary = () => first.tools.defs.get('mcp_connector_session_tools').execute({ action: 'status' }, { agent });
+  assert.equal((await first.set([], (await first.read()).revision, 'session')).ok, true);
+  assert.match((await run('')).text, /server:reports/);
+  assert.equal((await run('add server:reports')).kind, 'success');
+  assert.equal((await summary()).detail.activeCount, 1);
+  assert.equal((await run('drop server:reports')).kind, 'success');
+  assert.equal((await summary()).detail.activeCount, 0);
+  const peer = await allowlistFixture(t, { shared: first });
+  await selectSession(peer);
+  assert.deepEqual((await summary()).detail.connections, []);
+  assert.doesNotMatch((await run('')).text, /server:reports/);
+  assert.equal((await run('add server:reports')).kind, 'error');
+  first.check();
+  await first.dispose();
+  assert.equal(registered.size, 0);
+});
+
+test('session allowlist keeps /mcp and the session catalog in sync with remote stdio confirmation', async t => {
+  let command;
+  const host = await remoteReports(t, { commands: { register(def) { command = def; } } });
+  assert.equal((await host.set([], (await host.read()).revision, 'session')).ok, true);
+  const agent = host.agents[0];
+  const check = async visible => {
+    const status = await host.tools.defs.get('mcp_connector_session_tools').execute({ action: 'status' }, { agent });
+    assert.deepEqual(status.detail.connections.map(item => item.connectionKey), visible ? [host.key] : []);
+    assert.equal((await command.handler({ rawInput: '', agent })).text.includes('server:reports'), visible);
+  };
+  await check(true);
+  const changed = await host.installCard({ args: ['updated.js'] });
+  await check(false);
+  host.check();
+  assert.equal((await host.confirm(changed)).ok, true);
+  await check(true);
+});
+
+test('session status and action results do not expose a stale allowlist connection', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await allowlistFixture(t);
+  assert.equal((await first.install()).ok, true);
+  assert.equal((await first.set([], (await first.read()).revision, 'session')).ok, true);
+  const sessionA = first.tools.defs.get('mcp_connector_session_tools');
+  const agentA = first.agents[1];
+  const before = await sessionA.execute({ action: 'status' }, { agent: agentA });
+  assert.equal(before.ok, true, before.message);
+  assert.ok(before.detail.connections.some((item) => item.connectionKey === first.key));
+
+  const second = await allowlistFixture(t, { shared: first });
+  assert.equal((await second.set(['private-a'], (await second.read()).revision)).ok, true);
+  const sessionB = second.tools.defs.get('mcp_connector_session_tools');
+  const agentB = second.agents[1];
+  for (const action of ['preview-activate', 'activate']) {
+    const known = await sessionB.execute({
+      action, connectionKey: first.key, publicNames: [first.name], expectedRevision: 0, confirmed: true,
+    }, { agent: agentB });
+    const missing = await sessionB.execute({
+      action, connectionKey: 'missing-connection', publicNames: [first.name], expectedRevision: 0, confirmed: true,
+    }, { agent: agentB });
+    assert.equal(known.ok, false);
+    assert.equal(known.message, missing.message, `新鲜 Host private-b 的 ${action} 不泄露已知 key`);
+    assert.match(known.message, /连接不存在或不可见/);
+    assert.doesNotMatch(known.message, /json-reports|Reports/);
+  }
+
+  const after = await sessionA.execute({ action: 'status' }, { agent: agentA });
+  assert.equal(after.ok, true, after.message);
+  assert.equal(after.detail.connections.some((item) => item.connectionKey === first.key), false);
+  for (const action of ['preview-activate', 'activate']) {
+    const known = await sessionA.execute({
+      action, connectionKey: first.key, publicNames: [first.name], expectedRevision: 0, confirmed: true,
+    }, { agent: agentA });
+    const missing = await sessionA.execute({
+      action, connectionKey: 'missing-connection', publicNames: [first.name], expectedRevision: 0, confirmed: true,
+    }, { agent: agentA });
+    assert.equal(known.ok, false);
+    assert.equal(known.message, missing.message, `陈旧 Host 的 ${action} 不泄露已知 key`);
+    assert.match(known.message, /连接不存在或不可见/);
+    assert.doesNotMatch(known.message, /json-reports|Reports/);
+  }
+  const deactivated = await sessionA.execute({ action: 'deactivate', expectedRevision: 0 }, { agent: agentA });
+  assert.equal(deactivated.ok, true, deactivated.message);
+  assert.equal(deactivated.detail.connections.some((item) => item.connectionKey === first.key), false);
+
+  const statusB = await second.tools.defs.get('mcp_connector_session_tools').execute({ action: 'status' }, { agent: second.agents[0] });
+  assert.equal(statusB.ok, true, statusB.message);
+  assert.equal(statusB.detail.connections.some((item) => item.connectionKey === first.key), false);
 });
 
 test('session allowlist covers a late registration until its queued rollback completes', async t => {

@@ -275,6 +275,58 @@ test('visibility pending reports unavailable Host names without dropping existin
   controller.dispose();
 });
 
+test('activation availability mirrors activationPlan checks without leaking hidden connections', () => {
+  const read = 'mcp__reports__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('A');
+  const record = { key: 'reports', name: 'Secret Reports', serverName: 'reports', injectionMode: 'session' };
+  let visible = true;
+  let permitted = true;
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [record],
+    isRecordVisible: () => visible,
+    isToolAllowed: () => permitted,
+  });
+  controller.mountAgents(host.agentCtx);
+  const scope = { visibleKeys: new Set([record.key]) };
+  const request = { connectionKey: record.key, publicNames: [read] };
+  assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
+    { activatable: true, hostObserved: true },
+  ]);
+  assert.deepEqual(controller.activationAvailabilityMany(agent, [request], { visibleKeys: new Set() }), [
+    { activatable: false, hostObserved: false, unavailableReason: 'not-visible' },
+  ]);
+  const knownError = (() => {
+    try {
+      controller.previewActivation(agent, request, { visibleKeys: new Set() });
+    } catch (error) {
+      return error.message;
+    }
+  })();
+  const missingError = (() => {
+    try {
+      controller.previewActivation(agent, { ...request, connectionKey: 'missing-connection' }, { visibleKeys: new Set() });
+    } catch (error) {
+      return error.message;
+    }
+  })();
+  assert.equal(knownError, '连接不存在或不可见');
+  assert.equal(knownError, missingError);
+  visible = false;
+  assert.equal(controller.activationAvailabilityMany(agent, [request], scope)[0].unavailableReason, 'not-visible');
+  visible = true;
+  permitted = false;
+  assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
+    { activatable: false, hostObserved: true, unavailableReason: 'policy-denied' },
+  ]);
+  permitted = true;
+  host.setNames([]);
+  assert.deepEqual(controller.activationAvailabilityMany(agent, [request], scope), [
+    { activatable: false, hostObserved: false, unavailableReason: 'host-not-observed' },
+  ]);
+  controller.dispose();
+});
+
 test('corrupt or unreadable policies and ambiguous server prefixes fail closed', () => {
   const name = 'mcp__reports__region__read';
   const host = sessionHost([name]);
@@ -372,9 +424,17 @@ test('激活需要确认和最新 revision，且不能越过作用域或治理�
   });
   controller.mountAgents(host.agentCtx);
 
-  assert.throws(() => controller.previewActivation(agent, {
-    connectionKey: 'acme', publicNames: [allowed],
-  }), /不属于当前工作区/);
+  const previewError = (connectionKey) => {
+    let failure;
+    try {
+      controller.previewActivation(agent, { connectionKey, publicNames: [allowed] });
+    } catch (error) { failure = error; }
+    assert.ok(failure, '不可见或未知连接不得预览激活');
+    return failure.message;
+  };
+  const hiddenError = previewError('acme');
+  assert.match(hiddenError, /不存在或不可见/);
+  assert.equal(hiddenError, previewError('missing'), '不可见连接和未知连接必须产生相同错误');
   visible = true;
   assert.throws(() => controller.previewActivation(agent, {
     connectionKey: 'acme', publicNames: [governed],
@@ -646,5 +706,122 @@ test('窗口内用最新 revision 重新激活，刷新后新激活仍有效（#
   assert.equal(controller.status(agent).activeCount, 1, '窗口到期后新激活仍有效');
   assert.deepEqual([...host.denied(agent)], []);
   assert.equal(guard({ name: read, agent }), undefined);
+  controller.dispose();
+});
+
+test('status.connections 按可见性/启用状态过滤，排除拒绝工具、归属重名后缀并提供稳定 connectionKey (#320/#329)', () => {
+  const crmRead = 'mcp__crm__read';
+  const crmBlocked = 'mcp__crm__drop';
+  const crmV2Read = 'mcp__crm__v2__read';
+  const crmUnderscore = 'mcp__crm_admin__read';
+  const alwaysTool = 'mcp__always__ping';
+  const disabledTool = 'mcp__off__ping';
+  const otherWsTool = 'mcp__ws2__ping';
+  let names = [crmRead, crmBlocked, crmV2Read, crmUnderscore, alwaysTool, disabledTool, otherWsTool];
+  let failNames = false;
+  let clock = 1_000;
+  let agentRestrictionsCleared = 0;
+
+  const ctx = {
+    tools: {
+      definitions() {
+        if (failNames) throw new Error('registry unavailable');
+        return names.map((name) => ({ name }));
+      },
+      guard() { return () => {}; },
+      restrict() { return () => { agentRestrictionsCleared += 1; }; },
+    },
+  };
+  const agent = {
+    id: 'agent-ws1',
+    workspaceId: 'ws-1',
+    ctx: { tools: { restrict() { return () => {}; } } },
+  };
+  const records = [
+    { key: 'crm', name: 'CRM Core', serverName: 'crm', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Customer records' },
+    { key: 'crm-v2', name: 'CRM V2', serverName: 'crm__v2', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Next-gen CRM' },
+    { key: 'crm-admin', name: 'CRM Admin', serverName: 'crm_admin', enabled: true, injectionMode: 'session', workspace: 'ws-1', summary: 'Admin tools' },
+    { key: 'always', name: 'Always On', serverName: 'always', enabled: true, injectionMode: 'always', workspace: 'ws-1', summary: 'Always visible' },
+    { key: 'off', name: 'Disabled', serverName: 'off', enabled: false, injectionMode: 'session', workspace: 'ws-1', summary: 'Disabled conn' },
+    { key: 'ws2', name: 'Other Workspace', serverName: 'ws2', enabled: true, injectionMode: 'session', workspace: 'ws-2', summary: 'Scoped elsewhere' },
+  ];
+
+  const controller = createSessionToolInjectionController(ctx, {
+    getRecords: () => records,
+    workspaceIdForAgent: (a) => a.workspaceId,
+    isRecordVisible: (record, target) => record.workspace === target.workspaceId,
+    isToolAllowed: (name) => name !== crmBlocked,
+    describeRecord: (record) => record.summary,
+    now: () => clock,
+  });
+
+  controller.mountAgents({ agents: { list: () => [agent] }, on: () => () => {} });
+  // 目录只经 status 暴露：没有可以喂给 system prompt 的动态目录入口（#329 P1）。
+  assert.equal(controller.catalog, undefined);
+
+  const expected = [
+    { connectionKey: 'crm', name: 'CRM Core', description: 'Customer records', toolCount: 1 },
+    { connectionKey: 'crm-v2', name: 'CRM V2', description: 'Next-gen CRM', toolCount: 1 },
+    { connectionKey: 'crm-admin', name: 'CRM Admin', description: 'Admin tools', toolCount: 1 },
+  ];
+  const live = controller.status(agent).connections;
+  assert.deepEqual(live, expected);
+  // 稳定选择器：显示名可改可重名，connectionKey 才是可用来 browse 的键。
+  assert.deepEqual(live.map((item) => item.connectionKey), ['crm', 'crm-v2', 'crm-admin']);
+  assert.equal(Object.hasOwn(live[0], 'key'), false, '目录条目只暴露 connectionKey，不再复制一份 key');
+
+  // 激活过期后 status 回收激活、推进 revision，目录仍是实时值。
+  const preview = controller.previewActivation(agent, { connectionKey: 'crm', publicNames: [crmRead], ttlMinutes: 1 });
+  controller.activate(agent, { connectionKey: 'crm', publicNames: [crmRead], ttlMinutes: 1, expectedRevision: preview.baseRevision, confirmed: true });
+  clock += 61_000;
+  assert.deepEqual(controller.status(agent).connections, expected);
+
+  // Host 工具名读取失败时 status 保持报错语义，不静默给出过期计数。
+  failNames = true;
+  assert.throws(() => controller.status(agent), /Host 工具名称读取失败/);
+
+  failNames = false;
+  assert.equal(controller.status(agent).revision, 2);
+  controller.dispose();
+  assert.equal(agentRestrictionsCleared, 0);
+});
+
+test('status 的工作区范围同时约束激活、隐藏数量和连接目录，切回不丢失激活', () => {
+  const globalTool = 'mcp__shared__read';
+  const projectTool = 'mcp__project__read';
+  const host = sessionHost([globalTool, projectTool]);
+  const agent = host.makeAgent('switching', 'ws-b');
+  const records = [
+    { key: 'shared', name: 'Shared', serverName: 'shared', enabled: true, injectionMode: 'session' },
+    { key: 'project', name: 'Project', serverName: 'project', enabled: true, injectionMode: 'session', workspace: 'ws-b' },
+  ];
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => records,
+    workspaceIdForAgent: (value) => value.workspaceId,
+    isRecordVisible: (record, value) => !record.workspace || record.workspace === value.workspaceId,
+  });
+  controller.mountAgents(host.agentCtx);
+  controller.activate(agent, { connectionKey: 'project', publicNames: [projectTool], expectedRevision: 0, confirmed: true });
+  const local = { workspaceId: 'ws-b', visibleKeys: new Set(['shared', 'project']) };
+  const outside = { workspaceId: null, visibleKeys: new Set(['shared']) };
+  let status = controller.status(agent, local);
+  assert.deepEqual(status.active.map((item) => item.publicName), [projectTool]);
+  assert.equal(status.hiddenCount, 1);
+  assert.deepEqual(status.connections.map((item) => item.connectionKey), ['shared', 'project']);
+  agent.workspaceId = null;
+  status = controller.status(agent, outside);
+  assert.equal(status.workspaceId, null);
+  assert.deepEqual(status.active, []);
+  assert.equal(status.activeCount, 0);
+  assert.equal(status.hiddenCount, 1);
+  assert.deepEqual(status.connections.map((item) => item.connectionKey), ['shared']);
+  const unscoped = controller.status(agent);
+  assert.deepEqual(unscoped.active, [], '无显式 scope 时也不得泄露其他工作区激活');
+  assert.equal(unscoped.hiddenCount, 1);
+  assert.deepEqual(unscoped.connections.map((item) => item.connectionKey), ['shared']);
+  agent.workspaceId = 'ws-b';
+  status = controller.status(agent, local);
+  assert.deepEqual(status.active.map((item) => item.publicName), [projectTool]);
+  assert.equal(status.revision, 1, '切换工作区不得撤销或修改激活');
   controller.dispose();
 });
