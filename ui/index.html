@@ -4694,7 +4694,7 @@
         return;
       }
       const name = $('#cfg-name').value.trim();
-      const serverName = $('#cfg-sname').value.trim();
+      const serverName = $('#cfg-sname').value.trim() || undefined;
       const transport = $('#cfg-transport').value;
       const url = $('#cfg-url')?.value.trim() || '';
       const command = $('#cfg-command')?.value.trim() || '';

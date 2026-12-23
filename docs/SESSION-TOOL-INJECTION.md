@@ -27,7 +27,8 @@
 - 多个 Host 共享同一 DSH 单文件 JSON 存储时，请统一升级写入程序。每次保存连接都会更新本机记录的版本。即使中途改过的名单又恢复原样，旧实例也会拒绝受影响的调用和整个存储域的写入。批量变更中途启动的实例也需在操作结束后重新加载。派发会直接核对存储，其他进程的工具列表可能稍后刷新。
 - 共用 JSON 存储时，一台 Host 修改或回滚治理规则后，其他已打开的实例需要重载。重载前，这些旧实例会阻止连接器管理的工具调用和整个存储域的写入，避免用旧规则覆盖新规则。
 - 多条连接共用 OAuth 授权时，断开一条连接会等待正在挂载的引用确定后再决定是否撤销授权。如果授权已开始撤销，请等操作完成后重新连接，必要时重新登录。
-- 如提示权限已保存但写锁清理异常，已保存的权限仍然生效。若后续保存持续提示存储被占用，先退出所有共用该存储的 Host，确认无写入进程后再清理同目录的 `mcp_connector.json.session-write.lock`。
+- 同一台机器上的 Host 共用 JSON 文件时，若写入进程异常退出，下次写入会在确认原进程已退出后自动回收写锁。运行时间长不会导致写锁被移除。旧版空锁文件或无法确认归属的锁会保留。
+- 如提示权限已保存但写锁清理异常，已保存的权限仍然生效。若后续保存持续提示存储被占用，先退出所有共用该存储的 Host。确认无写入进程并备份存储后，只清理同目录的 `mcp_connector.json.session-write.lock`（新版为目录，旧版为文件）。
 - 如提示会话权限变更尚未完成，请等待操作结束后重载。若所有 Host 退出后重新启动仍有提示，可能有未完成的回滚。请再次停止所有相关 Host，备份当前文件，从可信的完整存储备份恢复并核对授权。不要手工删除文件内的 `session_changes` 记录，否则可能启用只写入了一部分的配置。
 - 名单损坏时，插件保留原记录并阻止相应工具。无法确定归属时会阻止所有 MCP 业务工具。迁移旧授权会跳过涉及损坏记录的整组连接。无法确认全部引用时，断开其他连接会保留授权。请先备份存储，修复异常记录或从可信备份恢复后重启。
 - 直接批量导入 JSON 时，若不同条目生成相同的连接键，整批会在探测前被拒绝。例如 `Reports` 和 `reports` 会生成相同的键。请给它们设置规范化后仍不同的 `serverName`，再重新导入。
@@ -58,7 +59,8 @@ After a governance change or rollback on one Host, reload the other instances sh
 
 When connections share an OAuth grant, the connector defers the decision to revoke it until pending attachments finish. If revocation has already started, wait for it to finish, then reconnect and sign in again if asked.
 
-- If a save reports a lock cleanup warning, the saved permissions still apply. If later saves remain blocked by a lock, stop all Hosts sharing the file and confirm no writer remains before clearing `mcp_connector.json.session-write.lock`.
+- When local Hosts share a JSON file, the next write can recover a lock after confirming that its owner process has exited. A long-running write keeps its lock. Older empty lock files and locks with an unknown owner stay in place.
+- If a save reports a lock cleanup warning, the saved permissions still apply. If later saves remain blocked, stop all Hosts sharing the file. Confirm no writer remains and back up the storage before clearing only `mcp_connector.json.session-write.lock` in the same folder. This is a directory in the current version and a file in older versions.
 - If a session access change is incomplete, wait for the operation to finish and reload. If the warning persists after restarting all Hosts, a rollback may be incomplete. Stop all affected Hosts again, back up the current file, restore a trusted full storage backup and verify permissions. Manually clearing `session_changes` could expose a partially written configuration.
 
 ## 在对话中激活

@@ -244,6 +244,140 @@ contract('a registration change during discovery discards the old result and ref
 contract('consecutive registration changes during a refresh discard the intermediate definition',
   t => checkRegistrationChange(t, true));
 
+for (const phase of ['background cache write', 'manual cache write', 'sibling response']) {
+  contract('a registration change during a ' + phase + ' keeps targeted discovery due', async t => {
+    const f = await productionHarness(t);
+    await f.enable();
+    const { sessionId } = ok(await f.rpc('create'));
+    await f.prompt(sessionId);
+    await search(f, sessionId, 4);
+    const [first, second] = f.h.records;
+    const source = f.h.sources.find(item => item.connectionKey === first.key);
+    const { definition } = f.h.rows.find(row => row.connectionKey === first.key);
+    const explorer = async () => (await f.legacy('toolExplorer', { connectionKey: first.key })).detail;
+    await f.waitFor(async () => (await explorer()).connections.every(row => row.retryReason === 'success'));
+
+    const batch = phase === 'sibling response';
+    const catalog = f.tables.get('tool_catalog');
+    const put = catalog.put.bind(catalog);
+    const fetch = globalThis.fetch;
+    const lists = [];
+    let replaced = false;
+    const replace = () => {
+      replaced = true;
+      definition.description = 'Replacement fixture';
+      f.h.replaceRegistration(source);
+    };
+    definition.description = 'Superseded fixture';
+    t.mock.method(catalog, 'put', async (key, value) => {
+      // The old response has already reached the connector. Interrupt
+      // persistence before the table exposes it to the next reader.
+      if (key === first.key && !batch && !replaced) replace();
+      await put(key, value);
+    });
+    try {
+      globalThis.fetch = async (url, init) => {
+        const response = await fetch(url, init);
+        if (JSON.parse(init.body ?? '{}').method === 'tools/list') {
+          const record = f.h.records.find(row => row.url === String(url.url ?? url));
+          lists.push(record.key);
+          if (batch && record === second && !replaced) {
+            assert.equal((await catalog.get(first.key)).tools[0].description, 'Superseded fixture');
+            replace();
+          }
+        }
+        return response;
+      };
+      if (phase === 'background cache write') f.h.replaceRegistration(source);
+      else await f.legacy('toolsList', { connectorId: first.connectorId, connectionKey: batch ? undefined : first.key });
+
+      const view = await f.waitFor(async () => {
+        if (!replaced) return;
+        const latest = await explorer();
+        if (latest.selectedConnections[0].retryReason === 'success') return latest;
+      });
+      const expected = batch ? f.h.records.map(row => row.key) : [first.key];
+      assert.deepEqual(lists.sort(), [...expected, first.key].sort(), 'only the changed member should be rediscovered');
+      assert.equal(view.items[0].description, 'Replacement fixture');
+      assert.equal((await catalog.get(first.key)).tools[0].description, 'Replacement fixture');
+      const item = (await search(f, sessionId, 4)).items.find(row => row.publicName === source.publicName);
+      const inspected = ok(await f.rpc('inspect', { sessionId, sourceId: item.sourceId }));
+      assert.equal(inspected.definition.description, 'Replacement fixture');
+    } finally { globalThis.fetch = fetch; }
+  });
+}
+
+for (const [status, reason] of [[401, 'auth'], [429, 'rate-limit'], [503, 'retry']]) {
+  contract('a superseded batch cannot overwrite a replacement registration HTTP ' + status, async t => {
+    const f = await productionHarness(t);
+    await f.enable();
+    const [first, second] = f.h.records;
+    const source = f.h.sources.find(row => row.connectionKey === first.key);
+    const inspect = async () => (await f.legacy('toolExplorer', { connectionKey: first.key })).detail.selectedConnections[0];
+    await f.waitFor(async () => (await inspect()).retryReason === 'success');
+    const fetch = globalThis.fetch;
+    let release, waiting = false, replaced = false;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        const endpoint = String(url.url ?? url);
+        if (endpoint === second.url) { waiting = true; await gate; }
+        if (replaced && endpoint === first.url) {
+          return new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} });
+        }
+      }
+      return fetch(url, init);
+    });
+    const batch = f.legacy('toolsList', { connectorId: first.connectorId });
+    let expected;
+    try {
+      await f.waitFor(() => waiting);
+      replaced = true;
+      f.h.replaceRegistration(source);
+      expected = await f.waitFor(async () => {
+        const row = await inspect();
+        if (row.retryReason === reason) return row;
+      });
+    } finally { release(); }
+    const { servers } = (await batch).detail;
+    const after = await inspect();
+    assert.equal(after.retryReason, reason);
+    assert.equal(after.nextDiscoveryAt, expected.nextDiscoveryAt);
+    assert.equal(after.checkedAt, expected.checkedAt);
+    assert.equal(after.toolCount, 0, 'old registration must not be offered as the new tool cache');
+    assert.equal(await f.tables.get('tool_catalog').get(first.key), undefined);
+    assert.ok(servers.find(row => row.serverName === second.serverName).ok);
+    assert.equal(servers.find(row => row.serverName === first.serverName).ok, false);
+  });
+}
+
+contract('a late 429 after registration replacement still limits the same endpoint', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const source = f.h.sources[0];
+  const { connectionKey } = source;
+  const endpoint = f.h.records.find(row => row.key === connectionKey).url;
+  const plan = async () => (await f.legacy('toolExplorer', { connectionKey })).detail.selectedConnections[0];
+  await f.waitFor(async () => (await plan()).retryReason === 'success');
+  const fetch = globalThis.fetch;
+  let lists = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url.url ?? url) === endpoint && JSON.parse(init.body ?? '{}').method === 'tools/list' && ++lists === 1) {
+      f.h.replaceRegistration(source);
+      return new Response(null, { status: 429, headers: { 'retry-after': '600' } });
+    }
+    return fetch(url, init);
+  });
+  const result = await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey });
+  const held = await plan();
+  assert.equal(held.retryReason, 'rate-limit');
+  assert.ok(held.nextDiscoveryAt > Date.now() + 590_000);
+  assert.equal(result.detail.servers[0].errorKind, 'rate-limit');
+  assert.equal(held.toolCount, 0);
+  await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey });
+  assert.equal(lists, 1);
+});
+
 contract('replacing a registration during reconnect preserves the discovery rate limit', async t => {
   const f = await productionHarness(t);
   await f.enable();

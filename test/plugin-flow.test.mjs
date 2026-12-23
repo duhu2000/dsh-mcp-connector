@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createMockQccServer } from './mock-oauth-server.mjs';
 import { DEFAULT_CATALOG_URL, DEFAULT_CATALOG_FALLBACK_URLS, JSON_CONNECTOR_ID } from '../lib/constants.js';
 import { REDIRECT_ERROR_CODES } from '../lib/credentialed-fetch.js';
@@ -306,6 +306,13 @@ test('#218 tool discovery failures retain handshake health and separate diagnost
       assert.equal(cached.detail.discoveryDiagnostic.code, failure);
       assert.equal(cached.detail.discoveryDiagnostic.action, listed.detail.discoveryDiagnostic.action);
       assert.equal(requests, checkpoint, 'cached refresh must not perform network requests');
+      if (failure === 'rate-limit') {
+        // The next independent failure must run after the server's retry window.
+        const now = Date.now;
+        const delay = connection.nextDiscoveryAt - now();
+        assert.ok(delay > 590_000);
+        t.mock.method(Date, 'now', () => now() + delay);
+      }
     }
     rejectHandshake = true;
     const denied = await execute('tools_list', target);
@@ -384,6 +391,8 @@ for (const elapsed of [0, 100]) test(`#218 late discovery completion cannot over
     const connection = (await host.webCall('toolExplorer', { connectionKey: target.connectionKey })).detail.selectedConnections[0];
     assert.equal(connection.status, 'success');
     assert.equal(connection.diagnostic.state, 'reauth');
+    assert.equal(connection.retryReason, 'auth', 'late discovery must not change the handshake retry plan');
+    assert.equal(connection.nextDiscoveryAt, null);
   } finally { release?.(); for (const dispose of host.disposers) await dispose(); }
 });
 
@@ -598,6 +607,62 @@ test('精简工具配置保持旧默认；开启后仅两个入口且图形 API 
   }
   assert.equal(tools.defs.size, 0);
 });
+
+// Run the actual manual form handler through the Web route, including JSON
+// serialization. Older panels may still send an empty string directly.
+async function submitManualPanel(call, params) {
+  const html = await readFile(new URL('../ui/index.html', import.meta.url), 'utf8');
+  const method = html.match(/^    async submitConfig\([^]*?^    },/m)[0];
+  const fields = {
+    '#cfg-name': params.name, '#cfg-sname': params.serverName, '#cfg-transport': params.transport,
+    '#cfg-command': params.command, '#cfg-url': params.url, '#cfg-auth': params.authMode,
+  };
+  return new Function('call', '$', `
+    const t = x => x, selectedScopeParams = () => ({}), noop = () => {};
+    const setModalBusy = noop, showModalError = noop, showToast = noop, closeModal = noop,
+      markCommunityCtaEligible = noop, refresh = noop;
+    return ({ ${method} }).submitConfig();
+  `)(call, id => ({ value: fields[id] ?? '' }));
+}
+
+for (const transport of ['streamable-http', 'stdio']) {
+  for (const [scenario, serverName, expected] of [
+    ['empty', '', 'reports'], ['whitespace', '  \t ', 'reports'],
+    ['explicit', ' Manual ', 'manual'], ['32 characters', 'x'.repeat(32), 'x'.repeat(32)],
+    ['too long', 'x'.repeat(33), null], ['API omitted', undefined, 'reports'],
+    ['API empty', '', 'reports'], ['API whitespace', '  \t ', 'reports'], ['API invalid type', false, null],
+  ]) {
+    test('manual serverName via ' + transport + ': ' + scenario, async t => {
+      mockDiscoveryFetch(t, () => {});
+      const host = oauthSessionHost(t);
+      setOAuthOwner(host);
+      const { apply } = await import('../lib/index.js');
+      await apply(host.ctx, baseConfig({ __grantJournalDir: null }));
+      const params = { name: 'Reports', serverName, transport, authMode: 'none',
+        ...(transport === 'stdio' ? { command: 'node' } : { url: 'https://reports.example.test/mcp' }) };
+      let result;
+      if (scenario.startsWith('API')) result = await host.webCall('configure', params);
+      else await submitManualPanel(async (method, input) => {
+        assert.equal(method, 'configure');
+        assert.equal(input.serverName, serverName.trim() || undefined);
+        result = await host.webCall(method, input);
+        return result;
+      }, params);
+      const rows = host.tables.get('connections');
+      if (expected === null) {
+        assert.equal(result.ok, false);
+        assert.match(result.message, /serverName.*32/);
+        assert.equal(host.loader.entries.size, 0);
+        assert.equal([...rows.entries()].length, 0);
+        return;
+      }
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.detail.serverName, expected);
+      assert.equal((await rows.get('custom-' + expected)).serverName, expected);
+      assert.equal(host.loader.resolve('mcp-custom-' + expected).options.config.serverName, expected);
+    });
+  }
+}
 
 test('市场 stdio 本地覆盖：重连、快照恢复、停用保持及失败回滚（#146）', async () => {
   let failUpdate = false;
@@ -1879,6 +1944,7 @@ test('HTTP OAuth 用 oauthResource 解耦查询参数：authorizedResources 保�
 
     const persisted = await tables.get('connections').get('exa-like-search');
     assert.equal(persisted.url, queryUrl);
+    assert.equal(persisted.oauthResource, canonical);
   } finally {
     await oauth.close();
   }
@@ -1952,6 +2018,8 @@ test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在�
 
     const persistedLocal = await tables.get('connections').get('document-oauth-document-local');
     const persistedRemote = await tables.get('connections').get('document-oauth-document');
+    assert.equal(persistedLocal.oauthResource, connector.servers[0].url);
+    assert.equal(persistedRemote.oauthResource, connector.servers[0].url);
     assert.equal(persistedLocal.env.DOCUMENT_AUTHORIZATION, undefined);
     assert.equal(persistedLocal.oauthTokenEnv, 'DOCUMENT_AUTHORIZATION');
     assert.deepEqual(persistedLocal.auth, { mode: 'oauth', grantKey: result.detail.grantKey });
@@ -2194,8 +2262,25 @@ function oauthSessionHost(t, options = {}) {
   return host;
 }
 
-async function freshPanelOAuth(t, { sameClient = false, loaderHooks, journalDir = null } = {}) {
-  const oauth = await createMockQccServer({ tokenResources: sameClient ? ['company'] : ['company', 'ipr', 'risk'] });
+function setOAuthOwner({ legacyConnection }) {
+  const browser = { id: 'browser', principal: { kind: 'owner' } };
+  legacyConnection.browserPeer = browser;
+  legacyConnection.admit = () => ({ peer: browser });
+}
+
+async function mountedOAuthStatus(loader, id) {
+  const entry = loader.entries.get('mcp-' + id + '-main');
+  if (!entry || entry.disabled) return null;
+  const { url, headers } = entry.options.config;
+  const response = await fetch(url, {
+    method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+  });
+  await response.text();
+  return response.status;
+}
+
+async function freshPanelOAuth(t, { sameClient = false, loaderHooks, journalDir = null, tokenResources, seedPrivate = true, startupTimeoutMs } = {}) {
+  const oauth = await createMockQccServer({ tokenResources: tokenResources ?? (sameClient ? ['company'] : ['company', 'ipr', 'risk']) });
   t.after(() => oauth.close());
   const host = oauthSessionHost(t, { loaderHooks });
   const { ctx, tables } = host;
@@ -2212,15 +2297,17 @@ async function freshPanelOAuth(t, { sameClient = false, loaderHooks, journalDir 
   const locked = { key: 'risk-main', connectorId: 'risk', name: 'private', kind: 'oauth',
     ...connectors[2].servers[0], auth: { mode: 'oauth', grantKey }, enabled: false, createdAt: now, updatedAt: now,
     injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
-  await tables.get('connections').put(locked.key, structuredClone(locked));
   const grant = {
     key: grantKey, issuer: auth.issuer, clientId, scope: auth.scope, account: 'default',
     accessToken: 'fixture', accessTokenExpiresAt: now + 3_600_000, refreshToken: 'fixture',
     authorizedResources: [locked.url], connectorIds: ['risk'], updatedAt: now,
   };
-  await tables.get('grants').put(grantKey, structuredClone(grant));
+  if (seedPrivate) {
+    await tables.get('connections').put(locked.key, structuredClone(locked));
+    await tables.get('grants').put(grantKey, structuredClone(grant));
+  }
   const { apply } = await import('../lib/index.js');
-  const config = baseConfig({ connectors, __grantJournalDir: journalDir });
+  const config = baseConfig({ connectors, __grantJournalDir: journalDir, startupTimeoutMs });
   await apply(ctx, config);
   const checkPrivate = async () => {
     assert.deepEqual(await tables.get('connections').get(locked.key), locked);
@@ -2716,6 +2803,62 @@ test('升级启动时把历史同 issuer 多 Grant 归并为最新共享授权',
   assert.ok(logs.some((line) => line.includes('historical OAuth grant')));
 });
 
+for (const scenario of ['memory', 'failed cleanup', 'DSH JSON']) {
+  const real = scenario === 'DSH JSON';
+  test('startup OAuth consolidation isolates the previous grant catalog: ' + scenario, { skip: real && !storageAnchor }, async t => {
+    const { apply } = await import('../lib/index.js');
+    const { createToolCatalogRecord } = await import('../lib/tool-catalog-cache.js');
+    const { tables, connectors, newKey } = await historicalSharedGrants();
+    const { openDomain } = real ? await realStorageFixture(t) : {};
+    const seed = real ? await openDomain() : { tables };
+    if (real) {
+      for (const name of ['connections', 'grants']) {
+        for (const [id, row] of tables.get(name).entries()) await seed.tables.get(name).put(id, row);
+      }
+    }
+    const key = 'upgrade-company-company', peer = 'upgrade-risk-risk';
+    for (const [id, name] of [[key, 'old_only'], [peer, 'peer_only']]) {
+      const row = await seed.tables.get('connections').get(id);
+      await seed.tables.get('tool_catalog').put(id, createToolCatalogRecord(row, [{ name, description: name }]));
+    }
+    if (real) await seed.close();
+    const failDelete = scenario === 'failed cleanup';
+    if (failDelete) t.mock.method(tables.get('tool_catalog'), 'delete', async () => {
+      throw new Error('synthetic cache cleanup failure');
+    }, { times: 1 });
+    let authorized = false;
+    mockDiscoveryFetch(t, request => {
+      if (request.method === 'tools/list' && !authorized) return new Response(null, { status: 401 });
+    });
+    for (let i = 0; i < 2; i++) {
+      const shared = real ? await openDomain() : seed;
+      const rows = shared.tables.get('connections'), catalog = shared.tables.get('tool_catalog');
+      const host = oauthSessionHost(t, { shared });
+      if (real) host.ctx.storageDomain.open = async () => shared;
+      await apply(host.ctx, baseConfig({ connectors }));
+      assert.equal((await rows.get(key)).auth.grantKey, newKey);
+      const read = async (connectionKey, cachedOnly) => {
+        const { connectorId } = await rows.get(connectionKey);
+        return (await host.webCall('toolsList', { connectorId, connectionKey, cachedOnly })).detail.servers[0];
+      };
+      assert.deepEqual((await read(key, true)).tools, []);
+      const failed = await read(key, false);
+      assert.equal(failed.errorKind, 'auth');
+      assert.ok(!failed.cached);
+      assert.deepEqual(failed.tools, []);
+      assert.equal((await read(key, true)).cached, false);
+      assert.equal((await read(peer, true)).tools[0].name, 'peer_only');
+      assert.equal(Boolean(await catalog.get(key)), failDelete && i === 0);
+      if (i === 1) {
+        authorized = true;
+        assert.equal((await read(key, false)).tools[0].name, 'probe_echo');
+        assert.equal((await read(key, true)).tools[0].name, 'probe_echo');
+      }
+      await host.dispose();
+    }
+  });
+}
+
 test('shared OAuth rotation narrowing a startup candidate preserves both original grants', async t => {
   const { ctx, tools, tables, connectors, newKey, oldKey, resources } = await historicalSharedGrants();
   const { apply } = await import('../lib/index.js');
@@ -2733,6 +2876,176 @@ test('shared OAuth rotation narrowing a startup candidate preserves both origina
   assert.deepEqual(status.detail.items.map(item => item.grant.grantKey).sort(), [oldKey, newKey].sort());
   assert.ok(await grants.get(oldKey));
   assert.deepEqual((await grants.get(newKey)).connectorIds, ['upgrade-risk']);
+});
+
+// Only the stdio service was installed. Its HTTP sibling supplies the
+// canonical OAuth resource in the catalog, but has no connection row.
+async function historicalStdio(t) {
+  mockDiscoveryFetch(t, () => {});
+  const seed = await historicalSharedGrants();
+  const { tables, connectors, oldKey, newKey, resources } = seed;
+  const grants = tables.get('grants'), rows = tables.get('connections');
+  const key = 'upgrade-company-company';
+  const old = { ...await grants.get(oldKey), authorizedResources: [resources[0]] };
+  const next = await grants.get(newKey);
+  await grants.put(oldKey, old);
+  const http = connectors[0].servers[0];
+  const local = { serverKey: http.serverKey, serverName: http.serverName, transport: 'stdio',
+    command: 'node', args: ['local-only.js'], oauthTokenEnv: 'COMPANY_AUTH' };
+  Object.assign(http, { serverKey: 'remote', serverName: 'remote-company' });
+  const server = { ...local, oauthResource: resources[0] };
+  connectors[0].servers.push(server);
+  const row = { ...await rows.get(key), ...local, url: undefined, sourceTrust: 'local' };
+  await rows.put(key, row);
+  return { ...seed, key, grants, rows, old, next, row, server };
+}
+
+for (const scenario of ['partial', 'full', 'narrowed under lock', 'changed command', 'missing server',
+  'different account', 'different issuer', 'stale confirmation', 'ambiguous legacy', 'saved resource', 'disabled', 'allowlisted']) {
+  test('session allowlist startup OAuth consolidation checks stdio resources: ' + scenario, async t => {
+    const { apply, stdioLaunchFingerprint } = await import('../lib/index.js');
+    const { tables, key, grants, rows, old, next, row, server, resources, connectors } = await historicalStdio(t);
+    let narrowed = false;
+    const partial = { ...next, authorizedResources: [resources[1]] };
+    if (scenario === 'partial') await grants.put(next.key, partial);
+    if (scenario === 'narrowed under lock') {
+      const get = grants.get.bind(grants);
+      t.mock.method(grants, 'get', async id => {
+        narrowed = id === next.key;
+        await grants.put(next.key, partial);
+        return get(id);
+      }, { times: 1 });
+    }
+    if (scenario === 'changed command') server.args = ['different.js'];
+    if (scenario === 'missing server') connectors[0].servers.pop();
+    if (scenario === 'different account') await grants.put(next.key, { ...next, account: 'other' });
+    if (scenario === 'different issuer') await grants.put(old.key, { ...old, issuer: 'https://old.example.com' });
+    if (scenario === 'ambiguous legacy' || scenario === 'saved resource') {
+      // A broad grant alone cannot tell us which resource the command used
+      // before the catalog changed. A saved resource removes the ambiguity.
+      await grants.put(old.key, { ...old, authorizedResources: resources });
+      if (scenario === 'ambiguous legacy') {
+        connectors[0].servers[0].url = server.oauthResource = resources[1];
+        await grants.put(next.key, partial);
+      } else await rows.put(key, { ...row, oauthResource: resources[0] });
+    }
+    if (scenario === 'stale confirmation' || scenario === 'full') await rows.put(key, {
+      ...row, sourceTrust: 'remote', stdioLaunchConfirmed: true,
+      stdioLaunchFingerprint: scenario === 'full' ? stdioLaunchFingerprint(server) : 'stale',
+    });
+    if (scenario === 'disabled') await rows.put(key, { ...row, enabled: false });
+    if (scenario === 'allowlisted') await rows.put(key, {
+      ...row, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['private-a'] },
+    });
+    const host = oauthSessionHost(t, { shared: { tables } });
+    await apply(host.ctx, baseConfig({ connectors }));
+    const merged = scenario === 'full' || scenario === 'saved resource';
+    assert.equal(narrowed, scenario === 'narrowed under lock');
+    assert.equal((await rows.get(key)).auth.grantKey, merged ? next.key : old.key);
+    if (merged) assert.equal((await rows.get(key)).oauthResource, resources[0]);
+    assert.equal(Boolean(await grants.get(old.key)), !merged);
+    assert.deepEqual((await grants.get(next.key)).connectorIds.sort(), merged ? ['upgrade-company', 'upgrade-risk'] : ['upgrade-risk']);
+    const entry = host.loader.entries.get('mcp-' + key);
+    if (['disabled', 'stale confirmation', 'missing server'].includes(scenario)) assert.equal(entry, undefined);
+    else assert.ok(entry?.options.config.env.COMPANY_AUTH === 'Bearer ' + (merged ? next : old).accessToken);
+  });
+}
+
+for (const scenario of ['canonical', 'query only', 'changed endpoint', 'changed resource', 'saved resource differs', 'ambiguous legacy']) {
+  test('startup OAuth consolidation checks HTTP resources: ' + scenario, async t => {
+    mockDiscoveryFetch(t, () => {});
+    const { tables, connectors, resources, oldKey, newKey } = await historicalSharedGrants();
+    const { apply } = await import('../lib/index.js');
+    const rows = tables.get('connections'), grants = tables.get('grants');
+    const key = 'upgrade-company-company';
+    const url = resources[0] + '?tools=search';
+    const old = await grants.get(oldKey), next = await grants.get(newKey);
+    const broad = scenario === 'saved resource differs' || scenario === 'ambiguous legacy';
+    const changed = scenario === 'changed resource' || broad;
+    Object.assign(connectors[0].servers[0], {
+      url: scenario === 'changed endpoint' ? resources[0] + '?tools=other' : url,
+      oauthResource: changed ? resources[1] : resources[0],
+    });
+    await rows.put(key, { ...await rows.get(key), url,
+      ...(scenario === 'saved resource differs' && { oauthResource: resources[0] }) });
+    if (!broad) await grants.put(oldKey, { ...old, authorizedResources: [resources[0]] });
+    if (scenario !== 'canonical') await grants.put(newKey, { ...next, authorizedResources: [url, resources[1]] });
+    const host = oauthSessionHost(t, { shared: { tables } });
+    await apply(host.ctx, baseConfig({ connectors }));
+    const merged = scenario === 'canonical';
+    assert.equal((await rows.get(key)).auth.grantKey, merged ? newKey : oldKey);
+    if (merged) assert.equal((await rows.get(key)).oauthResource, resources[0]);
+    assert.equal(Boolean(await grants.get(oldKey)), !merged);
+    const entry = host.loader.entries.get('mcp-' + key);
+    if (changed && scenario !== 'ambiguous legacy') assert.equal(entry, undefined);
+    if (merged || scenario === 'query only' || scenario === 'ambiguous legacy') {
+      assert.equal(entry.options.config.url, url);
+      assert.ok(entry.options.config.headers.Authorization === 'Bearer ' + (merged ? next : old).accessToken);
+    }
+  });
+}
+
+for (const phase of ['selection', 'locked read', 'saved mapping', 'full legacy coverage']) {
+  test('startup OAuth consolidation guards a removed HTTP resource mapping at ' + phase, async t => {
+    mockDiscoveryFetch(t, () => {});
+    const { tables, connectors, resources, oldKey, newKey } = await historicalSharedGrants();
+    const { apply } = await import('../lib/index.js');
+    const rows = tables.get('connections'), grants = tables.get('grants');
+    const key = 'upgrade-company-company';
+    // The catalog now defaults to the transport URL. Without a persisted
+    // mapping we cannot exclude the original, distinct resource.
+    const url = resources[0] + '?tools=search';
+    connectors[0].servers[0].url = url;
+    const known = phase === 'saved mapping';
+    await rows.put(key, { ...await rows.get(key), url, ...(known && { oauthResource: url }) });
+    await grants.put(oldKey, { ...await grants.get(oldKey), authorizedResources: [resources[0], url] });
+    const next = await grants.get(newKey);
+    const direct = { ...next, authorizedResources: [url, resources[1]] };
+    let narrowed = false;
+    const full = phase === 'full legacy coverage';
+    await grants.put(newKey, full || phase === 'locked read' ? { ...next, authorizedResources: [...resources, url] } : direct);
+    if (phase === 'locked read') {
+      const get = grants.get.bind(grants);
+      t.mock.method(grants, 'get', async id => {
+        narrowed = id === newKey;
+        await grants.put(newKey, direct);
+        return get(id);
+      }, { times: 1 });
+    }
+    const host = oauthSessionHost(t, { shared: { tables } });
+    await apply(host.ctx, baseConfig({ connectors }));
+    assert.equal(narrowed, phase === 'locked read');
+    const merged = known || full;
+    assert.equal((await rows.get(key)).auth.grantKey, merged ? newKey : oldKey);
+    // Full coverage allows a rebind but cannot prove the old mapping on the next restart.
+    assert.equal((await rows.get(key)).oauthResource, known ? url : undefined);
+    assert.equal(Boolean(await grants.get(oldKey)), !merged);
+    assert.deepEqual((await grants.get(newKey)).connectorIds.sort(), merged ? ['upgrade-company', 'upgrade-risk'] : ['upgrade-risk']);
+  });
+}
+
+test('session allowlist startup OAuth consolidation preserves the stdio grant across DSH JSON restarts', {
+  skip: !storageAnchor, timeout: 15000,
+}, async t => {
+  const { apply } = await import('../lib/index.js');
+  const { tables, key, old, next, resources, connectors, grants } = await historicalStdio(t);
+  await grants.put(next.key, { ...next, authorizedResources: [resources[1]] });
+  const { openDomain } = await realStorageFixture(t);
+  const writer = await openDomain();
+  for (const name of ['connections', 'grants']) {
+    for (const [id, row] of tables.get(name).entries()) await writer.tables.get(name).put(id, row);
+  }
+  await writer.close();
+  for (let i = 0; i < 2; i++) {
+    const shared = await openDomain();
+    const host = oauthSessionHost(t, { shared });
+    host.ctx.storageDomain.open = async () => shared;
+    await apply(host.ctx, baseConfig({ connectors }));
+    assert.equal((await shared.tables.get('connections').get(key)).auth.grantKey, old.key);
+    assert.ok(await shared.tables.get('grants').get(old.key));
+    assert.ok(host.loader.resolve('mcp-' + key).options.config.env.COMPANY_AUTH === 'Bearer ' + old.accessToken);
+    await host.dispose();
+  }
 });
 
 test('历史最新 Grant 已失效时先验证并选择仍可刷新的共享授权', { timeout: 10000 }, async () => {
@@ -2783,11 +3096,11 @@ test('历史最新 Grant 已失效时先验证并选择仍可刷新的共享授�
   }
 });
 
-async function rotatingSharedGrant(t) {
+async function rotatingSharedGrant(t, options = {}) {
   const { GrantJournal } = await import('../lib/grant-journal.js');
   const journalDir = await mkdtemp(join(tmpdir(), 'mcp-shared-rotation-'));
   t.after(() => rm(journalDir, { recursive: true, force: true }));
-  const host = await freshPanelOAuth(t, { journalDir });
+  const host = await freshPanelOAuth(t, { ...options, journalDir });
   // Capture this grant's scheduled refresh without relying on a wall-clock race.
   host.oauth.state.expiresIn = 900;
   const schedule = globalThis.setTimeout;
@@ -2804,7 +3117,290 @@ async function rotatingSharedGrant(t) {
   host.oauth.state.expiresIn = 3600;
   const key = result.detail.grantKey;
   const journal = new GrantJournal({ rootDir: journalDir });
-  return { ...host, key, journal, refresh, original: await journal.get(key) };
+  return { ...host, key, journal, refresh, get scheduledRefresh() { return refresh; }, original: await journal.get(key) };
+}
+
+for (const outcome of ['read failure', 'narrowed resources', 'old grant rotation', 'success']) {
+  test('shared OAuth rebind protects rollback credentials through final reconciliation: ' + outcome,
+    { timeout: 15000 }, async t => {
+      const { GrantStore } = await import('../lib/stores.js');
+      const tokenResources = ['company', 'ipr'];
+      const host = await rotatingSharedGrant(t, { tokenResources, seedPrivate: false });
+      setOAuthOwner(host);
+      const { webCall, loader, logs, tables, key, original, journal, oauth } = host;
+      const rows = tables.get('connections');
+      const peer = await webCall('connect', { connectorId: 'ipr' });
+      assert.equal(peer.detail.grantKey, key);
+      assert.ok((await webCall('setEnabled', { key: 'ipr-main', enabled: false })).ok);
+      assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
+
+      // Only a newly covered card forces fresh authorization. The active
+      // company card moves too, while the disabled peer stays on the old grant.
+      tokenResources.push('risk');
+      const lock = GrantStore.prototype.withRefreshLock;
+      let replacement, detached, protectedDuringCommit, rollbackGrant = original;
+      t.mock.method(GrantStore.prototype, 'withRefreshLock', async function (id, action, options) {
+        if (!replacement && id !== key && (await rows.get('company-main'))?.auth.grantKey === id) {
+          replacement = id;
+          if (outcome === 'old grant rotation') rollbackGrant = await rotateInJournal(host, key);
+          detached = await webCall('disconnect', { key: 'ipr-main' });
+          protectedDuringCommit = Boolean(await journal.get(key)) && !oauth.state.revokedRefresh.has(original.refreshToken);
+          if (outcome === 'read failure' || outcome === 'old grant rotation') throw new Error('synthetic final grant read failure');
+          if (outcome === 'narrowed resources') await journal.withLock(id, async () => {
+            const latest = await journal.get(id);
+            await journal.put({ ...latest, updatedAt: Date.now(),
+              authorizedResources: latest.authorizedResources.filter(url => !url.includes('/company/')) });
+          });
+        }
+        return lock.call(this, id, action, options);
+      });
+      const attaching = webCall('connect', { connectorId: 'risk' });
+      await autoApproveAt(logs, 1);
+      const result = await attaching;
+      assert.equal(detached?.ok, true, detached?.message);
+      assert.equal(await rows.get('ipr-main'), undefined);
+      assert.equal(result.ok, outcome === 'success', result.message);
+      assert.equal((await rows.get('company-main')).auth.grantKey, result.ok ? replacement : key);
+      assert.equal(await mountedOAuthStatus(loader, 'company'), 200, 'published client must have a live credential');
+      assert.equal(protectedDuringCommit, true);
+      assert.equal(detached.detail.remoteRevocation, 'not-attempted');
+      assert.equal(oauth.state.revokedRefresh.has(original.refreshToken), result.ok);
+      assert.equal(Boolean(await tables.get('grants').get(key)), !result.ok);
+      assert.equal(Boolean(await journal.get(key)), !result.ok);
+      assert.equal(Boolean(await journal.get(replacement)), result.ok);
+      if (!result.ok) {
+        assert.equal(await rows.get('risk-main'), undefined);
+        assert.ok((await webCall('disconnect', { key: 'company-main' })).ok);
+        assert.equal(oauth.state.revokedRefresh.has(rollbackGrant.refreshToken), true);
+      }
+    });
+}
+
+async function rotateInJournal({ journal, oauth }, key, exclude) {
+  const { refreshAccessToken } = await import('../lib/oauth.js');
+  return journal.withLock(key, async () => {
+    const row = await journal.get(key);
+    const token = await refreshAccessToken(oauth.base + '/oauth/token', row);
+    return journal.put({ ...row, updatedAt: Date.now(), accessToken: token.accessToken, refreshToken: token.refreshToken,
+      authorizedResources: row.authorizedResources.filter(url => !exclude || !url.includes('/' + exclude + '/')) });
+  });
+}
+
+for (const phase of ['auth pause', 'late 401', 'lost resource']) {
+  test('discovery publication rechecks a rotated OAuth client after ' + phase, { timeout: 10000 }, async t => {
+    const host = await rotatingSharedGrant(t);
+    const { key, refresh, loader, webCall, oauth } = host;
+    const target = { connectorId: 'company', connectionKey: 'company-main' };
+    const plan = async () => (await webCall('toolExplorer', target)).detail.selectedConnections[0];
+    // Drain any startup probe that captured fetch before the test hook.
+    await webCall('toolsList', target);
+    const fetch = globalThis.fetch;
+    let release, lists = 0, prime = phase === 'late 401';
+    const gate = new Promise(resolve => { release = resolve; });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (String(url) !== oauth.base + '/mcp/company/stream') return fetch(url, init);
+      const request = JSON.parse(init.body ?? '{}');
+      if (request.method !== 'tools/list') return fetch(url, init);
+      if (prime) return new Response(null, { status: 401 });
+      if (++lists === 1) {
+        if (phase !== 'auth pause') await gate;
+        if (phase !== 'lost resource') return new Response(null, { status: 401 });
+      }
+      return Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] } });
+    });
+    // Reproduce a manual retry of an auth-paused endpoint. A previous
+    // success or finite retry deadline is intentionally not due on rotation.
+    if (prime) {
+      await webCall('toolsList', target);
+      assert.equal((await plan()).retryReason, 'auth');
+      prime = false;
+    }
+    const pending = webCall('toolsList', target);
+    try {
+      await waitFor(() => lists === 1);
+      if (phase === 'auth pause') {
+        assert.equal((await pending).ok, false);
+        assert.equal((await plan()).retryReason, 'auth');
+      }
+      const lost = phase === 'lost resource';
+      const next = await rotateInJournal(host, key, lost ? 'company' : undefined);
+      refresh();
+      await waitFor(() => {
+        const client = loader.resolve('mcp-company-main');
+        return lost ? client.disabled : client.options.config.headers.Authorization === 'Bearer ' + next.accessToken;
+      });
+    } finally { release(); }
+    const result = await pending;
+    assert.equal(result.ok, false);
+    if (phase === 'lost resource') {
+      assert.equal(result.detail.servers[0].errorKind, 'auth');
+      assert.equal((await plan()).toolCount, 0);
+    } else {
+      assert.notEqual((await plan()).retryReason, 'auth');
+      await waitFor(() => lists === 2);
+      assert.equal((await plan()).retryReason, 'success');
+    }
+  });
+}
+
+for (const change of ['scheduled rotation', 'journal rotation', 'resource loss', 'second rotation']) {
+  test('shared OAuth snapshot reconciles ' + change + ' during Host startup', { timeout: 15000 }, async t => {
+    const host = await rotatingSharedGrant(t);
+    setOAuthOwner(host);
+    const { key, original, webCall, refresh, journal, loader, tables, oauth } = host;
+    assert.equal((await webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+    const removed = await webCall('disconnect', { key: 'ipr-main' });
+    assert.equal(removed.ok, true, removed.message);
+    assert.equal(await mountedOAuthStatus(loader, 'ipr'), null);
+    const create = loader.create.bind(loader);
+    const update = loader.update.bind(loader);
+    let attempts = 0;
+    t.mock.method(loader, 'create', async input => {
+      if (input.id === 'mcp-ipr-main') {
+        attempts++;
+        if (change === 'scheduled rotation') {
+          refresh();
+          await waitFor(() => loader.resolve('mcp-company-main').options.config.headers.Authorization !== 'Bearer ' + original.accessToken);
+        } else await rotateInJournal(host, key, change === 'resource loss' ? 'ipr' : undefined);
+      }
+      return create(input);
+    });
+    t.mock.method(loader, 'update', async (id, patch) => {
+      if (id === 'mcp-ipr-main' && patch.config) {
+        attempts++;
+        if (change === 'second rotation') await rotateInJournal(host, key);
+      }
+      return update(id, patch);
+    });
+    const restored = await webCall('restoreSnapshot', { snapshotId: removed.detail.snapshotId });
+    const success = change === 'scheduled rotation' || change === 'journal rotation';
+    assert.equal(restored.ok, success, restored.message);
+    const row = await tables.get('connections').get('ipr-main');
+    assert.equal(row?.auth.grantKey, success ? key : undefined);
+    assert.equal(await mountedOAuthStatus(loader, 'ipr'), success ? 200 : null);
+    assert.equal(attempts, change === 'resource loss' ? 1 : 2);
+    assert.equal(await mountedOAuthStatus(loader, 'company'), 200, 'existing client must follow the latest rotation even after rollback');
+    assert.equal(oauth.state.refreshCount, change === 'second rotation' ? 2 : 1);
+    const current = await journal.get(key);
+    assert.ok(current.accessToken !== original.accessToken);
+    assert.ok((await tables.get('grants').get(key)).accessToken === current.accessToken);
+    assert.equal(loader.entries.has('mcp-ipr-main'), success);
+    await host.checkPrivate();
+  });
+}
+
+test('shared OAuth snapshot reconciles a timed-out re-mount without waiting for late cleanup', { timeout: 10000 }, async t => {
+  const host = await rotatingSharedGrant(t, { startupTimeoutMs: 1000 });
+  const { key, loader, webCall, tables, tools } = host;
+  assert.equal((await webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+  const removed = await webCall('disconnect', { key: 'ipr-main' });
+  const create = loader.create.bind(loader);
+  const update = loader.update.bind(loader);
+  const remove = loader.remove.bind(loader);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let cleaning = false;
+  t.mock.method(loader, 'create', async input => {
+    if (input.id === 'mcp-ipr-main') await rotateInJournal(host, key);
+    return create(input);
+  });
+  t.mock.method(loader, 'update', async (id, patch) => {
+    if (id === 'mcp-ipr-main' && patch.config) await gate;
+    return update(id, patch);
+  });
+  t.mock.method(loader, 'remove', async id => {
+    if (id === 'mcp-ipr-main') { cleaning = true; await gate; }
+    return remove(id);
+  });
+  const denied = () => [...tools.guards].some(guard => guard({ name: 'mcp__ipr-main__lookup', agent: { id: 'other' } }));
+  try {
+    await expectStartupTimeout(webCall('restoreSnapshot', { snapshotId: removed.detail.snapshotId }));
+    assert.ok(cleaning && denied());
+    assert.equal(await tables.get('connections').get('ipr-main'), undefined);
+  } finally { release(); }
+  await waitFor(() => !loader.entries.has('mcp-ipr-main') && !denied());
+  assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
+});
+
+for (const action of ['restore', 'rebind']) {
+  test('shared OAuth resource loss during ' + action + ' never passes the narrowed credential to an existing client',
+    { timeout: 15000 }, async t => {
+      const host = await rotatingSharedGrant(t);
+      setOAuthOwner(host);
+      const { key, loader, webCall, tables, dispose, apply, config } = host;
+      assert.equal((await webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+      const snapshot = await webCall('createSnapshot');
+      const update = loader.update.bind(loader);
+      let narrowed, received = false;
+      t.mock.method(loader, 'update', async (id, patch) => {
+        if (id === 'mcp-ipr-main' && patch.config) {
+          narrowed ??= await rotateInJournal(host, key, 'ipr');
+          received ||= patch.config.headers.Authorization === 'Bearer ' + narrowed.accessToken;
+        }
+        return update(id, patch);
+      });
+      const result = action === 'restore' ? await webCall('restoreSnapshot', { snapshotId: snapshot.detail.id })
+        : await webCall('connect', { connectorId: 'ipr' });
+      assert.ok(narrowed);
+      assert.equal(result.ok, false, result.message);
+      assert.equal(received, false, 'rollback supplied a credential that no longer covers the resource');
+      assert.equal((await tables.get('connections').get('ipr-main')).auth.grantKey, key);
+      assert.equal(await mountedOAuthStatus(loader, 'ipr'), null);
+      assert.equal((await webCall('reconnect', { key: 'ipr-main' })).ok, false);
+      const listed = await webCall('toolsList', { connectorId: 'ipr', connectionKey: 'ipr-main' });
+      assert.equal(listed.detail.servers[0].errorKind, 'auth');
+      assert.equal(received, false);
+      await dispose();
+      const reopened = oauthSessionHost(t, { shared: { tables } });
+      await apply(reopened.ctx, config);
+      assert.equal(await mountedOAuthStatus(reopened.loader, 'ipr'), null);
+      assert.equal(await mountedOAuthStatus(reopened.loader, 'company'), 200);
+    });
+}
+
+for (const rotateAgain of [false, true]) {
+  test('shared OAuth snapshot reconciles two grants ' + (rotateAgain ? 'and rejects a late rotation of the first' : 'independently'),
+    { timeout: 15000 }, async t => {
+      const tokenResources = ['company'];
+      const host = await rotatingSharedGrant(t, { tokenResources, seedPrivate: false });
+      const { key, logs, webCall, loader, journal, tables } = host;
+      setOAuthOwner(host);
+      tokenResources[0] = 'risk';
+      const pending = webCall('connect', { connectorId: 'risk' });
+      await autoApproveAt(logs, 1);
+      const second = await pending;
+      assert.ok(second.ok, second.message);
+      assert.notEqual(second.detail.grantKey, key);
+      tokenResources.push('company');
+      const grants = new Map([['company', key], ['risk', second.detail.grantKey]]);
+      const snapshot = await webCall('createSnapshot');
+      assert.equal(snapshot.detail.oauthConnectionCount, 2);
+      for (const id of grants.keys()) {
+        assert.ok((await webCall('setEnabled', { key: id + '-main', enabled: false })).ok);
+      }
+      // Rotate both after the first two configs have been built. A second
+      // change to the first grant during the last re-mount invalidates the batch.
+      const update = loader.update.bind(loader);
+      let launches = 0;
+      t.mock.method(loader, 'update', async (id, patch) => {
+        if (patch.config && !patch.disabled) {
+          launches++;
+          if (launches === 2) for (const grant of grants.values()) await rotateInJournal(host, grant);
+          if (launches === 4 && rotateAgain) await rotateInJournal(host, key);
+        }
+        return update(id, patch);
+      });
+      const result = await webCall('restoreSnapshot', { snapshotId: snapshot.detail.id });
+      assert.equal(result.ok, !rotateAgain, result.message);
+      for (const [id, grant] of grants) {
+        const row = await tables.get('connections').get(id + '-main');
+        assert.equal(row.auth.grantKey, grant);
+        assert.equal(row.enabled, !rotateAgain);
+        assert.equal(await mountedOAuthStatus(loader, id), rotateAgain ? null : 200);
+        assert.ok((await tables.get('grants').get(grant)).accessToken === (await journal.get(grant)).accessToken);
+      }
+      assert.equal(launches, 4);
+    });
 }
 
 for (const action of ['disconnect', 'restore removal', 'disable', 'failed disconnect']) {
@@ -3053,6 +3649,138 @@ test('session allowlist shared OAuth rotation protection prevents a stale DSH JS
   const result = await stale.webCall('connect', { connectorId: 'ipr' });
   assert.equal(result.ok, false);
   assert.ok(!await journal.get(key), 'failed stale attachment must not resurrect a retired journal');
+});
+
+for (const covered of [true, false]) {
+  test('session allowlist DSH JSON Host adopts a peer rotation ' + (covered ? 'for an existing client' : 'without granting an excluded resource'), {
+    skip: !storageAnchor, timeout: 15000,
+  }, async t => {
+    const seed = await rotatingSharedGrant(t);
+    const { key, journal, original, oauth, apply, config } = seed;
+    const company = await seed.tables.get('connections').get('company-main');
+    const disabled = await seed.tables.get('connections').get('risk-main');
+    await seed.dispose();
+    const { openDomain } = await realStorageFixture(t);
+    const initial = await openDomain();
+    const sessionIds = ['private-a', 'private-c'];
+    await initial.tables.get('connections').put(company.key, {
+      ...company, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds },
+    });
+    await initial.tables.get('connections').put(disabled.key, { ...disabled, auth: { mode: 'oauth', grantKey: key } });
+    await initial.tables.get('grants').put(key, original);
+    await initial.close();
+
+    const boot = async () => {
+      const shared = await openDomain();
+      const host = oauthSessionHost(t, { shared, workspaces: [
+        { id: 'one', sessionIds: ['private-a', 'private-b'] }, { id: 'two', sessionIds: ['private-c'] },
+      ] });
+      host.ctx.storageDomain.open = async () => shared;
+      setOAuthOwner(host);
+      await apply(host.ctx, config);
+      return host;
+    };
+    const writer = await boot();
+    const refreshWriter = seed.scheduledRefresh;
+    assert.notEqual(refreshWriter, seed.refresh);
+    const move = { key: company.key, mode: 'move', targetScope: 'project', targetWorkspaceId: 'one' };
+    const preview = await writer.webCall('previewConnectionScope', move);
+    assert.ok(preview.ok, preview.message);
+    const moved = await writer.webCall('applyConnectionScope', { ...move, expectedRevision: preview.detail.baseRevision });
+    assert.ok(moved.ok, moved.message);
+    const reader = await boot();
+    assert.notEqual(reader.tables, writer.tables);
+    assert.notEqual(seed.scheduledRefresh, refreshWriter);
+    assert.equal(await mountedOAuthStatus(writer.loader, 'company'), 200);
+    assert.equal(await mountedOAuthStatus(reader.loader, 'company'), 200);
+
+    refreshWriter();
+    await waitFor(() => {
+      const auth = writer.loader.entries.get('mcp-company-main')?.options.config.headers.Authorization;
+      return auth && auth !== 'Bearer ' + original.accessToken;
+    });
+    assert.equal(await mountedOAuthStatus(writer.loader, 'company'), 200);
+    const rotated = await journal.get(key);
+    if (!covered) {
+      await journal.withLock(key, () => journal.put({ ...rotated, updatedAt: Date.now(),
+        authorizedResources: rotated.authorizedResources.filter(url => url !== company.url) }));
+    }
+
+    // Connecting another card adopts the journal credential. Existing clients
+    // keep their bindings and must not need a second authorization or refresh.
+    const attached = await reader.webCall('connect', { connectorId: 'ipr' });
+    assert.ok(attached.ok, attached.message);
+    assert.equal(attached.detail.grantKey, key);
+    assert.equal(oauth.state.refreshAttempts, 1);
+    assert.ok((await reader.tables.get('grants').get(key)).accessToken === rotated.accessToken);
+    assert.equal(await mountedOAuthStatus(reader.loader, 'ipr'), 200);
+    assert.equal(reader.loader.entries.has('mcp-risk-main'), false);
+    assert.equal((await reader.tables.get('connections').get(disabled.key)).enabled, false);
+    const row = await reader.tables.get('connections').get(company.key);
+    assert.equal(row.auth.grantKey, key);
+    assert.deepEqual(row.sessionAllowlist.sessionIds, sessionIds);
+    if (covered) {
+      assert.equal(await mountedOAuthStatus(reader.loader, 'company'), 200);
+      const denied = id => [...reader.tools.guards].some(guard =>
+        guard({ name: 'mcp__company-main__lookup', agent: { id, session: { id } } }));
+      assert.equal(denied('private-a'), false);
+      assert.ok(denied('private-b'), 'not in the session allowlist');
+      assert.ok(denied('private-c'), 'not in the bound project');
+    } else {
+      assert.notEqual(await mountedOAuthStatus(reader.loader, 'company'), 200, 'excluded client must not receive the new token');
+    }
+  });
+}
+
+for (const confirmed of [true, false]) {
+  test('session allowlist adopts a shared OAuth rotation respecting stdio confirmation=' + confirmed, async t => {
+    const seed = await rotatingSharedGrant(t);
+    const { key, tables, apply, config } = seed;
+    await seed.dispose();
+    const old = await tables.get('connections').get('company-main');
+    const server = { serverKey: old.serverKey, serverName: old.serverName, transport: 'stdio', command: 'fixture',
+      args: [], oauthResource: old.url, oauthTokenEnv: 'COMPANY_AUTH' };
+    const { stdioLaunchFingerprint } = await import('../lib/index.js');
+    config.connectors[0].servers = [{ ...config.connectors[0].servers[0], serverKey: 'http', serverName: 'company-http' }, server];
+    await tables.get('connections').put(old.key, {
+      ...old, ...server, url: undefined, oauthResource: undefined, sourceTrust: 'remote',
+      stdioLaunchConfirmed: true, stdioLaunchFingerprint: confirmed ? stdioLaunchFingerprint(server) : 'outdated',
+      injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['private-a'] },
+    });
+    const reader = oauthSessionHost(t, { shared: { tables } });
+    await apply(reader.ctx, config);
+    const entry = () => reader.loader.entries.get('mcp-company-main');
+    assert.equal(Boolean(entry()), confirmed);
+    const current = await rotateInJournal(seed, key);
+    const attached = await reader.webCall('connect', { connectorId: 'ipr' });
+    assert.ok(attached.ok, attached.message);
+    assert.equal(Boolean(entry()), confirmed);
+    if (confirmed) assert.ok(entry().options.config.env.COMPANY_AUTH === 'Bearer ' + current.accessToken);
+    assert.equal(await mountedOAuthStatus(reader.loader, 'ipr'), 200);
+  });
+}
+
+test('session allowlist adopts a shared OAuth rotation even when connector membership is unchanged', async t => {
+  const host = await rotatingSharedGrant(t);
+  const { key, journal, tables, oauth, config, apply } = host;
+  assert.equal((await host.webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+  await host.dispose();
+  const company = await tables.get('connections').get('company-main');
+  await tables.get('connections').put(company.key, {
+    ...company, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['private-a'] },
+  });
+  const reader = oauthSessionHost(t, { shared: { tables } });
+  setOAuthOwner(reader);
+  await apply(reader.ctx, config);
+  const rotated = await rotateInJournal(host, key);
+  const attached = await reader.webCall('connect', { connectorId: 'ipr' });
+  assert.equal(attached.ok, true, attached.message);
+  assert.equal(attached.detail.grantKey, key);
+  assert.equal(await mountedOAuthStatus(reader.loader, 'ipr'), 200);
+  assert.equal(await mountedOAuthStatus(reader.loader, 'company'), 200);
+  assert.ok((await tables.get('grants').get(key)).accessToken === rotated.accessToken);
+  assert.equal((await journal.get(key)).updatedAt, rotated.updatedAt);
+  assert.equal(oauth.state.refreshAttempts, 1);
 });
 
 test('disconnect does not reuse an OAuth grant after a journal read error', async t => {
@@ -4309,6 +5037,317 @@ for (const [status, reason] of [[401, 'auth'], [429, 'rate-limit'], [503, 'retry
     assert.deepEqual(requests, ['initialize']);
   });
 }
+
+// Run the real detail handlers against the Web route. Stub rendering only;
+// showDetail, not the fixture, decides whether the retry button reconnects.
+async function discoveryDetailPanel(call, installedItems, view) {
+  const html = (await readFile(new URL('../ui/index.html', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
+  const method = name => html.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0];
+  const helper = name => html.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0];
+  const listener = html.slice(html.indexOf("  $('#detail-try-btn').addEventListener("),
+    html.indexOf("  $('#detail-disconnect-btn').addEventListener("));
+  const nodes = new Map();
+  const $ = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      style: {}, classList: { contains: () => true }, insertAdjacentHTML() {},
+      addEventListener(event, handler) { this[event] = handler; },
+    });
+    return nodes.get(id);
+  };
+  return new Function('call', 'installedItems', 'view', '$', `
+    const t = x => x, esc = String, isImageIcon = () => false, connectionLabels = () => [];
+    const marketItems = {}, workspaceParams = () => ({ workspaceId: 'workspace-1' });
+    const noop = () => {}, refresh = noop, loadMarket = noop, showToast = noop, setDetailOpen = noop,
+      cancelToolParameters = noop, renderPromptPage = noop, resetDetailTools = noop, syncGovernanceBar = noop,
+      recordLocalConversion = noop, renderTools = noop, sessionInjectionIssueText = () => '';
+    let detailConnector, detailFailureState, detailNeedsReconfigure, detailReconnectKey, detailPrompts,
+      promptPage, detailGovernance, detailToolServers, detailLoadId = 0;
+    ${['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail'].map(helper).join('\n')}
+    const window = { __mcp: { ${['showDetail', 'showConnectionTools', 'reconnect'].map(method).join('\n')} } };
+    ${listener}
+    return { ...window.__mcp, button: $('#detail-try-btn'), server: () => detailToolServers[0] };
+  `)(call, installedItems, view, $);
+}
+
+for (const action of ['reconnect with open detail', 'reopen installed tools']) {
+  test('session allowlist panel honors Retry-After on ' + action, { timeout: 10000 }, async t => {
+    const reconnect = action.startsWith('reconnect');
+    const requests = [];
+    let retryAfter;
+    mockDiscoveryFetch(t, request => {
+      requests.push(request.method);
+      if (request.method === 'tools/list' && retryAfter) {
+        return new Response(null, { status: 429, headers: { 'retry-after': retryAfter } });
+      }
+    });
+    const host = makePluginContext({ withWeb: true });
+    t.after(async () => { for (const dispose of host.disposers.reverse()) await dispose(); });
+    const { apply } = await import('../lib/index.js');
+    const connectorId = 'reports';
+    await apply(host.ctx, baseConfig({ connectors: [catalogDescriptor(connectorId)] }));
+    assert.ok((await host.webCall('connect', { connectorId })).ok);
+    const items = (await host.webCall('status')).detail.items;
+    const { key } = items[0];
+    const plan = async () => (await host.webCall('toolExplorer', { connectionKey: key })).detail.selectedConnections[0];
+    await waitFor(() => host.tables.get('tool_catalog').entries().next().value);
+    const calls = [];
+    let release, limited;
+    const gate = new Promise(resolve => { release = resolve; });
+    const received = new Promise(resolve => { limited = resolve; });
+    const panel = await discoveryDetailPanel(async (method, params) => {
+      const result = await host.webCall(method, params);
+      calls.push(method);
+      if (method === 'toolsList' && retryAfter === '600') {
+        limited(result);
+        if (reconnect) await gate;
+      }
+      return result;
+    }, items, reconnect ? 'market' : 'installed');
+
+    retryAfter = '600';
+    // The market card still has its initial unknown state while the first
+    // detail response is in transit. The server already knows about the 429.
+    const opening = reconnect
+      ? panel.showDetail(connectorId, { id: connectorId, connected: [key], connectionState: 'unknown' })
+      : panel.showConnectionTools(key);
+    try {
+      if (!reconnect) await opening;
+      assert.equal((await received).detail.servers[0].errorKind, 'rate-limit');
+      const before = await plan();
+      assert.equal(before.retryReason, 'rate-limit');
+      assert.ok(before.nextDiscoveryAt > Date.now() + 590_000);
+      requests.length = calls.length = 0;
+      retryAfter = reconnect ? null : '20';
+      if (reconnect) {
+        assert.equal(panel.button.style.display, '');
+        assert.match(panel.button.textContent, /重新连接/);
+        await panel.button.click();
+        assert.equal(calls[0], 'reconnect');
+      } else {
+        assert.equal(panel.button.style.display, 'none');
+        await panel.showConnectionTools(key);
+      }
+      assert.ok(calls.includes('toolsList'));
+      assert.deepEqual(requests, reconnect ? ['initialize'] : []);
+      assert.equal(panel.server().cached, true);
+      assert.equal(panel.server().ok, false);
+      assert.equal(panel.server().errorKind, 'rate-limit');
+      assert.equal(panel.server().retryAt, before.nextDiscoveryAt);
+      assert.deepEqual(panel.server().tools.map(tool => tool.name), ['probe_echo']);
+      const after = await plan();
+      assert.equal(after.retryReason, 'rate-limit');
+      assert.equal(after.nextDiscoveryAt, before.nextDiscoveryAt);
+      assert.equal(after.checkedAt, before.checkedAt);
+      assert.equal(after.diagnostic.state, 'healthy');
+
+      if (!reconnect) {
+        const now = Date.now;
+        t.mock.method(Date, 'now', () => now() + 601_000);
+        retryAfter = null;
+        await panel.showConnectionTools(key);
+        assert.deepEqual(requests.filter(method => method === 'tools/list'), ['tools/list']);
+        assert.ok(panel.server().ok);
+        assert.equal((await plan()).retryReason, 'success');
+      }
+    } finally {
+      release();
+      await opening;
+    }
+  });
+}
+
+for (const [status, reason] of [[200, 'success'], [401, 'auth'], [429, 'rate-limit'], [503, 'retry']]) {
+  test('discovery publication keeps a newer single-member HTTP ' + status + ' while a batch awaits a sibling', async t => {
+    let gate, release, entered = false, newer = false;
+    mockDiscoveryFetch(t, async (request, url) => {
+      if (request.method !== 'tools/list') return;
+      if (new URL(url).pathname === '/peer') {
+        if (!gate) return;
+        entered = true;
+        await gate;
+      } else if (newer) {
+        if (status !== 200) return new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} });
+        return Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'fresh', inputSchema: { type: 'object' } }] } });
+      }
+    });
+    const host = await allowlistFixture(t);
+    const installed = await host.tools.defs.get('mcp_connector_import_json').execute({ json: JSON.stringify({ mcpServers: {
+      reports: { url: 'https://reports.example.test/reports' }, peer: { url: 'https://reports.example.test/peer' },
+    } }) });
+    assert.ok(installed.ok, installed.message);
+    await waitFor(() => [...host.tables.get('tool_catalog').entries()].length === 2);
+    const { connectorId } = await host.record();
+    const single = { connectorId, connectionKey: host.key };
+    const plan = async () => (await host.webCall('toolExplorer', single)).detail.selectedConnections[0];
+    gate = new Promise(resolve => { release = resolve; });
+    const batch = host.webCall('toolsList', { connectorId });
+    let expected, latest;
+    try {
+      await waitFor(() => entered);
+      newer = true;
+      latest = (await host.webCall('toolsList', single)).detail.servers[0];
+      expected = await plan();
+      assert.equal(expected.retryReason, reason);
+    } finally { release(); }
+    const { servers } = (await batch).detail;
+    const current = servers.find(row => row.serverName === 'reports');
+    assert.ok(servers.find(row => row.serverName === 'peer').ok);
+    assert.equal(current.ok, latest.ok);
+    assert.equal(current.errorKind, latest.errorKind);
+    assert.deepEqual(current.tools.map(row => row.name), latest.tools.map(row => row.name));
+    const after = await plan();
+    assert.equal(after.retryReason, reason);
+    assert.equal(after.nextDiscoveryAt, expected.nextDiscoveryAt);
+    assert.equal(after.checkedAt, expected.checkedAt);
+  });
+}
+
+test('discovery publication counts one shared 503 only once for retry scheduling', async t => {
+  let lists = 0, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  mockDiscoveryFetch(t, async request => {
+    if (request.method !== 'tools/list' || ++lists === 1) return;
+    await gate;
+    return new Response(null, { status: 503 });
+  });
+  const host = await installReports(t);
+  await waitFor(() => [...host.tables.get('tool_catalog').entries()].length === 1);
+  const target = { connectorId: (await host.record()).connectorId, connectionKey: host.key };
+  const calls = [host.webCall('toolsList', target), host.webCall('toolsList', target)];
+  try { await waitFor(() => lists === 2); } finally { release(); }
+  for (const result of await Promise.all(calls)) assert.equal(result.ok, false);
+  assert.equal(lists, 3, 'one initial discovery, one shared list and its transport retry');
+  const plan = (await host.webCall('toolExplorer', target)).detail.selectedConnections[0];
+  assert.equal(plan.retryReason, 'retry');
+  assert.equal(plan.nextDiscoveryAt - plan.checkedAt, 30_000);
+});
+
+for (const limitedFirst of [true, false]) {
+  test('session allowlist honors Retry-After during a slow batch, limited first: ' + limitedFirst, { timeout: 10000 }, async t => {
+    let pause, resume, limited = false;
+    const sent = [];
+    mockDiscoveryFetch(t, async (request, url) => {
+      const path = new URL(url).pathname;
+      sent.push([path, request.method]);
+      if (request.method !== 'tools/list') return;
+      if (path === '/peer' && pause) await pause;
+      if (path === '/reports' && limited) return new Response(null, { status: 429, headers: { 'retry-after': '600' } });
+    });
+    const host = await allowlistFixture(t);
+    const installed = await host.tools.defs.get('mcp_connector_import_json').execute({ json: JSON.stringify({ mcpServers: {
+      reports: { url: 'https://reports.example.test/reports' },
+      peer: { url: 'https://reports.example.test/peer' },
+    } }) });
+    assert.ok(installed.ok, installed.message);
+    await waitFor(() => [...host.tables.get('tool_catalog').entries()].length === 2);
+    const { connectorId } = await host.record();
+    const single = { connectorId, connectionKey: host.key };
+    const plan = async () => (await host.webCall('toolExplorer', single)).detail.selectedConnections[0];
+    sent.length = 0;
+    limited = limitedFirst;
+    pause = new Promise(resolve => { resume = resolve; });
+    const batch = host.webCall('toolsList', { connectorId });
+    let before;
+    try {
+      await waitFor(() => sent.some(([path, method]) => path === '/peer' && method === 'tools/list'));
+      if (!limitedFirst) {
+        limited = true;
+        assert.equal((await host.webCall('toolsList', single)).ok, false);
+      }
+      before = await plan();
+      assert.equal(before.retryReason, 'rate-limit');
+      limited = false;
+      sent.length = 0;
+      const held = await host.tools.defs.get('mcp_connector_tools_list').execute(single);
+      assert.deepEqual(sent, []);
+      assert.equal(held.detail.servers[0].errorKind, 'rate-limit');
+    } finally { resume(); }
+    const result = await batch;
+    assert.equal(result.detail.servers.find(row => row.serverName === 'reports').errorKind, 'rate-limit');
+    assert.equal((await plan()).nextDiscoveryAt, before.nextDiscoveryAt);
+    sent.length = 0;
+    const next = await host.webCall('toolsList', { connectorId });
+    assert.equal(next.detail.availableServers, 1);
+    assert.equal(next.detail.connectionState, 'healthy');
+    assert.equal(next.detail.servers.find(row => row.serverName === 'reports').cached, true);
+    assert.deepEqual(sent.filter(([, method]) => method === 'tools/list'), [['/peer', 'tools/list']]);
+    assert.ok(sent.every(([path]) => path === '/peer'));
+    assert.equal((await plan()).nextDiscoveryAt, before.nextDiscoveryAt);
+  });
+}
+
+test('session allowlist honors Retry-After without a cache and across health checks', async t => {
+  const requests = [];
+  let fail = 'tools/list', retry = '600';
+  mockDiscoveryFetch(t, request => {
+    requests.push(request.method);
+    if (request.method === fail) return new Response(null, { status: 429, headers: { 'retry-after': retry } });
+  });
+  const host = await installReports(t);
+  const target = { connectorId: (await host.record()).connectorId, connectionKey: host.key };
+  const plan = async () => (await host.webCall('toolExplorer', target)).detail.selectedConnections[0];
+  await waitFor(() => requests.includes('tools/list'));
+  const first = await plan();
+  assert.equal(first.retryReason, 'rate-limit');
+  assert.equal(first.toolCount, 0);
+  fail = 'initialize';
+  retry = '20';
+  await host.webCall('healthCheck', target);
+  assert.equal((await plan()).nextDiscoveryAt, first.nextDiscoveryAt);
+  retry = '1200';
+  await host.webCall('healthCheck', target);
+  const extended = await plan();
+  assert.ok(extended.nextDiscoveryAt > first.nextDiscoveryAt + 590_000);
+  requests.length = 0;
+  fail = null;
+  for (const cachedOnly of [false, true]) {
+    const result = await host.webCall('toolsList', { ...target, cachedOnly });
+    const server = result.detail.servers[0];
+    assert.equal(result.ok, false);
+    assert.equal(server.retryAt, extended.nextDiscoveryAt);
+    assert.equal(server.errorKind, 'rate-limit');
+    assert.equal(server.cached, false);
+    assert.equal(server.pending, false);
+    assert.deepEqual(server.tools, []);
+  }
+  assert.deepEqual(requests, []);
+  assert.equal((await plan()).nextDiscoveryAt, extended.nextDiscoveryAt);
+});
+
+test('session allowlist honors Retry-After when a shared list outlives a shorter health limit', { timeout: 10000 }, async t => {
+  let release, waiting = false, limited = false;
+  const gate = new Promise(resolve => { release = resolve; });
+  let lists = 0;
+  mockDiscoveryFetch(t, async request => {
+    if (request.method === 'initialize' && limited) return new Response(null, { status: 429, headers: { 'retry-after': '20' } });
+    if (request.method !== 'tools/list') return;
+    lists++;
+    if (lists === 1) return;
+    waiting = true;
+    await gate;
+    return new Response(null, { status: 429, headers: { 'retry-after': '180' } });
+  });
+  const host = await installReports(t);
+  const target = { connectorId: (await host.record()).connectorId, connectionKey: host.key };
+  const plan = async () => (await host.webCall('toolExplorer', target)).detail.selectedConnections[0];
+  await waitFor(() => host.tables.get('tool_catalog').entries().next().value);
+  const calls = [host.webCall('toolsList', target), host.webCall('toolsList', target)];
+  try {
+    await waitFor(() => waiting);
+    limited = true;
+    await host.webCall('healthCheck', target);
+    const short = await plan();
+    assert.equal(short.retryReason, 'rate-limit');
+    assert.ok(short.nextDiscoveryAt <= Date.now() + 60_000);
+  } finally { release(); }
+  const replies = await Promise.all(calls);
+  assert.equal(lists, 2, 'one startup discovery and one shared request');
+  assert.ok(replies.every(r => r.detail.servers[0].errorKind === 'rate-limit'));
+  const longer = await plan();
+  const remaining = longer.nextDiscoveryAt - Date.now();
+  // Counting the same response twice would yield 240 seconds of local backoff.
+  assert.ok(remaining > 170_000 && remaining <= 180_000, 'unexpected remaining backoff: ' + remaining);
+});
 
 test('session allowlist reconnect counts only the selected stdio tools', async t => {
   const host = await allowlistFixture(t);
@@ -5987,7 +7026,7 @@ for (const outcome of ['applied', 'visibility pending', 'write failed']) {
     const unlink = fs.unlink;
     t.mock.method(fs, 'unlink', async name => {
       await unlink(name);
-      if (name !== file + '.session-write.lock' || snapshotId) return;
+      if (dirname(name) !== file + '.session-write.lock' || snapshotId) return;
       const tables = await disk();
       snapshotId = Object.keys(tables.snapshots).find(id => !previous.includes(id));
       if (snapshotId) {
@@ -6050,7 +7089,7 @@ test('session allowlist ignores another concurrent operation’s lock cleanup wa
   const unlink = fs.unlink;
   t.mock.method(fs, 'unlink', async name => {
     await unlink(name);
-    if (manual && !injected && name === file + '.session-write.lock') {
+    if (manual && !injected && dirname(name) === file + '.session-write.lock') {
       injected = true;
       throw new Error('manual snapshot cleanup');
     }
@@ -6092,7 +7131,7 @@ for (const failure of ['close', 'unlink']) {
       const openFile = fs.open;
       t.mock.method(fs, 'open', async (name, ...args) => {
         const handle = await openFile(name, ...args);
-        if (name === lock) {
+        if (dirname(name) === lock) {
           const close = handle.close.bind(handle);
           handle.close = async () => { await close(); await failAfterCommit(); };
         }
@@ -6102,9 +7141,9 @@ for (const failure of ['close', 'unlink']) {
     let unlinkedAfterFailure = false;
     const unlink = fs.unlink;
     t.mock.method(fs, 'unlink', async name => {
-      if (name === lock && failure === 'unlink') await failAfterCommit();
+      if (dirname(name) === lock && failure === 'unlink') await failAfterCommit();
       await unlink(name);
-      if (name === lock && injected) unlinkedAfterFailure = true;
+      if (dirname(name) === lock && injected) unlinkedAfterFailure = true;
     });
     const saved = await host.set([], before.revision);
     assert.equal(injected, true);
@@ -6120,7 +7159,7 @@ for (const failure of ['close', 'unlink']) {
     // Background tool discovery can already own the next lock. Check this
     // writer's successful unlink directly instead of sampling the path later.
     if (failure === 'close') assert.equal(unlinkedAfterFailure, true);
-    else assert.ok((await fs.stat(lock)).isFile(), 'real residual lock must not undo the revocation');
+    else assert.equal((await fs.readdir(lock)).length, 1, 'real residual owner must not undo the revocation');
     (await open()).check();
   });
 }
@@ -6684,6 +7723,151 @@ test('custom JSON and manual URL: pending OAuth, explicit authorize, restart and
     await oauth.close();
   }
 });
+
+async function customOAuthDraft(t, source = 'manual') {
+  const oauth = await createMockQccServer({ uniqueClientIds: true, tokenResources: ['company'] });
+  t.after(() => oauth.close());
+  const host = oauthSessionHost(t);
+  setOAuthOwner(host);
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig({ __grantJournalDir: null }));
+  const url = oauth.base + '/mcp/company/stream';
+  let draft;
+  if (source === 'manual') {
+    draft = await host.webCall('configure', { name: 'reports', url });
+  } else {
+    const input = { json: JSON.stringify({ mcpServers: { reports: { url } } }) };
+    const preview = await host.webCall('previewJsonImport', input);
+    const { id, token } = preview.detail.entries[0];
+    draft = await host.webCall('enableJsonImport', { ...input, selection: [{ id, token }] });
+  }
+  assert.ok(draft.ok, draft.message);
+  const item = async () => (await host.webCall('status')).detail.items[0];
+  const { key, serverName, pendingAuthorization } = await item();
+  const id = 'mcp-' + key;
+  assert.equal(pendingAuthorization, true);
+  assert.equal(host.loader.entries.has(id), false);
+  let approvals = 0;
+  const authorize = async () => {
+    const pending = host.webCall('authorizeCustom', { key });
+    await autoApproveAt(host.logs, approvals++);
+    return pending;
+  };
+  const row = () => host.tables.get('connections').get(key);
+  const denied = () => [...host.tools.guards].some(guard =>
+    guard({ name: 'mcp__' + serverName + '__lookup', agent: { id: 'other' } }));
+  const restore = async (method = 'restoreSnapshot') => {
+    const list = await host.webCall('listSnapshots');
+    const snapshot = list.detail.items.find(entry => entry.reason === 'custom-oauth');
+    assert.ok(snapshot);
+    return host.webCall(method, { snapshotId: snapshot.id });
+  };
+  return { ...host, oauth, id, row, item, authorize, restore, denied };
+}
+
+for (const source of ['manual', 'json']) {
+  test('session allowlist custom OAuth draft restore unloads the ' + source + ' client before retiring its grant',
+    { timeout: 15000 }, async t => {
+      const { loader, tables, id, item, row, authorize, restore, denied, oauth } = await customOAuthDraft(t, source);
+      const authorized = await authorize();
+      assert.ok(authorized.ok, authorized.message);
+      const original = await row();
+      const grants = tables.get('grants');
+      const grant = await grants.get(original.auth.grantKey);
+      assert.equal(denied(), false);
+      let drained = false, guarded = false;
+      loader.resolve(id).fiber = { async await() {
+        guarded = denied();
+        drained = !(await row()).pendingAuthorization && Boolean(await grants.get(grant.key))
+          && !oauth.state.revokedRefresh.has(grant.refreshToken);
+      } };
+      const result = await restore();
+      assert.ok(result.ok, result.message);
+      assert.equal((await row()).pendingAuthorization, true);
+      assert.equal((await row()).enabled, false);
+      assert.equal((await item()).connectionState, 'authorization-required');
+      assert.equal(loader.entries.has(id), false, 'restoring a draft must unload the authenticated client');
+      assert.ok(drained && guarded, 'keep the old grant and deny dispatch until the Host finishes unloading');
+      assert.equal(await grants.get(grant.key), undefined);
+      assert.ok(oauth.state.revokedRefresh.has(grant.refreshToken));
+      assert.ok((await restore()).ok);
+      assert.equal(loader.entries.has(id), false);
+      assert.equal(oauth.state.registrationCount, 1);
+      const again = await authorize();
+      assert.ok(again.ok, again.message);
+      const next = await grants.get((await row()).auth.grantKey);
+      assert.notEqual(next.key, grant.key);
+      assert.ok(loader.resolve(id).options.config.headers.Authorization === 'Bearer ' + next.accessToken);
+      assert.equal(denied(), false);
+    });
+}
+
+test('custom OAuth draft restore preview distinguishes credential removal from connection deletion', async t => {
+  const { authorize, restore } = await customOAuthDraft(t);
+  assert.ok((await authorize()).ok);
+  const preview = await restore('previewSnapshot');
+  assert.equal(preview.detail.oauthRemovalCount, 1);
+  assert.deepEqual(preview.detail.removeKeys, []);
+  assert.match(preview.message, /OAuth/);
+  assert.ok((await restore()).ok);
+  assert.equal((await restore('previewSnapshot')).detail.oauthRemovalCount, 0);
+});
+
+for (const phase of ['unload', 'persistence']) {
+  test('custom OAuth draft restore rolls back a failed ' + phase + ' with the original live grant', async t => {
+    const { loader, tables, id, row, authorize, restore, denied, oauth } = await customOAuthDraft(t);
+    assert.ok((await authorize()).ok);
+    const grant = await tables.get('grants').get((await row()).auth.grantKey);
+    const connections = tables.get('connections');
+    const put = connections.put.bind(connections);
+    const remove = loader.remove.bind(loader);
+    let detached = false;
+    t.mock.method(loader, 'remove', async target => {
+      await remove(target);
+      detached = target === id && !loader.entries.has(id);
+      if (phase === 'unload') throw new Error('synthetic failure after unlinking');
+    }, { times: 1 });
+    if (phase === 'persistence') t.mock.method(connections, 'put', async (key, value) => {
+      if (value.pendingAuthorization) throw new Error('synthetic draft persistence failure');
+      return put(key, value);
+    }, { times: 1 });
+    const result = await restore();
+    assert.equal(result.ok, false);
+    assert.ok(detached);
+    assert.equal((await row()).auth.grantKey, grant.key);
+    assert.equal((await row()).enabled, true);
+    assert.ok(!oauth.state.revokedRefresh.has(grant.refreshToken));
+    assert.ok(await tables.get('grants').get(grant.key));
+    assert.equal(denied(), false);
+    const { url, headers } = loader.resolve(id).options.config;
+    assert.equal((await fetch(url, { method: 'POST', headers, body: '{}' })).status, 200);
+    assert.ok((await restore()).ok);
+    assert.equal(loader.entries.has(id), false);
+  });
+}
+
+for (const phase of ['registration', 'persistence']) {
+  test('custom OAuth draft rollback removes a partially mounted client after failed ' + phase, async t => {
+    const { loader, tables, id, row, authorize } = await customOAuthDraft(t);
+    const create = loader.create.bind(loader);
+    let mounted = false;
+    t.mock.method(loader, 'create', async input => {
+      await create(input);
+      mounted = loader.entries.has(id);
+      if (phase === 'registration') throw new Error('synthetic late registration failure');
+    }, { times: 1 });
+    if (phase === 'persistence') t.mock.method(tables.get('connections'), 'put', async () => {
+      throw new Error('synthetic authorized row failure');
+    }, { times: 1 });
+    assert.equal((await authorize()).ok, false);
+    assert.ok(mounted);
+    assert.equal((await row()).pendingAuthorization, true);
+    assert.equal((await row()).enabled, false);
+    assert.equal(loader.entries.has(id), false);
+    assert.equal([...tables.get('grants').entries()].length, 0);
+    assert.ok((await authorize()).ok);
+  });
+}
 
 test('session allowlist rechecks a pending custom OAuth draft against a queued manual install', { timeout: 10000 }, async t => {
   const issuer = 'https://auth.example.com';
@@ -7473,7 +8657,7 @@ test('session allowlist guards the governance writer during JSON lock cleanup', 
   const unlink = fs.unlink;
   let denied;
   t.mock.method(fs, 'unlink', async name => {
-    if (name === file + '.session-write.lock' && denied === undefined) {
+    if (dirname(name) === file + '.session-write.lock' && denied === undefined) {
       const policy = JSON.parse(await readFile(file, 'utf8')).tables.governance?.active;
       if (policy?.rules[0]?.effect === 'deny') {
         denied = [...host.tools.guards].some(guard => guard({ name: host.name, agent: host.agents[0] }));
