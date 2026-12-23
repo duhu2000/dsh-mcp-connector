@@ -11,6 +11,7 @@
  *   G. 待确认（已失效）的记录上 set_enabled / reconnect 仍虚报成功并缓存 healthy。
  */
 import { test } from 'node:test';
+import { mockCardFetch } from './mock-public-egress.mjs';
 import assert from 'node:assert/strict';
 import { apply, stdioLaunchFingerprint } from '../lib/index.js';
 
@@ -133,18 +134,6 @@ function stdioServer(serverKey, { command = 'node', args = ['server.js'], env, c
 
 function stdioCard(id, servers, extra = {}) {
   return { id, name: 'Card ' + id, auth: { mode: 'none' }, servers, ...extra };
-}
-
-/** 让 installFromUrl 拿到指定卡片：只接管 globalThis.fetch 的卡片下载。 */
-function mockCardFetch(t, cards) {
-  t.mock.method(globalThis, 'fetch', async (input) => {
-    const url = String(input?.url ?? input);
-    const card = cards[url];
-    if (!card) throw new Error('unexpected fetch: ' + url);
-    const response = new Response(JSON.stringify(card), { status: 200, headers: { 'content-type': 'application/json' } });
-    Object.defineProperty(response, 'url', { value: url, configurable: true });
-    return response;
-  });
 }
 
 async function seedRemoteCatalog(host, catalogUrl, connectors) {

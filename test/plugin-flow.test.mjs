@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createMockQccServer } from './mock-oauth-server.mjs';
+import { mockCardFetch, mockPublicFetch } from './mock-public-egress.mjs';
 import { DEFAULT_CATALOG_URL, DEFAULT_CATALOG_FALLBACK_URLS, JSON_CONNECTOR_ID } from '../lib/constants.js';
 import { REDIRECT_ERROR_CODES } from '../lib/credentialed-fetch.js';
 import { catalogRecordSchema } from '../lib/schema.js';
@@ -4416,6 +4417,16 @@ test('quarantined allowlist skips its whole grant but permits an independent leg
   assert.deepEqual([...host.tables.get('grants').entries()].map(([, grant]) => grant.clientId), ['legacy-legal']);
 });
 
+// The OAuth fixture listens on loopback, so register it as an explicit local provider.
+function localOAuthConnectors(issuer) {
+  return [{
+    id: 'qcc-company', name: 'QCC', auth: { mode: 'oauth2-pkce', issuer, clientName: 'Test QCC' },
+    servers: ['company', 'risk', 'reports'].map(serverKey => ({
+      serverKey, serverName: serverKey, transport: 'streamable-http', url: `${issuer}/mcp/${serverKey}/stream`,
+    })),
+  }];
+}
+
 test('quarantined allowlist preserves shared OAuth until the repaired last connection disconnects', async t => {
   const oauth = await createMockQccServer();
   t.after(() => oauth.close());
@@ -4434,7 +4445,8 @@ test('quarantined allowlist preserves shared OAuth until the repaired last conne
     injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: 'damaged' } };
   await table.put(healthy.key, healthy);
   await table.put(isolated.key, isolated);
-  const first = await allowlistFixture(t, { shared });
+  const connectors = localOAuthConnectors(oauth.base);
+  const first = await allowlistFixture(t, { shared, connectors });
   first.check();
   const disconnected = await first.webCall('disconnect', { key: healthy.key });
   assert.equal(disconnected.ok, true, disconnected.message);
@@ -4447,7 +4459,7 @@ test('quarantined allowlist preserves shared OAuth until the repaired last conne
   await first.dispose();
 
   await table.put(isolated.key, { ...isolated, sessionAllowlist: { sessionIds: ['private-a'] } });
-  const repaired = await allowlistFixture(t, { shared });
+  const repaired = await allowlistFixture(t, { shared, connectors });
   repaired.check('private-a');
   assert.equal(repaired.loader.entries.get('mcp-isolated').options.config.headers.Authorization, 'Bearer ' + grant.accessToken);
   const last = await repaired.webCall('disconnect', { key: isolated.key });
@@ -4475,7 +4487,7 @@ test('session allowlist preserves a shared OAuth refresh token across distinct l
     if (id === 'reports') Object.assign(row, { injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } });
     await rows.put(id, row);
   }
-  const host = await allowlistFixture(t, { shared });
+  const host = await allowlistFixture(t, { shared, connectors: localOAuthConnectors(oauth.base) });
   const first = await host.webCall('disconnect', { key: 'company' });
   assert.equal(first.ok, true, first.message);
   assert.equal(await grants.get('grant-company'), undefined);
@@ -6062,7 +6074,7 @@ test('未配置远程目录时刷新市场也返回正常用户提示', async ()
 });
 
 test('URL 安装在发出定义下载请求前拒绝非 HTTPS 和非公网目标', async (t) => {
-  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+  const fetch = mockPublicFetch(t, async () => {
     throw new Error('blocked definition URLs must not reach fetch');
   });
   const { ctx, tools } = makePluginContext();
@@ -6096,7 +6108,7 @@ test('URL 安装拒绝跟随定义下载的同源重定向', async (t) => {
   const pool = dispatcher.get(origin);
   pool.intercept({ path: '/connector.json' }).reply(302, '', { headers: { location: '/moved.json' } });
   pool.intercept({ path: '/moved.json' }).reply(200, '{}');
-  t.mock.method(globalThis, 'fetch', (url, options) => fetch(url, { ...options, dispatcher }));
+  mockPublicFetch(t, (url, options) => fetch(url, { ...options, dispatcher }));
 
   const { ctx, tools, tables } = makePluginContext();
   const { apply } = await import('../lib/index.js');
@@ -6111,7 +6123,7 @@ test('URL 安装拒绝跟随定义下载的同源重定向', async (t) => {
 test('URL 安装 + 目录上下架', { timeout: 15000 }, async (t) => {
   const definitionUrl = 'https://downloads.example.test/connector.json';
   const endpointUrl = 'https://provider.example.test/mcp';
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  mockPublicFetch(t, async (url, options) => {
     if (String(url) === definitionUrl) {
       return Response.json({
         id: 'url-demo',
@@ -6250,7 +6262,7 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
-async function allowlistFixture(t, { shared, storage, persistSecrets = true, loaderHooks, commands, startupTimeoutMs, key = 'json-reports' } = {}) {
+async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
   const { ctx, tools, legacyConnection, webCall, tables } = host;
@@ -6283,7 +6295,7 @@ async function allowlistFixture(t, { shared, storage, persistSecrets = true, loa
   };
   const dispose = async () => { for (const d of host.disposers.splice(0).reverse()) await d(); };
   t.after(dispose);
-  await apply(ctx, baseConfig({ persistSecrets, startupTimeoutMs, __grantJournalDir: null }));
+  await apply(ctx, baseConfig({ connectors, persistSecrets, startupTimeoutMs, __grantJournalDir: null }));
   const read = async () => {
     const result = await webCall('sessionAllowlist', { key });
     assert.equal(result.ok, true, result.message);
@@ -6317,7 +6329,7 @@ async function remoteReports(t, options = {}) {
     card.auth = { mode: 'api-key', credentialFields: [{ key: 'token', label: 'Token', required: true, secret: true }] };
     server.credentialBindings = { REPORT_TOKEN: 'token' };
   }
-  mockDiscoveryFetch(t, (_, input) => String(input) === url ? Response.json(card) : undefined);
+  mockCardFetch(t, { [url]: card });
   const host = await allowlistFixture(t, { key, loaderHooks: options.loaderHooks, commands: options.commands });
   const { webCall } = host;
   const installCard = async changes => {
@@ -6404,6 +6416,7 @@ test('session allowlist checks the actual remote stdio snapshot arguments even w
 });
 
 test('session allowlist rejects a remote stdio confirmation when the new name belongs to another connection', async t => {
+  mockDiscoveryFetch(t, () => {});
   const host = await remoteReports(t);
   const imported = await host.tools.defs.get('mcp_connector_import_json').execute({
     json: JSON.stringify({ mcpServers: { billing: { url: 'https://reports.example.com/billing' } } }),

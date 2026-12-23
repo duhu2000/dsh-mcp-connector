@@ -6,15 +6,42 @@ import * as fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { apply, Config } from '../../lib/index.js';
+import { setPublicEgressTestHooks } from '../../lib/public-egress.js';
 import { sourceFixture } from './source-selection.mjs';
 import { profileHarness, temporaryProfile, host, tick, bounded } from './smart-mode-profile.mjs';
+
+const nativeFetch = globalThis.fetch;
+const egressUsers = new WeakMap();
+
+// Nested listeners share the same connector module. Keep its mock until the last
+// listener is done, and resolve fetch per call so individual tests can wrap it.
+function useOfflineEgress(t, setHooks) {
+  if (!setHooks) return; // Older published packages use global fetch directly.
+  const users = egressUsers.get(setHooks) ?? 0;
+  if (!users) setHooks({
+    env: {},
+    fetchImpl(url, init) {
+      assert.notEqual(globalThis.fetch, nativeFetch, 'offline fetch mock is missing');
+      return globalThis.fetch(url, init);
+    },
+  });
+  egressUsers.set(setHooks, users + 1);
+  t.after(() => {
+    const remaining = egressUsers.get(setHooks) - 1;
+    if (remaining) egressUsers.set(setHooks, remaining);
+    else {
+      egressUsers.delete(setHooks);
+      setHooks(null);
+    }
+  });
+}
 
 /** Actual normal apply(), Host HTTP/Connection/SessionController, Native and
  * JSONL. Only connector KV, file-upload/attachment and loader fixtures are
  * synthetic. No real credential, tool body, model adapter or service endpoint.
  */
 export async function productionHarness(t, options = {}) {
-  const implementation = options.implementation ?? { apply, Config };
+  const implementation = options.implementation ?? { apply, Config, setPublicEgressTestHooks };
   const path = options.profileDir ?? await temporaryProfile(t), data = sourceFixture();
   data.scope.groupId = 'qcc-enterprise-six-v1';
   for (const record of data.records.filter((record) => record.auth.grantKey === data.scope.accountRef)) Object.assign(record, {
@@ -90,6 +117,7 @@ export async function productionHarness(t, options = {}) {
     const target = new URL(typeof url === 'string' || url instanceof URL ? url : url.url);
     if (target.origin === origin) return fetchHost(url, init);
     assert.equal(target.origin, 'https://agent.qcc.com', 'no unrelated network is permitted');
+    if (implementation.setPublicEgressTestHooks) assert.ok(init.dispatcher, 'remote metadata must use constrained egress');
     const request = JSON.parse(init.body ?? '{}'); metadataCalls++;
     if (request.method === 'notifications/initialized' || init.method === 'DELETE') return new Response(null, { status: 202 });
     assert.ok(['initialize', 'tools/list'].includes(request.method), 'no business method is permitted');
@@ -99,6 +127,7 @@ export async function productionHarness(t, options = {}) {
       : { tools: data.rows.filter((row) => row.connectionKey === record.key).map((row) => row.definition) };
     return Response.json({ jsonrpc: '2.0', id: request.id, result });
   });
+  useOfflineEgress(t, implementation.setPublicEgressTestHooks);
   services.webServer.register({ kind: 'exact', path: '/', handler(req, res) {
     if (services.connection.authorizeIndex(req, res)) { res.writeHead(200); res.end('synthetic host'); }
   } });
