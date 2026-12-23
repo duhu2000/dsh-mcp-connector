@@ -2056,7 +2056,7 @@ test('未声明 oauthResource 时带查询串的 OAuth Server 会把查询串写
   }
 });
 
-test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在运行时注入', { timeout: 30000 }, async () => {
+test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在运行时注入', { timeout: 30000 }, async t => {
   const oauth = await createMockQccServer({ tokenResources: ['document'] });
   const connector = {
     id: 'document-oauth', name: '智能文档解析',
@@ -2070,8 +2070,10 @@ test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在�
       },
     ],
   };
-  const { ctx, loader, tools, tables, logs } = makePluginContext();
+  const { ctx, loader, tools, tables, logs, disposers } = makePluginContext();
   const { apply } = await import('../lib/index.js');
+  const started = t.mock.method(globalThis, 'setInterval');
+  const cleared = t.mock.method(globalThis, 'clearInterval');
   try {
     const now = Date.now();
     await tables.get('connections').put('document-oauth-document', {
@@ -2082,6 +2084,7 @@ test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在�
       enabled: true, createdAt: now, updatedAt: now,
     });
     await apply(ctx, baseConfig({ connectors: [connector] }));
+    started.mock.restore();
     const promise = tools.defs.get('mcp_connector_connect').execute({ connectorId: connector.id }, { signal: undefined });
     await autoApprove(logs);
     const result = await promise;
@@ -2109,8 +2112,20 @@ test('OAuth 一键授权同时挂载远程 HTTP 与本地 stdio，Token 仅在�
     assert.doesNotMatch(JSON.stringify({ result, persistedLocal, persistedRemote, catalog, status, logs }), new RegExp(runtimeToken));
     assert.doesNotMatch(JSON.stringify({ result, persistedLocal, persistedRemote, catalog, status, logs }), /legacy-api-key/);
   } finally {
-    await oauth.close();
+    try {
+      for (const dispose of disposers.splice(0).reverse()) await dispose();
+    } finally {
+      await oauth.close();
+    }
   }
+
+  await t.test('混合 OAuth 测试宿主退出后不遗留工具发现轮询', () => {
+    // A later test can advance Date.now() and capture this Host's probes in its fetch mock.
+    assert.ok(started.mock.calls.length > 0, 'expected a discovery interval during startup');
+    for (const { result: timer } of started.mock.calls) {
+      assert.ok(cleared.mock.calls.some(call => call.arguments[0] === timer), 'discovery interval still active');
+    }
+  });
 });
 
 test('OAuth DCR 403 明确识别客户端准入阶段，不误导用户重试浏览器授权', { timeout: 15000 }, async () => {
