@@ -47,6 +47,14 @@ With persistence off, existing disk-backed session policies are read-only. New i
 
 激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。TTL 为 1–30 分钟，默认 30 分钟。
 
+### `/mcp` 命令
+
+`/mcp` 是用户在会话中显式执行的斜杠命令（模型不能代为触发），只管理“按会话启用（实验）”连接的临时激活：
+
+- `/mcp` 列出可见连接与可用分组；`/mcp add <selector>...`（兼容旧写法 `/mcp <selector>...`）激活；`/mcp drop` 撤销当前会话的全部临时激活；`/mcp drop <selector>...` 定向撤销。“指定会话可用”连接及其名单不受 `/mcp` 管理。
+- 选择器：`server:<serverName>` 只按可见连接的 serverName 精确匹配，不展开分组，也不匹配连接 key；`group:<别名>` 或 `@<别名>` 按分组别名展开（不区分大小写）；裸名依次按可见连接的 serverName、连接 key、分组别名兜底，存在同名时先命中的一项生效（例如同名连接与分组只激活该连接），需要明确语义时请使用 `server:`、`group:` 或 `@` 前缀。含空格、逗号或引号的选择器请加引号。
+- 用户显式执行 `server:`、`group:` 或 `@` 目标时，授权的是**该连接或该分组内当前 Host 已观测且治理策略允许的全部工具**，并非单个工具名；激活时按当时策略裁剪，后续变更仍经过每 Agent 限制与执行边界校验。这与上文 `mcp_connector_session_tools` 由模型按精确 `publicName` 搜索、预览、确认并激活的路径不同，仍受 TTL、Workspace、停用、治理 `deny` 与 Host 审批等全部边界约束。
+
 ## 安全边界
 
 临时激活的工具必须同时满足：
