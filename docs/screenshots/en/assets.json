@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "capture": {
     "locale": "en",
-    "capturedOn": "2026-12-22",
+    "capturedOn": "2026-12-23",
     "sourceVersion": "0.2.132",
-    "sourceFingerprint": "dd651a6908932cb9e56478a08ddd3ce8a855ba3ac01964dd9d2ca533c569f74d",
+    "sourceFingerprint": "52a6a3552a515c798f96368221825511d3cf7bbe65a7aee35431c712941b8c2e",
     "browserViewport": {
       "width": 1280,
       "height": 720
@@ -17,10 +17,10 @@
   "screenshots": [
     {
       "path": "docs/screenshots/en/01-market-overview.jpg",
-      "sha256": "178a8ca7e130320b656856a666698de5dbf81ebe014ab14c4b80539dbcda5370",
+      "sha256": "e27962d547a1e5e8f65ba0362a8ddc774d46ab21139e6d6531b015bbe25ff4c9",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
@@ -28,7 +28,7 @@
       "sha256": "ad822af0a91e057e37a2d383ae6a0b86824c0daea7520347bd7b02b210d25eea",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
@@ -36,39 +36,39 @@
       "sha256": "95a155dd11c706e56ec0ed74a8cab138eafff66a8f59b42bb0bc42c043356dc5",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/04-json-import.jpg",
-      "sha256": "cfe033cbd0c27b334731abd2d84eda403f33c04091c2683fceccb96ec5290d9c",
+      "sha256": "6fe0cfbcb20f6939d2702f2d8fcf2ff75149f23f8495206d3de21d5eacec28b7",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/05-unified-tool-search.png",
-      "sha256": "31c9689c3ed2de5d6dc8e4f1a6866aa2a7dbe641fe63f58f16cbb7289b2eb82e",
+      "sha256": "1dc49b1b45b71c36e0ff3403cfb60481e6e0766b33899a6907a827390f4a7963",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/06-tool-parameters.png",
-      "sha256": "d59c2f6f5c108b1d4204e0919eca7b702610fef12bef5c609b822f3bac2cc8e6",
+      "sha256": "dc7aa095dbd7e01cc72e5272bd9a3b7dfd10e509d947adfc078c65342cff3b50",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
       "path": "docs/screenshots/en/07-connection-diagnostics.png",
-      "sha256": "f66c60d326e295b207185cd756f5a3d691071f2e05405b2ed2eb197c9531797a",
+      "sha256": "0f142542828436bd5b674890e9aeb5b752783d4694ff4218ea4a02a3895446f9",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     },
     {
@@ -81,16 +81,16 @@
         "height": 1400
       },
       "panelHeight": 1280,
-      "capturedOn": "2026-12-22",
+      "capturedOn": "2026-12-23",
       "sourceVersion": "0.2.132"
     }
   ],
   "demo": {
     "path": "docs/screenshots/en/demo.gif",
-    "sha256": "bad681e386dd096e38c0ff2995b881cac5daf07f0b7c1c3edb7da7cbde259250",
+    "sha256": "cfa3b92d7303f7cb694a8040d2c8f8f6a09272c6bbac923713d3a84003e9c181",
     "width": 960,
     "height": 540,
-    "capturedOn": "2026-12-22",
+    "capturedOn": "2026-12-23",
     "sourceVersion": "0.2.132",
     "durationSeconds": 36
   }
