@@ -4243,6 +4243,56 @@ function exposeLegacyGrant(host, grants) {
     new Map(grants[name] ? [['grant:default', grants[name]]] : [])]]) });
 }
 
+for (const [scenario, entry, authorized, pending] of [
+  ['both resources', 'regulation', ['regulation', 'case'], false],
+  ['uncovered entry first', 'regulation', ['case'], false],
+  ['uncovered entry last', 'case', ['regulation'], false],
+  ['empty authorization', 'regulation', [], false],
+  ['deferred handoff', 'regulation', ['case'], true],
+]) {
+  test('legacy migration copies only authorized resources: ' + scenario, async t => {
+    const { apply } = await import('../lib/index.js');
+    mockDiscoveryFetch(t, () => {});
+    const grant = legacyGrantFixture(authorized, 'legacy-legal');
+    grant.entryResource = 'https://agent.qcc.com/mcp/' + entry + '/stream';
+    grant.accessTokenExpiresAt = Date.now() + 3600_000;
+    const original = structuredClone(grant);
+    const keys = authorized.map(name => 'qcc-legal-' + name);
+    const clients = keys.map(key => 'mcp-' + key);
+    const boot = async shared => {
+      const host = makePluginContext({ shared, withWeb: true });
+      exposeLegacyGrant(host, { qcc_legal_mcp_oauth: grant });
+      if (!shared && pending) host.loader.entries.set('qcc-legal-mcp-oauth', { options: { id: 'qcc-legal-mcp-oauth' } });
+      await apply(host.ctx, baseConfig({ __grantJournalDir: null }));
+      return host;
+    };
+    const first = await boot();
+    try {
+      const preview = await first.webCall('migrationPreview', { scanStored: true });
+      const result = await first.webCall('migrateLegacy');
+      const grants = [...first.tables.get('grants').entries()].map(([, row]) => row.authorizedResources);
+      const rows = [...first.tables.get('connections').entries()].map(([key]) => key);
+      assert.deepEqual({ ok: result.ok, grants, rows }, {
+        ok: true, grants: keys.length ? [original.authorizedResources] : [], rows: keys,
+      }, result.message);
+      const [item] = preview.detail.items;
+      assert.equal(item.migratable, keys.length > 0);
+      assert.equal(item.matchedServerCount, keys.length);
+      assert.deepEqual(item.matchedServerNames, authorized.map(name => 'qcc-' + name));
+      assert.deepEqual(result.detail.migrated.flatMap(group => group.keys), keys);
+      assert.equal(result.detail.skipped.length, keys.length ? 0 : 1);
+      assert.deepEqual([...first.loader.entries.keys()], pending ? ['qcc-legal-mcp-oauth'] : clients);
+    } finally {
+      for (const dispose of first.disposers) await dispose();
+    }
+    const restarted = await boot(first);
+    t.after(async () => { for (const dispose of restarted.disposers) await dispose(); });
+    assert.deepEqual([...restarted.loader.entries.keys()], clients);
+    assert.equal((await restarted.webCall('migrationPreview')).detail.pendingCount, 0);
+    assert.deepEqual(grant, original);
+  });
+}
+
 function storedOAuthRecord(key, serverName, url, grantKey) {
   const now = Date.now();
   return { key, serverName, name: serverName, connectorId: 'qcc-company', kind: 'oauth',
