@@ -701,6 +701,38 @@ async function refreshWithCard(host, catalogUrl, card) {
   }
 }
 
+test('远端 stdio 凭据卡保留已确认的 Server 名称大小写和下划线', async () => {
+  const id = 'mixed-case';
+  const catalogUrl = 'https://catalog.example.com/mixed-case.json';
+  const host = makePluginContext();
+  const card = credentialCard(id, { ALPHA: 'alpha', BETA: 'beta' });
+  const serverName = '_Reports_MCP';
+  card.servers[0].serverName = serverName;
+  await seedRemoteCatalog(host, catalogUrl, [card]);
+  try {
+    await apply(host.ctx, baseConfig({ catalogUrl }));
+    const pending = await execute(host, 'connect', { connectorId: id });
+    const launch = pending.detail.launchCommands[0];
+    assert.equal(launch.serverName, serverName);
+    const approved = await host.webCall('confirmStdioLaunch', {
+      connectorId: id, serverKey: 's1', acknowledgedFingerprint: launch.fingerprint,
+    });
+    assert.equal(approved.ok, true, approved.message);
+    for (const alpha of [ALPHA, 'synthetic-replacement']) {
+      const saved = await execute(host, 'configure', { connectorId: id, credentialValues: { alpha, beta: BETA } });
+      assert.equal(saved.ok, true, saved.message);
+      const row = await host.tables.get('connections').get(id + '-s1');
+      assert.equal(row.serverName, serverName);
+      assert.equal(row.stdioLaunchFingerprint, launch.fingerprint);
+      const entry = host.loader.entries.get('mcp-' + row.key);
+      assert.equal(entry.disabled, false);
+      assert.equal(entry.options.config.serverName, serverName);
+    }
+  } finally {
+    for (const dispose of host.disposers.reverse()) await dispose();
+  }
+});
+
 test('凭据绑定 R1 环境变量改名后重新确认：按最新绑定重建 env，预览/记录/Host 一致', async () => {
   const id = 'cred-rename';
   const { host, catalogUrl, key } = await setupCredentialHost(id, { OLD_ALPHA: 'alpha', OLD_BETA: 'beta' });
@@ -943,7 +975,7 @@ test('凭据必填 R5 绑定不变：刷新与重启按最新必填校验停用�
 
 test('凭据必填 R6 变量改名：预览/确认按最新必填拦截，补填后按新绑定重建并恢复挂载', async () => {
   for (const mode of ['api-key', 'bearer']) {
-    const id = `cred-required-rename-${mode}`;
+    const id = `required-rename-${mode}`;
     const oldBindings = { OLD_ALPHA: 'alpha', OLD_BETA: 'beta' };
     const newBindings = { NEW_ALPHA: 'alpha', NEW_BETA: 'beta' };
     const { host, catalogUrl, key } = await setupPartialCredentialHost(id, oldBindings, { mode });

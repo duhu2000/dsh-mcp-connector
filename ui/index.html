@@ -525,7 +525,7 @@
   .import-state { display: inline-block; border-radius: 5px; padding: 1px 6px; background: var(--bg); color: var(--text-2); font-size: 12px; }
   .import-state.ready { background: var(--ok-bg); color: var(--ok); }
   .import-state.invalid { background: var(--bad-bg); color: var(--bad); }
-  .import-state.conflict { background: var(--warn-bg); color: var(--warn); }
+  .import-state.conflict, .import-state.pending { background: var(--warn-bg); color: var(--warn); }
   .import-target { display: block; overflow-wrap: anywhere; }
   .import-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 12px 0; }
   @media (max-width: 640px) {
@@ -1166,6 +1166,13 @@
       "指定会话可用": "Selected sessions only",
       "会话允许列表": "Session allowlist",
       "管理会话": "Manage sessions",
+      "配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。": "Settings saved. Tool visibility is out of sync in some active sessions. Calls still use the current permissions. Retry sync.",
+      "写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。": "Access changes were saved and applied, but the write lock could not be cleaned up. If later saves fail, check other Hosts sharing this storage.",
+      "写锁清理异常，请检查共享存储的 Host。": "The write lock could not be cleaned up. Check other Hosts sharing this storage.",
+      "重试同步": "Retry sync",
+      "工具可见性待同步": "Visibility sync pending",
+      "快照已恢复，部分会话的工具可见性尚未同步。请在“已安装”中点击“重试同步”。": "Snapshot restored. Tool visibility is out of sync in some sessions. Under Installed, choose Retry sync.",
+      "已同步此连接的工具可见性": "Tool visibility is now in sync for this connection.",
       "添加当前会话": "Add current session",
       "当前会话": "Current session",
       "子代理": "Subagent",
@@ -1283,7 +1290,7 @@
       "验证并安装": "Verify and install",
       "适合私有、内网或暂未上架的 MCP Server。凭据只写入 DSH 本机 storage domain。": "For private, intranet, or not-yet-listed MCP servers. Credentials are written only to this DSH host's storage domain.",
       "名称（必填）": "Name (required)",
-      "（工具前缀）": " (tool prefix)",
+      "（工具前缀，最多 32 个字符）": " (tool prefix, up to 32 characters)",
       "传输方式": "Transport",
       "Streamable HTTP（兼容 SSE）": "Streamable HTTP (SSE compatible)",
       "stdio（本地进程）": "stdio (local process)",
@@ -1335,8 +1342,9 @@
       "按会话启用": "Enable per session",
       "按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活，最长 30 分钟。确认继续？": "Session mode does not drop the MCP connection, but it hides this connection's business tools by default in all sessions.\n\nYou must then explicitly select the tools in a conversation to activate them temporarily, for up to 30 minutes. Continue?",
       "断开连接": "Disconnect",
-      "确认断开该连接？OAuth 授权会被撤销。": "Disconnect this connection? The OAuth authorization will be revoked.",
-      "确认断开「{name}」的连接？OAuth 授权会被撤销。": "Disconnect “{name}”? The OAuth authorization will be revoked.",
+      "确认断开该连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect this connection? The connector will try to revoke any OAuth authorization not shared with other connections.",
+      "确认断开「{name}」的连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect “{name}”? The connector will try to revoke any OAuth authorization not shared with other connections.",
+      "已断开 {count}/{total} 条连接": "Disconnected {count} of {total} connections",
       "已复制脱敏配置": "Copied the redacted configuration",
       "请按 Ctrl/Cmd+C 复制脱敏配置": "Press Ctrl/Cmd+C to copy the redacted configuration",
       "恢复配置快照": "Restore configuration snapshot",
@@ -1804,6 +1812,16 @@
     toast.className = 'toast show ' + (ok === false ? 'bad' : 'ok');
     clearTimeout(showToast._t);
     showToast._t = setTimeout(() => { toast.className = 'toast'; }, 3200);
+  }
+
+  function showDisconnectResults(results) {
+    const issues = results.filter(({ ok, detail }) => !ok || detail?.warning || detail?.localCleanupFailed
+      || ['failed', 'unknown'].includes(detail?.remoteRevocation));
+    if (results.length === 1) return showToast(results[0].message, !issues.length);
+    const summary = t('已断开 {count}/{total} 条连接', { count: results.filter(r => r.ok).length, total: results.length });
+    if (!issues.length) return showToast(summary, true);
+    openModal(summary, issues.map(r => `<div class="inline-error show">${esc(r.message)}</div>`).join('')
+      + `<div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('关闭')}</button></div>`);
   }
 
   function esc(s) {
@@ -2995,13 +3013,13 @@
    *   3. 覆盖变更（applyLocalOverrides 返回 requiresStdioReconfirmation）
    *
    * 展示最终命令、参数、工作目录与脱敏后的环境配置；若有 changes 则标出变更项。
-   * 返回 true 表示全部确认成功，false 表示用户取消或确认失败（调用方负责提示）。
+   * true 表示全部确认成功，false 表示用户取消，null 表示已提示具体错误。
    */
   async function confirmStdioLaunchFlow({ connectorId, launchCommands, changes = null, intro = null }) {
     const commands = Array.isArray(launchCommands) ? launchCommands : [];
     if (!commands.length) {
       showModalError(t('该 stdio 连接器未提供可确认的启动命令，已阻止连接'));
-      return false;
+      return null;
     }
     for (const cmd of commands) {
       // 每条 launchCommands 自带 changes（本地覆盖或凭据绑定变化）；调用方未显式
@@ -3051,7 +3069,7 @@
         showModalError(cmd.credentialRebindError === 'credential-field-required'
           ? t('缺少必填凭据，请重新填写凭据后再确认启动命令')
           : t('无法确定该连接的凭据绑定关系，请重新填写凭据后再确认启动命令'));
-        return false;
+        return null;
       }
       const confirmed = await confirmDialog({
         title: t('确认 stdio 启动命令') + (commands.length > 1 ? ' (' + (commands.indexOf(cmd) + 1) + '/' + commands.length + ')' : ''),
@@ -3066,7 +3084,7 @@
       const targetConnectorId = cmd.connectorId || connectorId;
       if (!targetConnectorId) {
         showModalError(t('无法确定待确认的连接器，请刷新后重试'));
-        return false;
+        return null;
       }
       // 必须把「本次生效的本地覆盖」原样回传（复审 P1-1）：
       // 服务端按「最终配置」复算指纹，前端只发卡片原参数会导致确认被误判 stale，
@@ -3081,9 +3099,9 @@
         if (result.detail?.requiresCredentialReconfigure) {
           closeModal();
           showToast(result.message, false);
-          return false;
+          return null;
         }
-        showModalError(result.message); return false;
+        showModalError(result.message); return null;
       }
     }
     return true;
@@ -3440,6 +3458,7 @@
           : '';
     const injectionMode = r.injectionMode ?? 'always';
     const injectionIssue = sessionInjectionIssueText(r);
+    const injectionUnavailable = injectionIssue && !r.sessionVisibilityPending;
     const diagnostic = r.diagnostic
       ? `<div class="rdiag">${esc(t('{stage} · {code}：{message}；建议：{action}', { stage: r.diagnostic.stageLabel || r.diagnostic.stage, code: r.diagnostic.code, message: r.diagnostic.message, action: r.diagnostic.action }))}${r.lastSuccessfulAt ? esc(t('；最近成功：{at}', { at: new Date(r.lastSuccessfulAt).toLocaleString(t.locale, { hour12: false }) })) : ''}</div>`
       : '';
@@ -3452,12 +3471,13 @@
         ${r.prompts?.length ? scenarioButton(r.key, r.prompts) : ''}
         ${injectionMode === 'session-allowlist' ? `<button class="btn ghost" type="button" onclick="window.__mcp.editSessionAllowlist(${keyJs})">${t('管理会话')}</button>
           ${r.sessionAllowlistEmpty ? `<div class="rdiag">${t('全部会话不可用，请重新选择会话')}</div>` : ''}` : ''}
-        ${injectionMode !== 'always' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
+        ${(injectionMode !== 'always' || r.sessionVisibilityPending) && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
+        ${r.sessionVisibilityPending ? `<button class="btn ghost" type="button" onclick="window.__mcp.retrySessionVisibility(${keyJs}, this)">${t('重试同步')}</button>` : ''}
       </div>
       <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(injectionIssue || (injectionMode === 'session-allowlist' ? t('仅限指定会话，无需临时激活') : t('按会话模式不会断开连接，只会默认隐藏业务工具 schema')))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
         <option value="always" ${injectionMode === 'always' ? 'selected' : ''}>${t('始终注入')}</option>
-        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
-        <option value="session-allowlist" ${injectionMode === 'session-allowlist' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('指定会话可用')}</option>
+        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionUnavailable ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
+        <option value="session-allowlist" ${injectionMode === 'session-allowlist' ? 'selected' : ''} ${injectionUnavailable ? 'disabled' : ''}>${t('指定会话可用')}</option>
       </select>
       <label class="switch" title="${t(enabled ? '停用' : '启用')}" aria-label="${t(enabled ? '停用' : '启用')} ${esc(r.name)}">
         <input type="checkbox" ${r.pendingAuthorization ? 'disabled' : ''} ${enabled ? 'checked' : ''} onchange="window.__mcp.toggle(${keyJs}, this.checked)">
@@ -3502,6 +3522,18 @@
   function injectionModeName(mode) {
     if (mode === 'session-allowlist') return t('指定会话可用');
     return mode === 'session' ? t('按会话启用（实验）') : t('始终注入');
+  }
+
+  function showInjectionResult(result, success = t(result.message)) {
+    const { lockCleanupFailed, visibilityPending } = result.detail ?? {};
+    if (visibilityPending) {
+      const message = t('配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。');
+      showToast(lockCleanupFailed ? message + ' ' + t('写锁清理异常，请检查共享存储的 Host。') : message, false);
+    } else if (result.ok && lockCleanupFailed) {
+      showToast(t('写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。'), false);
+    } else {
+      showToast(result.ok ? success : t(result.message), result.ok);
+    }
   }
 
   async function editSessionAllowlist(key, mode = 'session-allowlist') {
@@ -3613,9 +3645,9 @@
       const success = leaving
         ? t('工具注入模式已更新为“{mode}”', { mode: injectionModeName(mode) })
         : t('已保存会话允许列表，已选择 {count} 个会话', { count: selected.size });
-      showToast(saved.ok ? success : saved.message, saved.ok);
+      showInjectionResult(saved, success);
       if (root.isConnected) {
-        if (saved.ok) closeModal();
+        if (saved.ok || saved.detail?.saved) closeModal();
         else preview.disabled = false;
       }
       await refresh();
@@ -3623,6 +3655,7 @@
   }
 
   function sessionInjectionIssueText(record) {
+    if (record.sessionVisibilityPending) return t('配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。');
     const capabilities = record.sessionInjectionMissingCapabilities;
     if (!capabilities?.length) return record.sessionInjectionIssue || '';
     const labels = {
@@ -3650,7 +3683,7 @@
 
   function showModalError(message) {
     const node = $('#modal-error');
-    if (!node) { showToast(guidanceFor(message), false); return; }
+    if (!node || !$('#modalMask').classList.contains('show')) { showToast(guidanceFor(message), false); return; }
     node.textContent = guidanceFor(message);
     node.classList.add('show');
     node.focus?.();
@@ -3979,7 +4012,7 @@
       <p class="field-help">${t('适合私有、内网或暂未上架的 MCP Server。凭据只写入 DSH 本机 storage domain。')}</p>
       ${scopeFieldHtml()}
       <div class="form-row"><div><label for="cfg-name">${t('名称（必填）')}</label><input id="cfg-name" value="${esc(preset.name || '')}" placeholder="${t('连接显示名')}" /></div>
-      <div><label for="cfg-sname">serverName${t('（工具前缀）')}</label><input id="cfg-sname" value="${esc(server.serverName || '')}" placeholder="my-server" /></div></div>
+      <div><label for="cfg-sname">serverName${t('（工具前缀，最多 32 个字符）')}</label><input id="cfg-sname" value="${esc(server.serverName || '')}" placeholder="my-server" /></div></div>
       <label for="cfg-transport">${t('传输方式')}</label><select id="cfg-transport" onchange="window.__mcp.syncTransportFields()"><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE (HTTP + SSE)</option><option value="stdio">${t('stdio（本地进程）')}</option></select>
       <div id="cfg-http-fields">
         <p class="field-help">${t('只需填写 MCP 地址。检测到 OAuth 后保存为待身份验证，再由你点击授权；无需市场卡片地址。')}</p><label for="cfg-url">${t('MCP URL（必填）')}</label><input id="cfg-url" type="url" value="${esc(server.url || '')}" placeholder="https://example.com/mcp" />
@@ -4155,8 +4188,8 @@
           showToast(retried.message, retried.ok);
           if (retried.ok) { markCommunityCtaEligible(); closeModal(); await completeCatalogConnection(connectorId, { healthCheck: true }); }
           else showModalError(retried.message);
-        } else {
-          showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+        } else if (confirmed === false) {
+          showToast(t('尚未确认启动命令，连接保持未挂载'), false);
         }
         return;
       }
@@ -4215,8 +4248,8 @@
             markCommunityCtaEligible();
             await completeCatalogConnection(connectorId, { healthCheck: true });
           } else showModalError(retried.message);
-        } else {
-          showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+        } else if (confirmed === false) {
+          showToast(t('尚未确认启动命令，连接保持未挂载'), false);
         }
         return;
       }
@@ -4264,15 +4297,18 @@
         launchCommands: detail.detail.launchCommands,
         intro: t('该连接来自远端描述，连接时将在此机器执行以下命令：'),
       });
-      if (!confirmed) { showToast(t('尚未确认启动命令，连接保持未挂载'), true); return; }
+      if (!confirmed) {
+        if (confirmed === false) showToast(t('尚未确认启动命令，连接保持未挂载'), false);
+        return;
+      }
       // confirmStdioLaunch 的 existing 分支已通过 commitWithSnapshot 按记录原启用状态
       // 重新挂载（启用的恢复、停用的保持停用）；这里只刷新并如实报告状态，不能对
       // 原本停用的连接再调 reconnect 把它启用，也不能把已恢复挂载的连接先停用再重连。
-      await call('healthCheck', { connectorId: item.connectorId });
-      const after = await call('status', {});
+      await call('healthCheck', { connectorId: item.connectorId, connectionKey: key, ...workspaceParams() });
+      const after = await call('status', workspaceParams());
       const current = after.detail?.items?.find((candidate) => candidate.key === key);
-      showToast(t('已确认 "{name}" 的 stdio 启动命令，现在可以连接了', { name: item.name }), true);
       if (current?.stdioGateState === 'pending') showToast(t('该 stdio 连接器的启动命令尚未确认或已变更，请先在界面中确认启动命令'), false);
+      else showToast(t('已确认 "{name}" 的 stdio 启动命令，现在可以连接了', { name: item.name }), true);
       await loadInstalled();
     },
     async submitLocalOverrides(key, reset = false) {
@@ -4291,7 +4327,7 @@
           changes: result.detail.launchCommands[0]?.changes ?? null,
           intro: t('本地参数已变更，连接时将在此机器执行以下命令：'),
         });
-        if (!confirmed) showToast(t('覆盖已保存，但未确认新的启动命令，连接保持未挂载'), true);
+        if (confirmed === false) showToast(t('覆盖已保存，但未确认新的启动命令，连接保持未挂载'), false);
       } else {
         showToast(result.message, true);
       }
@@ -4410,10 +4446,10 @@
         });
         if (confirmed) {
           // 确认后记录已按启用意图重新挂载；仅刷新并检查状态。
-          await call('healthCheck', { connectorId: r.detail.connectorId });
+          await call('healthCheck', { connectorId: r.detail.connectorId, connectionKey: key, ...workspaceParams() });
           showToast(t('已确认 "{name}" 的 stdio 启动命令，现在可以连接了', { name: r.detail.launchCommands[0]?.connectorName || key }), true);
-        } else {
-          showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+        } else if (confirmed === false) {
+          showToast(t('尚未确认启动命令，连接保持未挂载'), false);
         }
       } else {
         showToast(r.message, r.ok);
@@ -4421,27 +4457,45 @@
       await loadInstalled();
     },
     async reconnect(key) {
+      const openDetailLoadId = detailLoadId;
       const r = await call('reconnect', { key }, { timeoutMs: 30_000 });
+      let confirmed = false;
       if (!r.ok && r.detail?.requiresManualConfirmation && r.detail?.launchCommands?.length) {
-        const confirmed = await confirmStdioLaunchFlow({
+        confirmed = await confirmStdioLaunchFlow({
           connectorId: r.detail.connectorId,
           launchCommands: r.detail.launchCommands,
           intro: t('该连接来自远端描述，连接时将在此机器执行以下命令：'),
         });
         if (confirmed) {
-          await call('healthCheck', { connectorId: r.detail.connectorId });
           showToast(t('已确认 "{name}" 的 stdio 启动命令，现在可以连接了', { name: r.detail.launchCommands[0]?.connectorName || key }), true);
-        } else {
-          showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+        } else if (confirmed === false) {
+          showToast(t('尚未确认启动命令，连接保持未挂载'), false);
         }
-        await loadInstalled();
-        return;
+      } else {
+        showToast(r.message, r.ok);
       }
-      showToast(r.message, r.ok);
-      if (r.detail?.connectorId) await refreshConnectionUi(r.detail.connectorId);
+      const connectorId = r.detail?.connectorId;
+      const stillOpen = () => connectorId && openDetailLoadId === detailLoadId && isDetailOpenFor(connectorId);
+      // Keep the original detail scope, but only ask the reconnected server
+      // for a fresh tool list. Other entries use their cached observations.
+      if ((r.ok || confirmed) && stillOpen()) {
+        await call('toolsList', { connectorId, connectionKey: key, ...workspaceParams() });
+      } else if (confirmed) {
+        await call('healthCheck', { connectorId, connectionKey: key, ...workspaceParams() });
+      }
+      if (view === 'market') await loadMarket({ checkHealth: false });
       else await refresh();
+      if (stillOpen()) await refreshOpenToolDetail();
     },
     editSessionAllowlist,
+    async retrySessionVisibility(key, button) {
+      button.disabled = true;
+      try {
+        const result = await call('retrySessionVisibility', { key });
+        showToast(result.ok ? t('已同步此连接的工具可见性') : t(result.message), result.ok);
+        await refresh();
+      } finally { button.disabled = false; }
+    },
     async changeInjectionMode(key, mode, select) {
       const previous = installedItems.find(item => item.key === key)?.injectionMode ?? 'always';
       if (previous === 'session-allowlist' || mode === 'session-allowlist') {
@@ -4458,19 +4512,19 @@
       }
       select.disabled = true;
       const result = await call('setInjectionMode', { key, mode });
-      showToast(result.message, result.ok);
-      if (!result.ok) select.value = previous;
+      showInjectionResult(result);
+      if (!result.ok && !result.detail?.saved) select.value = previous;
       select.disabled = false;
-      if (result.ok) await refresh();
+      if (result.ok || result.detail?.saved) await refresh();
     },
     async disconnect(key) {
       if (!await confirmDialog({
         title: t('断开连接'),
-        message: t('确认断开该连接？OAuth 授权会被撤销。'),
+        message: t('确认断开该连接？连接器会尝试撤销未共享的 OAuth 授权。'),
         confirmLabel: t('断开'),
       })) return;
       const r = await call('disconnect', { key });
-      showToast(r.message, r.ok);
+      showDisconnectResults([r]);
       await refresh();
     },
     openAdd(mode) { openAddConnection(mode); },
@@ -4543,8 +4597,14 @@
       setModalBusy(true, t('正在原子恢复…'));
       const result = await call('restoreSnapshot', { snapshotId });
       setModalBusy(false);
-      showToast(result.message, result.ok);
-      if (result.ok) { closeModal(); await refresh(); }
+      const pending = result.ok && result.detail?.visibilityPending;
+      showToast(pending ? t('快照已恢复，部分会话的工具可见性尚未同步。请在“已安装”中点击“重试同步”。') : result.message,
+        result.ok && !pending);
+      if (result.ok) {
+        closeModal();
+        if (pending) { view = 'installed'; syncTabs(); }
+        await refresh();
+      }
     },
     formatImportJson(silent = false) {
       const input = $('#import-json');
@@ -4615,9 +4675,9 @@
             closeModal();
             markCommunityCtaEligible();
             showToast(retried.message, true); await completeCatalogConnection(connectorId);
-          } else {
+          } else if (confirmed === false) {
             closeModal();
-            showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+            showToast(t('尚未确认启动命令，连接保持未挂载'), false);
             await refresh();
           }
           return;
@@ -4634,7 +4694,7 @@
         return;
       }
       const name = $('#cfg-name').value.trim();
-      const serverName = $('#cfg-sname').value.trim();
+      const serverName = $('#cfg-sname').value.trim() || undefined;
       const transport = $('#cfg-transport').value;
       const url = $('#cfg-url')?.value.trim() || '';
       const command = $('#cfg-command')?.value.trim() || '';
@@ -4756,10 +4816,17 @@
         setModalBusy(false);
         if (!result.ok) { showModalError(result.message); return; }
         markCommunityCtaEligible();
-        const connections = result.detail.connections;
+        const { keys = [], connections, visibilityPendingKeys } = result.detail;
+        const pending = new Set(visibilityPendingKeys);
+        const rows = connections.map((item, index) => {
+          const state = item.pendingAuthorization ? t('待身份验证') : t('已启用');
+          const warning = pending.has(keys[index])
+            ? ` <span class="import-state pending">${esc(t('工具可见性待同步'))}</span>` : '';
+          return `<li><strong>${esc(item.name)}</strong> · ${esc(state)}${warning}</li>`;
+        });
         renderImportModal(t('导入结果'), `<div class="import-review">
           <p class="form-note">${esc(result.message)}</p>
-          <ul class="import-review-list">${connections.map(item => `<li><strong>${esc(item.name)}</strong> · ${esc(item.pendingAuthorization ? t('待身份验证') : t('已启用'))}</li>`).join('')}</ul>
+          <ul class="import-review-list">${rows.join('')}</ul>
           </div><div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('完成')}</button></div>`);
         importReview = null;
         view = 'installed';
@@ -4784,8 +4851,9 @@
           launchCommands: r.detail.launchCommands,
           intro: t('该连接器来自远端描述，连接时将在此机器执行以下命令：'),
         });
+        if (ok === null) { await refresh(); return; }
         if (!ok) {
-          showToast(t('连接器已安装但未确认启动命令；在确认前无法连接。如不再需要请在已安装页移除'), true);
+          showToast(t('连接器已安装但未确认启动命令；在确认前无法连接。如不再需要请在已安装页移除'), false);
           closeModal(); await refresh();
           return;
         }
@@ -4831,7 +4899,7 @@
       await window.__mcp.showDetail(record.connectorId, {
         id: record.connectorId, connectionKey: key, name: record.name, icon: '🔌',
         ...(options?.scenarioId ? { prompts: record.prompts, promptVariables: record.promptVariables } : {}),
-        authMode: record.authMode, connected: [record], connectionState: record.connectionState, diagnostic: record.diagnostic,
+        authMode: record.authMode, connected: [key], connectionState: record.connectionState, diagnostic: record.diagnostic,
         sessionInjectionIssue: sessionInjectionIssueText(record),
         servers: [{ transport: record.transport }],
         description: options?.scenarioId ? record.serverName : t('本机连接的工具发现与参数详情；不会执行工具。'),
@@ -4984,24 +5052,22 @@
       }, 10000);
     },
     async disconnectCurrent() {
+      const connectorId = detailConnector?.id;
       const name = detailConnector?.name || $('#detail-name').textContent;
       if (!await confirmDialog({
         title: t('断开连接'),
-        message: t('确认断开「{name}」的连接？OAuth 授权会被撤销。', { name }),
+        message: t('确认断开「{name}」的连接？连接器会尝试撤销未共享的 OAuth 授权。', { name }),
         confirmLabel: t('断开'),
       })) return;
       // Find connection keys for this connector
       const r = await call('status', workspaceParams());
-      if (r.ok) {
-        const items = r.detail?.items ?? [];
-        for (const item of items) {
-          if (item.connectorId === detailConnector?.id) {
-            const dr = await call('disconnect', { key: item.key });
-            showToast(dr.message, dr.ok);
-          }
-        }
+      if (!r.ok) return showToast(r.message, false);
+      const results = [];
+      for (const item of r.detail?.items ?? []) {
+        if (item.connectorId === connectorId) results.push(await call('disconnect', { key: item.key }));
       }
       closeDetail();
+      if (results.length) showDisconnectResults(results);
       await refresh();
     },
   };
@@ -5073,9 +5139,8 @@
   });
   $('#detail-try-btn').addEventListener('click', async () => {
     if (detailReconnectKey) {
-      const key = detailReconnectKey;
-      detailReconnectKey = '';
-      await window.__mcp.reconnect(key);
+      // A timeout or pending stdio registration must leave a single-key retry.
+      await window.__mcp.reconnect(detailReconnectKey);
       return;
     }
     if (detailNeedsReconfigure) {
@@ -5104,8 +5169,8 @@
               markCommunityCtaEligible();
               await completeCatalogConnection(id, { healthCheck: true });
             }
-          } else {
-            showToast(t('尚未确认启动命令，连接保持未挂载'), true);
+          } else if (confirmed === false) {
+            showToast(t('尚未确认启动命令，连接保持未挂载'), false);
           }
           return;
         }
@@ -5119,6 +5184,11 @@
       }
       if (detailFailureState === 'reauth' && detailConnector?.authMode === 'oauth2-pkce') {
         await window.__mcp.reauthorize(detailConnector.id);
+        return;
+      }
+      if (detailConnector?.connectionKey) {
+        const scenarioId = $('#detail-prompts details[open]')?.dataset?.scenario;
+        await window.__mcp.showConnectionTools(detailConnector.connectionKey, { scenarioId });
         return;
       }
       const id = detailConnector?.id;
@@ -5194,8 +5264,12 @@
       detailFailureState = result.detail.connectionState || 'unknown';
       const label = t(detailFailureState === 'healthy' ? '已连接' : detailFailureState === 'reauth' ? '凭据已失效'
         : detailFailureState === 'unknown' ? '状态尚未确认' : detailFailureState === 'degraded' ? '部分服务可用' : '当前连接异常');
-      detailNeedsReconfigure = !pending && detailFailureState !== 'healthy';
-      detailReconnectKey = '';
+      if (detailFailureState === 'healthy' || detailFailureState === 'reauth' || detailConnector.connectionComplete === false) {
+        detailReconnectKey = '';
+      } else if (detailFailureState === 'unknown') {
+        detailReconnectKey ||= detailConnector.connectionKey || detailConnector.connected?.[0] || '';
+      }
+      detailNeedsReconfigure = Boolean(detailReconnectKey) || (!pending && detailFailureState !== 'healthy');
       $('#detail-vendor').textContent = detailConnector.vendor ? `${detailConnector.vendor} · ${label}` : label;
       $('#detail-try-btn').textContent = detailTryLabel(detailNeedsReconfigure ? t('🔄 重新检查') : t('try'));
     }

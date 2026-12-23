@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { readHostRegisteredTools } from '../lib/host-tool-names.js';
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
+import { publicToolName } from '../lib/governance.js';
 
 const anchor = process.env.DSH_SESSION_HOST_INTEGRATION_ANCHOR;
 let host;
@@ -59,13 +60,19 @@ test('session tools are hidden, activated per Agent, and guarded at dispatch', {
           const read = 'mcp__fixture__read';
           const write = 'mcp__fixture__write';
           const always = 'mcp__always__read';
+          const serverName = 's'.repeat(32);
+          const longTool = publicToolName(serverName, 'query'.repeat(20));
+          assert.equal(longTool.length, 64);
+          assert.ok(longTool.startsWith('mcp__' + serverName + '__'));
           const readParameters = { type: 'object', properties: {
             query: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
           } };
           const removeRead = register(read, readParameters);
           register(write);
           register(always);
+          register(longTool);
           const records = [
+            { key: 'restricted', serverName, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } },
             { key: 'fixture', name: 'Fixture', serverName: 'fixture', injectionMode: 'session' },
             { key: 'always', name: 'Always', serverName: 'always', injectionMode: 'always' },
           ];
@@ -83,6 +90,8 @@ test('session tools are hidden, activated per Agent, and guarded at dispatch', {
           })).results[0].result;
           assert.deepEqual(projectedNames(first), [always]);
           assert.equal(first.ctx.tools.get(read, first), undefined);
+          assert.equal(first.ctx.tools.get(longTool, first), undefined);
+          assert.equal((await dispatch(first, longTool)).isError, true);
           const discovered = readHostRegisteredTools(ctx.tools, (name) => name.startsWith('mcp__fixture__'));
           assert.deepEqual(Object.fromEntries(discovered.map(({ name, parameters }) => [name, parameters])), {
             [read]: readParameters,

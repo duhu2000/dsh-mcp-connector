@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   connectionRecordSchema,
+  connectionSnapshotSchema,
   normalizeConnectorDescriptor,
   normalizeConnectionRecord,
   serverRefSchema,
@@ -410,6 +411,69 @@ test('buildManualRecord: 局域网 HTTP 默认拒绝，仅显式授权的私有 
   assert.throws(() => buildManualRecord({ name: 'A', url: 'http://evil.example.com/stream', allowInsecurePrivateNetwork: true }), /protocol/);
   assert.throws(() => buildManualRecord({ name: 'Link local', url: 'http://169.254.169.254/latest', allowInsecurePrivateNetwork: true }), /protocol/);
   assert.throws(() => buildManualRecord({ name: 'A', url: 'ftp://x/stream' }), /protocol|invalid url/);
+});
+
+test('serverName is checked after normalization without truncating identities or display names', () => {
+  const url = 'https://example.test/mcp';
+  const boundary = 'a'.repeat(32);
+  const longer = boundary + '-another';
+  const record = buildManualRecord({ name: longer, serverName: boundary.toUpperCase(), url });
+  assert.equal(record.name, longer);
+  assert.equal(record.serverName, boundary);
+  assert.equal(record.key, 'custom-' + boundary);
+  assert.equal(buildManualRecord({ name: 'My     DB', url }).serverName, 'my-db');
+  assert.match(buildManualRecord({ name: '数据库', url }).serverName, /^srv-[a-f0-9]{16}$/);
+  for (const input of [{ url }, { transport: 'sse', url }, { transport: 'stdio', command: 'fixture' }]) {
+    for (const name of [boundary + 'b', 'a'.repeat(55), 'a'.repeat(80)]) {
+      assert.throws(() => buildManualRecord({ name, ...input }), /serverName.*32/);
+      assert.throws(() => buildManualRecord({ name: 'Display', serverName: name, ...input }), /serverName.*32/);
+      assert.throws(() => normalizeJsonImport({ mcpServers: { [name]: input } }), /serverName.*32/);
+      assert.throws(() => normalizeJsonImport({ connections: [{ name: 'Display', serverName: name, ...input }] }), /serverName.*32/);
+    }
+    const { records } = normalizeJsonImport({ mcpServers: { [longer]: { ...input, serverName: boundary } } });
+    assert.equal(records[0].key, 'json-' + boundary);
+    assert.equal(records[0].name, longer);
+  }
+});
+
+test('本机快照保留 stdio 启动确认和会话名单，手工与 JSON 导入不沿用授权', () => {
+  const record = {
+    ...buildManualRecord({ name: 'Reports', transport: 'stdio', command: 'node' }),
+    sourceTrust: 'remote', stdioLaunchConfirmed: true, stdioLaunchFingerprint: 'fixture',
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['session-a'] },
+  };
+  const snapshot = connectionSnapshotSchema.parse({
+    key: 'previous', reason: 'update', createdAt: 1, updatedAt: 1,
+    targetKeys: [record.key], records: [record], absentKeys: [],
+  });
+  const restored = normalizeConnectionRecord(snapshot.records[0]);
+  assert.equal(restored.sourceTrust, 'remote');
+  assert.equal(restored.stdioLaunchConfirmed, true);
+  assert.equal(restored.stdioLaunchFingerprint, 'fixture');
+  assert.equal(restored.injectionMode, 'session-allowlist');
+  assert.deepEqual(restored.sessionAllowlist, record.sessionAllowlist);
+  assert.throws(() => normalizeConnectionRecord({ ...restored, sessionAllowlist: undefined }), /sessionAllowlist/);
+
+  const [fromMap] = normalizeJsonImport({ mcpServers: { reports: record } }).records;
+  const [fromList] = normalizeJsonImport({ connections: [record] }).records;
+  for (const imported of [buildManualRecord(record), fromMap, fromList]) {
+    assert.equal(imported.sourceTrust, 'local');
+    assert.equal(imported.stdioLaunchConfirmed, undefined);
+    assert.equal(imported.stdioLaunchFingerprint, undefined);
+    assert.equal(imported.injectionMode, 'session-allowlist');
+    assert.deepEqual(imported.sessionAllowlist, { sessionIds: [] });
+  }
+});
+
+test('catalog and stored identities must already satisfy the Host serverName contract', () => {
+  const url = 'https://example.test/mcp';
+  const base = buildManualRecord({ name: 'Valid', url });
+  for (const serverName of ['x', 'A_-0'.repeat(8), '', 'a'.repeat(33), 'invalid.name', 'a b']) {
+    const accepted = ['x', 'A_-0'.repeat(8)].includes(serverName);
+    assert.equal(serverRefSchema.safeParse({ serverKey: 'main', serverName, url }).success, accepted);
+    assert.equal(connectionRecordSchema.safeParse({ ...base, serverName }).success, accepted);
+    if (!accepted) assert.throws(() => buildEntryConfig({ ...base, serverName }, new Map()), /serverName.*32/);
+  }
 });
 
 test('buildManualRecord: serverName 归一化', () => {

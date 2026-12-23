@@ -46,3 +46,16 @@ test('旧插件迁移预览复用已打开 domain，且摘要不泄露 token', a
   assert.equal(records[0].auth.grantKey, 'grant:new');
   assert.equal(records[0].key, 'qcc-company-company');
 });
+
+test('旧授权迁移需同时匹配旧服务地址与实际 OAuth 资源', () => {
+  const resource = legacy.entryResource;
+  const entry = resource + '?tools=lookup';
+  const candidate = { grant: { ...legacy, entryResource: entry }, connectorHint: 'qcc-company' };
+  const connector = { id: 'qcc-company', servers: [
+    { serverKey: 'lookup', url: entry, oauthResource: resource },
+    { serverKey: 'uncovered', url: resource, oauthResource: resource + '/other' },
+    { serverKey: 'unrelated', url: resource + '?tools=other', oauthResource: resource },
+  ] };
+  const [plan] = planLegacyMigration([candidate], [connector]);
+  assert.deepEqual(plan.connectionKeys, ['qcc-company-lookup']);
+});
