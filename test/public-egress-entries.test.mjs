@@ -196,7 +196,7 @@ function baseConfig(overrides = {}) {
   return {
     catalogUrl: '', catalogTtlMs: 3600_000, connectors: [], persistSecrets: true,
     entryPrefix: 'mcp', callbackTimeoutMs: 30_000, requestTimeoutMs: 5_000,
-    refreshSkewMs: 300_000, openBrowser: false, account: 'default', ...overrides,
+    refreshSkewMs: 300_000, openBrowser: false, account: 'default', __grantJournalDir: null, ...overrides,
   };
 }
 
@@ -213,6 +213,7 @@ test('定义下载入口：installFromUrl 经公网约束 dispatcher 下载并�
   clearProxyEnv(t);
   const hostnames = installPinnedFetch(t);
   const hits = [];
+  const methods = [];
   let origin;
   const fixtureServer = await startTlsFixture(t, async (req, res) => {
     hits.push({ method: req.method, url: req.url, host: req.headers.host });
@@ -226,6 +227,7 @@ test('定义下载入口：installFromUrl 经公网约束 dispatcher 下载并�
     }
     if (req.url === '/mcp' && req.method === 'POST') {
       const message = JSON.parse(await readBody(req) || '{}');
+      methods.push(message.method);
       if (message.id === undefined) { res.writeHead(202); res.end(); return; }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(message.method === 'tools/list'
@@ -245,6 +247,15 @@ test('定义下载入口：installFromUrl 经公网约束 dispatcher 下载并�
     assert.ok(hits.some((hit) => hit.url === '/card.json' && hit.host === `${TARGET_HOST}:${fixtureServer.port}`));
     assert.ok(hits.some((hit) => hit.url === '/mcp' && hit.method === 'POST'), '安装后自动 connect 的 MCP 请求也必须经过约束通道');
     assert.ok(host.loader.entries.has('mcp-pinned-download-main'), '自动连接应生成 Host 条目');
+    // main 的会话权限检查包装了 fetch，从插件入口验证包装后仍走受限通道。
+    const target = { connectorId: 'pinned-download' };
+    methods.length = 0;
+    const health = await host.tools.defs.get('mcp_connector_health_check').execute(target);
+    assert.equal(health.detail.items[0].connectionState, 'healthy', health.message);
+    assert.ok(methods.includes('initialize'));
+    const listed = await host.tools.defs.get('mcp_connector_tools_list').execute(target);
+    assert.equal(listed.ok, true, listed.message);
+    assert.ok(methods.includes('tools/list'));
     assert.ok(hostnames.length >= 2, '下载与自动建连各自在连接时通过 pinned lookup');
     assert.ok(hostnames.every((name) => name === TARGET_HOST), `只应用来解析目标域名: ${hostnames.join(',')}`);
   } finally {
@@ -279,6 +290,35 @@ test('凭据校验与健康检查入口（validateConnectionRecord(s)）走受�
   assert.ok(hostnames.length >= 2 && hostnames.every((name) => name === TARGET_HOST));
 });
 
+test('旧连接重启后按加载完成的目录区分本机配置和未知来源', async (t) => {
+  const host = makePluginContext();
+  t.after(async () => { for (const dispose of host.disposers) await dispose(); });
+  const respond = async (_url, options) => new Response(mcpInitializeBody(JSON.parse(options.body).id), {
+    headers: { 'content-type': 'application/json' },
+  });
+  const local = t.mock.method(globalThis, 'fetch', respond);
+  const remote = t.mock.fn(respond);
+  setPublicEgressTestHooks({ env: {}, fetchImpl: remote });
+  t.after(() => setPublicEgressTestHooks(null));
+  const connections = host.tables.get('connections');
+  const localUrl = 'http://127.0.0.1:8080/mcp';
+  const remoteUrl = 'https://remote.example.test/mcp';
+  for (const [id, url] of [['local', localUrl], ['unknown', remoteUrl]]) {
+    await connections.put(id, {
+      key: id, connectorId: id, name: id, kind: 'manual', serverKey: 'main', serverName: id,
+      transport: 'streamable-http', url, enabled: true, createdAt: 1, updatedAt: 1,
+    });
+  }
+  await apply(host.ctx, baseConfig({ connectors: [{
+    id: 'local', name: 'Local', auth: { mode: 'none' },
+    servers: [{ serverKey: 'main', serverName: 'local', url: localUrl, transport: 'streamable-http' }],
+  }] }));
+  const health = await host.tools.defs.get('mcp_connector_health_check').execute({});
+  assert.equal(health.ok, true, health.message);
+  assert.deepEqual(local.mock.calls.map(call => call.arguments[0]), [localUrl]);
+  assert.deepEqual(remote.mock.calls.map(call => call.arguments[0]), [remoteUrl]);
+});
+
 /* ───────────────────────── 3. 工具发现 ───────────────────────── */
 
 test('工具发现入口（listMcpTools）走受约束通道', async (t) => {
@@ -309,7 +349,7 @@ test('工具发现入口（listMcpTools）走受约束通道', async (t) => {
 
 /* ───────────────────────── 4. OAuth ───────────────────────── */
 
-test('OAuth 入口：资源/服务器元数据发现、DCR、换 token、刷新与撤销全部走受约束通道', async (t) => {
+async function startOAuthFixture(t) {
   clearProxyEnv(t);
   const hostnames = installPinnedFetch(t);
   const seen = [];
@@ -353,6 +393,11 @@ test('OAuth 入口：资源/服务器元数据发现、DCR、换 token、刷新�
     res.writeHead(404); res.end();
   });
   origin = fixtureServer.origin;
+  return { origin, hostnames, seen };
+}
+
+test('OAuth 入口：资源/服务器元数据发现、DCR、换 token、刷新与撤销全部走受约束通道', async (t) => {
+  const { origin, hostnames, seen } = await startOAuthFixture(t);
   const resource = await discoverProtectedResource(`${origin}/mcp`, 5000, { requirePublicEgress: true });
   assert.deepEqual(resource.authorizationServers, [origin]);
   const metadata = await discoverServerMetadata(origin, 5000, { requirePublicEgress: true });
@@ -383,6 +428,36 @@ test('OAuth 入口：资源/服务器元数据发现、DCR、换 token、刷新�
   }
   assert.ok(hostnames.length >= 6, `每个 OAuth 请求都应在连接时经过 pinned lookup，实际 ${hostnames.length}`);
   assert.ok(hostnames.every((name) => name === TARGET_HOST));
+});
+
+test('远端 OAuth 旧授权在启动刷新、最后一次断开撤销时沿用公网约束', async (t) => {
+  const { origin, seen, hostnames } = await startOAuthFixture(t);
+  const host = makePluginContext();
+  t.after(async () => { for (const dispose of host.disposers) await dispose(); });
+  const url = `${origin}/mcp`;
+  const grant = {
+    key: 'stored-grant', issuer: origin, clientId: 'pinned-client', scope: '', account: 'default',
+    accessToken: 'expired', accessTokenExpiresAt: 1, refreshToken: 'initial-refresh',
+    connectorIds: ['remote-oauth'], authorizedResources: [url], updatedAt: 1,
+  };
+  const record = {
+    key: 'remote-oauth-main', connectorId: 'remote-oauth', serverKey: 'main', serverName: 'remote-oauth',
+    name: 'OAuth', kind: 'oauth', transport: 'streamable-http', url,
+    auth: { mode: 'oauth', grantKey: grant.key }, enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  await host.tables.get('grants').put(grant.key, grant);
+  await host.tables.get('connections').put(record.key, record);
+  await apply(host.ctx, baseConfig());
+  const stored = await host.tables.get('grants').get(grant.key);
+  assert.equal(stored.refreshToken, 'pinned-refresh');
+  const disconnected = await host.webCall('disconnect', { key: record.key });
+  assert.equal(disconnected.ok, true, disconnected.message);
+  assert.equal(disconnected.detail.remoteRevocation, 'succeeded');
+  assert.deepEqual(seen, [
+    'GET /.well-known/oauth-authorization-server', 'POST /token',
+    'GET /.well-known/oauth-authorization-server', 'POST /revoke',
+  ]);
+  assert.deepEqual(hostnames, Array(4).fill(TARGET_HOST));
 });
 
 /* ───────────────────────── 5. legacy SSE ───────────────────────── */
@@ -438,7 +513,9 @@ test('代理路径无法验证时各入口统一拒绝并说明原因，不回�
   process.env.HTTPS_PROXY = 'http://127.0.0.1:9';
   t.after(() => { delete process.env.HTTPS_PROXY; });
   let fetchCalls = 0;
-  t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; return new Response('should-not-happen'); });
+  const fetchImpl = t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; return new Response('should-not-happen'); });
+  setPublicEgressTestHooks({ fetchImpl });
+  t.after(() => setPublicEgressTestHooks(null));
   const remoteRecord = {
     key: 'proxy-blocked', connectorId: 'proxy-blocked', serverKey: 'main', serverName: 'proxy-blocked',
     transport: 'streamable-http', url: 'https://proxy-blocked.example.test/mcp',

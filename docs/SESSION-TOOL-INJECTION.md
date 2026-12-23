@@ -20,10 +20,18 @@
 - 只有通过 Host 验证的浏览器所有者可以管理名单。面板按需请求客户端获准列出的会话元数据，保存新增项时校验 Host 会话头。插件不读取会话正文，不提供全局枚举接口。机器凭据、受限访问者或缺少可靠身份的旧版界面无法设置名单。
 - 工作区范围、连接停用、治理拒绝和 Host 审批继续生效。智能模式只能进一步限制访问。分叉、侧边会话和子代理均需单独授权，即使继承了智能模式也一样。更改受限连接、恢复相关快照或调整相关策略请在面板中操作。
 - 撤权会刷新活跃 Agent 并阻止后续派发。已发送给模型的历史和已经到达服务的请求无法撤回。脱敏导出不含名单，导入后需重选。本机快照可恢复完整名单，回滚前请核对授权。不要用不识别新模式的旧版插件直接打开含新记录或快照的存储。
-
+- 首次升级后请完整退出并重启使用该配置的 DSH Desktop 和 Web 宿主，避免旧版创建的客户端继续运行。之后停用或重载连接器时，受管客户端会随之停止。重载期间，即使已获授权的会话也需等待工具重新就绪。
+- 如提示工具可见性尚未同步，说明配置已保存，但部分活跃会话仍显示旧的工具列表。调用时会检查当前权限。在“已安装”中点击该连接的“重试同步”以刷新可见性。重试不会改写名单或创建快照。
+- 受限连接启动超时后，面板会先报告超时，宿主可能仍在后台清理新客户端或恢复原连接。在确认清理完成前，相关工具对所有会话保持不可用。请稍后核对连接状态。若工具一直没有恢复，请完整重启宿主并核对已保存的连接和名单。
 - 关闭持久化时，已保存在磁盘的连接仍沿用原名单。请先开启持久化，再修改长期权限或断开受限连接。新建的纯内存连接可设置名单，重启后连接和名单一起消失。
-- 本版本的多个 Host 共享同一 DSH 单文件 JSON 存储时，名单变更后，旧实例会拒绝受影响的调用和整个存储域的写入。请重新加载旧实例，再继续操作。派发会直接核对存储，其他进程的工具列表可能稍后刷新。请勿与旧版写入程序共用该文件。异常退出后如果持续提示存储被占用，先退出所有共用该存储的 Host，确认无写入进程后再清理同目录的 `mcp_connector.json.session-write.lock`。
-- 名单损坏时，插件保留原记录并阻止相应工具。无法确定归属时会阻止所有 MCP 业务工具。请先备份存储，修复异常记录或从可信备份恢复后重启。
+- 多个 Host 共享同一 DSH 单文件 JSON 存储时，请统一升级写入程序。每次保存连接都会更新本机记录的版本。即使中途改过的名单又恢复原样，旧实例也会拒绝受影响的调用和整个存储域的写入。批量变更中途启动的实例也需在操作结束后重新加载。派发会直接核对存储，其他进程的工具列表可能稍后刷新。
+- 共用 JSON 存储时，一台 Host 修改或回滚治理规则后，其他已打开的实例需要重载。重载前，这些旧实例会阻止连接器管理的工具调用和整个存储域的写入，避免用旧规则覆盖新规则。
+- 多条连接共用 OAuth 授权时，断开一条连接会等待正在挂载的引用确定后再决定是否撤销授权。如果授权已开始撤销，请等操作完成后重新连接，必要时重新登录。
+- 同一台机器上的 Host 共用 JSON 文件时，若写入进程异常退出，下次写入会在确认原进程已退出后自动回收写锁。运行时间长不会导致写锁被移除。旧版空锁文件或无法确认归属的锁会保留。
+- 如提示权限已保存但写锁清理异常，已保存的权限仍然生效。若后续保存持续提示存储被占用，先退出所有共用该存储的 Host。确认无写入进程并备份存储后，只清理同目录的 `mcp_connector.json.session-write.lock`（新版为目录，旧版为文件）。
+- 如提示会话权限变更尚未完成，请等待操作结束后重载。若所有 Host 退出后重新启动仍有提示，可能有未完成的回滚。请再次停止所有相关 Host，备份当前文件，从可信的完整存储备份恢复并核对授权。不要手工删除文件内的 `session_changes` 记录，否则可能启用只写入了一部分的配置。
+- 名单损坏时，插件保留原记录并阻止相应工具。无法确定归属时会阻止所有 MCP 业务工具。迁移旧授权会跳过涉及损坏记录的整组连接。无法确认全部引用时，断开其他连接会保留授权。请先备份存储，修复异常记录或从可信备份恢复后重启。
+- 直接批量导入 JSON 时，若不同条目生成相同的连接键，整批会在探测前被拒绝。例如 `Reports` 和 `reports` 会生成相同的键。请给它们设置规范化后仍不同的 `serverName`，再重新导入。
 
 ### Selected sessions only
 
@@ -33,19 +41,51 @@ Only an authenticated Host browser owner can edit this list. The picker uses Hos
 
 Workspace scope, governance, connection state, smart loading and Host approval still apply. Revocation blocks subsequent dispatch, including calls based on earlier tool definitions. It cannot recall past results or requests already sent. Redacted imports require a new selection. A protected local snapshot restores the original grants. Older builds may reject storage containing a new-mode connection or snapshot.
 
-With persistence off, existing disk-backed session policies are read-only. New in-memory connections and their lists expire on restart. When several Hosts running this version share one DSH JSON file, a policy change blocks affected calls and all writes from stale instances until reload. Dispatch checks storage directly. Tool lists in other processes may refresh later. Never mix writers from older builds. If a crash leaves a persistent lock, stop all Hosts sharing the file and confirm no writer remains before clearing `mcp_connector.json.session-write.lock`. Invalid records stay on disk. Repair them or restore a trusted backup before restarting.
+After upgrading, fully quit and restart each DSH Desktop and Web host using the profile to stop clients created by earlier versions. Disabling or reloading the connector then stops its managed clients. Even authorized sessions must wait for the tools to return after a reload.
+
+If tool visibility is out of sync, some active sessions still show an outdated tool list. Calls use the saved permissions. Under **Installed**, choose **Retry sync** on that connection to refresh visibility without rewriting the list or creating a snapshot.
+
+The panel can report a startup timeout while the Host is still cleaning up the new client or restoring the previous connection. Tools on the affected restricted connection stay unavailable to all sessions until cleanup is confirmed. Check the connection status again shortly. If access does not return, restart the Host and check the saved connection and session list.
+
+With persistence off, existing disk-backed session policies are read-only. New in-memory connections and their lists expire on restart. Invalid records stay on disk. Legacy migration skips the affected grant group. Disconnecting another connection preserves its grant if references cannot be verified. Repair damaged records or restore a trusted backup before restarting.
+
+Manage OAuth cards with restricted connections from the panel. Requests can share a sign-in, but each keeps its own permissions, target and workspace selection. Reauthorizing another card or consolidating grants at startup leaves disabled and session-restricted connections unchanged.
+
+Direct JSON imports reject the entire batch before probing servers if two entries produce the same connection key. For example, `Reports` and `reports` collide. Choose `serverName` values that remain distinct after normalization and retry.
+
+When several Hosts share one DSH JSON file, upgrade all writers together. Each connection save updates its local record version. Stale instances block affected calls and all writes to this storage domain, even if the list has returned to its original value. Reload stale instances and any instance started during a batch once the operation finishes. Dispatch checks storage directly. Tool lists in other processes may refresh later.
+
+After a governance change or rollback on one Host, reload the other instances sharing its JSON file. Until reloaded, those instances block connector-managed tool calls and writes to the storage domain to prevent stale rules from replacing the current policy.
+
+When connections share an OAuth grant, the connector defers the decision to revoke it until pending attachments finish. If revocation has already started, wait for it to finish, then reconnect and sign in again if asked.
+
+- When local Hosts share a JSON file, the next write can recover a lock after confirming that its owner process has exited. A long-running write keeps its lock. Older empty lock files and locks with an unknown owner stay in place.
+- If a save reports a lock cleanup warning, the saved permissions still apply. If later saves remain blocked, stop all Hosts sharing the file. Confirm no writer remains and back up the storage before clearing only `mcp_connector.json.session-write.lock` in the same folder. This is a directory in the current version and a file in older versions.
+- If a session access change is incomplete, wait for the operation to finish and reload. If the warning persists after restarting all Hosts, a rollback may be incomplete. Stop all affected Hosts again, back up the current file, restore a trusted full storage backup and verify permissions. Manually clearing `session_changes` could expose a partially written configuration.
 
 ## 在对话中激活
 
 以下操作只用于“按会话启用（实验）”。对话元工具 `mcp_connector_session_tools` 支持：
 
-1. `status`：查看当前会话的 revision、激活工具和到期时间。
-2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；不会执行业务工具。
+1. `status`：查看当前会话的 revision、激活工具和到期时间，以及当前工作区可见的会话连接目录（`connectionKey`、显示名、描述、工具计数）。
+2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；只给 `connectionKey` 即可分页浏览该连接的缓存工具，不必依赖可能重复或已改名的显示名；不会执行业务工具。
 3. `preview-activate`：预览精确工具集、TTL 和 `baseRevision`，不改变状态。
 4. `activate`：在用户已明确确认后，携带预览返回的 `expectedRevision`、精确 `publicNames` 和 `confirmed=true` 提交。
 5. `deactivate`：停用指定工具、某条连接的工具，或清空当前会话。
 
+插件在系统提示中只写入一条固定的发现提示（指向 `status` 的实时目录与 `connectionKey` 浏览），不写入任何工作区、连接或工具数据。Host 会把注册的段落作为 system 消息保留在会话历史中，因此动态目录只经 `status` 按请求返回：切换工作区或重命名连接后，历史里不会残留上一份目录文本。
+
+只提供 `connectionKey` 浏览时，使用 `limit` 控制每页数量，`offset` 为从 0 开始的非负安全整数。结果的 `total` 是当前可见缓存中的总数，`offset` 是本页起点；`nextOffset` 非空时可在相同筛选条件下用于下一页，为 `null` 表示没有下一页。缓存可能在翻页期间变化，因此分页不是快照。关键词搜索不使用此分页方式；工具名应以实际返回的精确 `publicName` 为准。
+
 激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。TTL 为 1–30 分钟，默认 30 分钟。
+
+### `/mcp` 命令
+
+`/mcp` 是用户在会话中显式执行的斜杠命令（模型不能代为触发），只管理“按会话启用（实验）”连接的临时激活：
+
+- `/mcp` 列出可见连接与可用分组；`/mcp add <selector>...`（兼容旧写法 `/mcp <selector>...`）激活；`/mcp drop` 撤销当前会话的全部临时激活；`/mcp drop <selector>...` 定向撤销。“指定会话可用”连接及其名单不受 `/mcp` 管理。
+- 选择器：`server:<serverName>` 只按可见连接的 serverName 精确匹配，不展开分组，也不匹配连接 key；`group:<别名>` 或 `@<别名>` 按分组别名展开（不区分大小写）；裸名依次按可见连接的 serverName、连接 key、分组别名兜底，存在同名时先命中的一项生效（例如同名连接与分组只激活该连接），需要明确语义时请使用 `server:`、`group:` 或 `@` 前缀。含空格、逗号或引号的选择器请加引号。
+- 用户显式执行 `server:`、`group:` 或 `@` 目标时，授权的是**该连接或该分组内当前 Host 已观测且治理策略允许的全部工具**，并非单个工具名；激活时按当时策略裁剪，后续变更仍经过每 Agent 限制与执行边界校验。这与上文 `mcp_connector_session_tools` 由模型按精确 `publicName` 搜索、预览、确认并激活的路径不同，仍受 TTL、Workspace、停用、治理 `deny` 与 Host 审批等全部边界约束。
 
 ## 安全边界
 
@@ -60,6 +100,7 @@ Host 已观察到
 ```
 
 - 会话激活只能收窄工具集，不能覆盖 Workspace 边界、治理 `deny`、连接停用或 Host 审批。
+- `search` 的缓存、发现统计和会话摘要按同一当前 Workspace 可见连接范围过滤；不可见或不存在的 `connectionKey` 返回相同的不存在或不可见错误，不暴露其他工作区的连接是否存在。
 - Host 通过每 Agent `tools.restrict()` 隐藏 schema/lookup/dispatch，并使用全局 `tools.guard()` 在执行边界再次校验。
 - 激活状态仅存在进程内存，按 Agent 实例隔离；会话销毁、TTL 过期、插件重启或 DSH 重启后清空。
 - 不保存用户消息、关键词、工具参数、Token、Header 或 OAuth Grant。

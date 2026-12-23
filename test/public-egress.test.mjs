@@ -196,6 +196,9 @@ test('NO_PROXY 直连请求使用受约束 dispatcher；字面量非公网目标
 });
 
 test('真实 HTTP 建连使用 lookup 校验后返回的已校验 IP，而不是再次解析域名', async (t) => {
+  const nativeFetch = t.mock.method(globalThis, 'fetch', () => {
+    throw new Error('受限请求不能混用 Node 内置 fetch 和依赖包的 Agent');
+  });
   const server = http.createServer((req, res) => res.end(`pinned-ip:${req.socket.localAddress}`));
   await new Promise((resolve) => server.listen(0, '127.0.0.2', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -217,6 +220,7 @@ test('真实 HTTP 建连使用 lookup 校验后返回的已校验 IP，而不是
   assert.equal(response.status, 200);
   assert.match(await response.text(), /^pinned-ip:127\.0\.0\.2/);
   assert.equal(lookups, 1, '一次建连只解析一次');
+  assert.equal(nativeFetch.mock.callCount(), 0);
 });
 
 test('TLS 使用原域名做 SNI 与证书校验，同时 socket 连到 lookup 返回的已校验 IP', async (t) => {

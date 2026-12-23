@@ -65,11 +65,12 @@ test('scheduleStatusRefresh 保留滚动，其余调用点保持默认归零', (
   assert.match(uiSource, /else await loadInstalled\(\{ preserveScroll: true \}\);/);
   const preservedCalls = uiSource.match(/loadInstalled\(\{ preserveScroll: true \}\)/g) ?? [];
   assert.equal(preservedCalls.length, 1, '只有 SSE 状态刷新走 preserveScroll');
-  const bareAwaitCalls = uiSource.match(/await loadInstalled\(\);/g) ?? [];
-  // 8 = 编辑配置 / 本地参数 / 重命名 / 迁移两处 / 继续确认（复审 P1-3）
-  // + 启用-停用开关与重新连接（确认后刷新真实挂载状态，第 6 轮复审）。
-  // 新增这两条仍不保留滚动：操作后回到列表顶部，用户能立刻看到连接状态变化。
-  assert.equal(bareAwaitCalls.length, 8, '编辑配置 / 本地参数 / 重命名 / 迁移两处 / 继续确认 / 启用开关 / 重新连接 仍不保留滚动');
+  const handler = name => uiSource.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0];
+  for (const action of ['submitReconfigure', 'submitLocalOverrides', 'submitRename', 'migrateLegacy', 'scanLegacy', 'confirmRecordLaunch', 'toggle']) {
+    assert.match(handler(action), /await loadInstalled\(\);/, action);
+  }
+  // 重新连接及其 stdio 确认分支均按当前页面刷新，已安装页仍走默认归零。
+  assert.match(handler('reconnect'), /else await refresh\(\);/);
   assert.match(uiSource, /function refresh\(\) \{ return view === 'tools' \? loadToolExplorer\(\) : view === 'market' \? loadMarket\(\) : loadInstalled\(\); \}/);
 });
 

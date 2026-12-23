@@ -272,6 +272,15 @@ test('disconnect revoke reuses the confirmed scope and reaches the server', asyn
   assert.ok(requests.some((r) => r === `${origin}/oauth/revoke`));
 });
 
+for (const status of [400, 500]) {
+  test(`OAuth revocation rejects HTTP ${status} instead of confirming revocation`, async (t) => {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'unsupported_token_type' }, { status }));
+    await assert.rejects(revokeRefreshToken('https://auth.example.com/revoke', {
+      clientId: 'mcp-test', refreshToken: 'refresh-to-revoke',
+    }), { name: 'OAuthError', httpStatus: status });
+  });
+}
+
 test('revoke without the persisted scope still fails closed before any request', async (t) => {
   const origin = 'http://192.168.1.10';
   let requests = 0;
@@ -344,6 +353,7 @@ function makePluginContext({ shared } = {}) {
   }
   const ctx = {
     loader: {
+      resolve(id) { return entries.get(id); },
       async create({ id, name, config, disabled }) { entries.set(id, { id, name, options: { config }, disabled }); },
       async update(id, patch) { Object.assign(entries.get(id) ?? {}, patch); },
       async remove(id) { entries.delete(id); },
@@ -369,21 +379,24 @@ function pluginConfig(journalDir) {
 }
 
 /** Mock 私网 OAuth 服务端：记录每个到达的请求，并回应发现、令牌、撤销与 MCP JSON-RPC。 */
-function mockPrivateOAuthServer(t) {
+function mockPrivateOAuthServer(t, { status = 200, noEndpoint = false, networkError = false } = {}) {
   const origin = PRIVATE_ORIGIN;
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (target, options = {}) => {
     const url = String(target);
     requests.push({ url, method: options.method ?? 'GET', body: options.body });
     if (url === `${origin}/oauth/token`) return Response.json(TOKEN_BODY);
-    if (url === `${origin}/oauth/revoke`) return new Response(null, { status: 200 });
+    if (url === `${origin}/oauth/revoke`) {
+      if (networkError) throw new TypeError('response lost');
+      return new Response(null, { status });
+    }
     if (url.includes('/.well-known/')) {
       return Response.json({
         issuer: origin,
         authorization_endpoint: `${origin}/oauth/authorize`,
         token_endpoint: `${origin}/oauth/token`,
         registration_endpoint: `${origin}/oauth/register`,
-        revocation_endpoint: `${origin}/oauth/revoke`,
+        ...(!noEndpoint && { revocation_endpoint: `${origin}/oauth/revoke` }),
       });
     }
     const request = JSON.parse(options.body ?? '{}');
@@ -424,11 +437,12 @@ async function authorizedConnection(t, grantKey) {
 }
 
 /** 模拟重启：连接记录留在 domain，授权只存在于真实 Grant journal。 */
-async function restartWithJournal(t, connection, grant) {
+async function restartWithJournal(t, connection, grant, sharedConnection) {
   const root = await mkdtemp(join(tmpdir(), 'mcp-custom-oauth-journal-'));
   await new GrantJournal({ rootDir: root }).put(grant);
   const connections = makeTable();
   await connections.put(connection.key, connection);
+  if (sharedConnection) await connections.put(sharedConnection.key, sharedConnection);
   const host = makePluginContext({ shared: { tables: new Map([['connections', connections], ['grants', makeTable()]]) } });
   const { apply } = await import('../lib/index.js');
   await apply(host.ctx, pluginConfig(root));
@@ -522,7 +536,63 @@ test('disconnect revoke from persisted journal reaches server', { timeout: 15000
 
     // 撤销后本地授权记录一并移除。
     assert.equal(await new GrantJournal({ rootDir: host.root }).get(grantKey), undefined);
+    assert.equal(result.detail.disconnected, true);
+    assert.equal(result.detail.localCredentialsRemoved, true);
+    assert.equal(result.detail.remoteRevocation, 'succeeded');
   } finally {
     await cleanup(host.root);
   }
 });
+
+for (const [scenario, options, expected] of [
+  ['HTTP 400', { status: 400 }, 'failed'],
+  ['HTTP 500', { status: 500 }, 'failed'],
+  ['a non-standard 204 response', { status: 204 }, 'unknown'],
+  ['lost response', { networkError: true }, 'unknown'],
+  ['no revocation endpoint', { noEndpoint: true }, 'not-attempted'],
+  ['no refresh token', { noToken: true }, 'not-attempted'],
+  ['a shared grant', { shared: true }, 'not-attempted'],
+  ['a local journal deletion failure', { deleteFails: true }, 'succeeded'],
+  ['a local table deletion failure', { tableFails: true }, 'succeeded'],
+]) {
+  test(`disconnect separates local removal and remote revocation for ${scenario}`, async (t) => {
+    const grantKey = 'grant:default:custom:lan:disconnect';
+    const connection = await authorizedConnection(t, grantKey);
+    const other = options.shared ? { ...connection, key: 'json-other', serverName: 'other' } : undefined;
+    const requests = mockPrivateOAuthServer(t, options);
+    const grant = journalGrant(grantKey, {
+      ...CONFIRMED_SCOPE, accessToken: 'access-current', accessTokenExpiresAt: Date.now() + 3_600_000,
+      ...(options.noToken && { refreshToken: '' }),
+    });
+    const host = await restartWithJournal(t, connection, grant, other);
+    t.after(() => cleanup(host.root));
+    if (options.deleteFails) {
+      t.mock.method(GrantJournal.prototype, 'delete', async () => { throw new Error('journal busy'); });
+    }
+    if (options.tableFails) {
+      const table = host.tables.get('grants');
+      await table.put(grantKey, grant);
+      t.mock.method(table, 'delete', async () => { throw new Error('table busy'); });
+    }
+
+    const disconnect = host.defs.get('mcp_connector_disconnect');
+    const result = await disconnect.execute({ key: connection.key }, {});
+    const retained = Boolean(options.shared || options.deleteFails);
+    assert.equal(host.tables.get('connections').get(connection.key), undefined);
+    assert.equal(host.entries.size, other ? 1 : 0);
+    assert.equal(Boolean(await new GrantJournal({ rootDir: host.root }).get(grantKey)), retained);
+    assert.equal(Boolean(host.tables.get('grants').get(grantKey)), Boolean(options.tableFails));
+    assert.equal(requests.filter(r => r.url === `${PRIVATE_ORIGIN}/oauth/revoke`).length,
+      expected === 'not-attempted' ? 0 : 1);
+    if (other) await disconnect.execute({ key: other.key }, {});
+    assert.equal(result.ok, true, result.message);
+    if (expected !== 'succeeded') assert.doesNotMatch(result.message, /已撤销授权/);
+    assert.equal(result.detail.disconnected, true);
+    assert.equal(result.detail.localCredentialsRemoved, !retained && !options.tableFails);
+    if (options.deleteFails || options.tableFails) {
+      assert.equal(result.detail.localCleanupFailed, true);
+      assert.match(result.message, /无法确认本机凭据已清理/);
+    }
+    assert.equal(result.detail.remoteRevocation, expected);
+  });
+}
