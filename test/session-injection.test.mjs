@@ -14,8 +14,8 @@ function sessionHost(initialNames) {
   const guards = new Set();
   const listeners = new Map();
   const agents = [];
-  const emit = (event, payload = {}) => {
-    for (const listener of listeners.get(event) ?? []) listener(payload);
+  const emit = (event, payload = {}, ...rest) => {
+    for (const listener of listeners.get(event) ?? []) listener(payload, ...rest);
   };
   const ctx = { tools: {
     definitions() { definitionsCalls += 1; return names.map((name) => ({ name })); },
@@ -497,4 +497,63 @@ test('窗口内用最新 revision 重新激活，刷新后新激活仍有效（#
   assert.deepEqual([...host.denied(agent)], []);
   assert.equal(guard({ name: read, agent }), undefined);
   controller.dispose();
+});
+
+test("turn-idle authorizations survive long rounds, restart only on end, and remain agent-local", (t) => {
+  const name = "mcp__acme__read";
+  const host = sessionHost([name]);
+  const lead = host.makeAgent("lead");
+  const child = host.makeAgent("child");
+  const current = new Map();
+  for (const agent of [lead, child]) {
+    agent.session = { id: agent.id, firstLiveSeq: 0, seq: 0, isOwnSeq: (seq) => seq >= 0 && seq < agent.session.seq };
+    current.set(agent.session, { openTurnStartSeq: null, lastTurn: 0 });
+  }
+  host.agentCtx.agents.get = (id) => host.agents.find((agent) => agent.id === id);
+  host.agentCtx.agents.turnBoundaryOf = (session) => current.get(session);
+  let wall = 7_000_000, tick = 500;
+  const endOrBegin = (agent, type, turn, seq, notify = true) => {
+    agent.session.seq = seq + 1;
+    current.set(agent.session, { lastTurn: turn, openTurnStartSeq: type === "turn/start" ? seq : null });
+    if (notify) host.emit("session/event", agent.session, { type, seq, data: { turn } });
+  };
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [{ key: "acme", name: "Acme", serverName: "acme", injectionMode: "session" }],
+    idleMinutes: 60, now: () => wall, monotonicNow: () => tick,
+  });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const args = { connectionKey: "acme", publicNames: [name] };
+  endOrBegin(lead, "turn/start", 1, 0);
+  const plan = controller.previewActivation(lead, args);
+  assert.equal(plan.expiryMode, "turn-idle");
+  assert.equal(plan.idleMinutes, 60);
+  assert.equal(plan.expiresAt, null);
+  assert.throws(() => controller.previewActivation(lead, { ...args, ttlMinutes: 30 }));
+  controller.activate(lead, { ...args, expectedRevision: plan.baseRevision, confirmed: true });
+  const guard = [...host.guards][0];
+  assert.equal(guard({ name, agent: lead }), undefined);
+  assert.notEqual(guard({ name, agent: child }), undefined);
+  tick += 90 * 60_000;
+  wall += 90 * 60_000;
+  endOrBegin(child, "turn/start", 1, 0);
+  endOrBegin(child, "turn/end", 1, 1);
+  assert.equal(controller.status(lead).active[0].expiresAt, null);
+  assert.equal(guard({ name, agent: lead }), undefined);
+  endOrBegin(lead, "turn/end", 1, 2);
+  const idle = controller.status(lead);
+  assert.equal(idle.active[0].expiresAt, wall + 60 * 60_000);
+  const duplicate = controller.activate(lead, { ...args, expectedRevision: idle.revision, confirmed: true });
+  assert.equal(duplicate.revision, idle.revision);
+  assert.equal(duplicate.active[0].expiresAt, idle.active[0].expiresAt);
+  tick += 60 * 60_000 - 1;
+  wall -= 10000; // Wall time changes must not expire or renew a grant.
+  assert.equal(controller.status(lead).active[0].expiresAt, wall + 1);
+  endOrBegin(lead, "turn/start", 2, 3);
+  assert.equal(controller.status(lead).active[0].phase, "in-turn");
+  endOrBegin(lead, "turn/end", 2, 4, false); // Missing notification must not become an unlimited grant.
+  assert.notEqual(guard({ name, agent: lead }), undefined);
+  assert.equal(controller.status(lead).activeCount, 0);
+  endOrBegin(lead, "turn/start", 3, 5);
+  assert.notEqual(guard({ name, agent: lead }), undefined);
 });
