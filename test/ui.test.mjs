@@ -63,7 +63,11 @@ test('首次连接参数入口仅展示于无凭据 stdio；失败留在原表�
   const connectEnd = uiSource.indexOf('    confirmConnect()', connectStart);
   const connect = uiSource.slice(connectStart, connectEnd);
   assert.match(connect, /localOverrides \? \{ localOverrides \} : \{\}/);
-  assert.ok(connect.indexOf('if (r.ok) {') < connect.indexOf('closeModal();'));
+  // 连接成功才关闭弹窗并进入后续流程；失败必须留在原表单（复审 P1-3 新增的
+  // 「被门禁拦下 → 就地确认」分支会在成功重试后再关闭，语义不变）。
+  const okBranch = connect.indexOf('if (r.ok) {');
+  assert.ok(okBranch > 0, '连接流程必须保留 if (r.ok) 分支');
+  assert.ok(connect.indexOf('closeModal();', okBranch) > okBranch, '成功分支内必须先 closeModal 再继续');
 });
 
 test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍可选择始终注入', () => {
@@ -626,8 +630,9 @@ test('连接、配置、导入或 URL 安装成功后显示克制的社区入口
   assert.match(uiSource, /\$\{t\('参与贡献'\)\}<\/a>/);
   assert.match(uiSource, /\$\{communityCtaHtml\(\)\}/);
   assert.match(connectSource, /if \(r\.ok\) \{\s*markCommunityCtaEligible\(\);/);
-  assert.equal((configureSource.match(/call\('configure'/g) || []).length, 2, '市场配置和自定义配置都必须受测');
-  assert.equal((configureSource.match(/markCommunityCtaEligible\(\);/g) || []).length, 2, '两种配置成功后都应显示 CTA');
+  // 3 = 市场配置 + 自定义配置 + 市场凭据路径确认 stdio 启动命令后的重试。
+  assert.equal((configureSource.match(/call\('configure'/g) || []).length, 3, '市场配置、自定义配置与确认后重试都必须受测');
+  assert.equal((configureSource.match(/markCommunityCtaEligible\(\);/g) || []).length, 3, '两种配置成功以及确认后重试成功都应显示 CTA');
   assert.match(importSource, /call\('enableJsonImport'[\s\S]*?if \(!result\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.match(installFromUrlSource, /call\('installFromUrl'[\s\S]*?if \(!r\.ok\)[\s\S]*?markCommunityCtaEligible\(\);/);
   assert.doesNotMatch(uiSource, /openModal\([^\n]*连接顺利/);
