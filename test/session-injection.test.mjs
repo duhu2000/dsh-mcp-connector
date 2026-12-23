@@ -410,6 +410,42 @@ test('按会话连接默认隐藏，精确激活仅影响当前 Agent', () => {
   controller.dispose();
 });
 
+test('status 在定时器前清理过期激活时同步隐藏工具，保留尚未到期的激活', (t) => {
+  const read = 'mcp__acme__read';
+  const write = 'mcp__acme__write';
+  const host = sessionHost([read, write]);
+  const agent = host.makeAgent('first');
+  let clock = 1_000;
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [{ key: 'acme', name: 'Acme', serverName: 'acme', injectionMode: 'session' }],
+    now: () => clock,
+  });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const [guard] = host.guards;
+  const activate = (name, ttlMinutes, expectedRevision) => controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [name], ttlMinutes, expectedRevision, confirmed: true,
+  });
+  const first = activate(read, 1, 0);
+  const both = activate(write, 2, first.revision);
+  assert.equal(host.denied(agent).size, 0);
+
+  clock += 60_000;
+  const remaining = controller.status(agent);
+  assert.equal(remaining.revision, both.revision + 1);
+  assert.deepEqual(remaining.active.map(item => item.publicName), [write]);
+  assert.deepEqual([...host.denied(agent)], [read]);
+  assert.match(guard({ name: read, agent }), /未在当前会话激活或已过期/);
+  assert.equal(guard({ name: write, agent }), undefined);
+
+  host.resetDefinitionsCalls();
+  assert.equal(controller.status(agent).revision, remaining.revision);
+  assert.equal(host.definitionsCalls, 1, '状态未变时不额外刷新 Host 工具列表');
+  clock += 60_000;
+  assert.equal(controller.status(agent).activeCount, 0);
+  assert.deepEqual(host.denied(agent), new Set([read, write]));
+});
+
 test('激活需要确认和最新 revision，且不能越过作用域或治理拒绝', () => {
   const allowed = 'mcp__acme__read';
   const governed = 'mcp__acme__delete';
