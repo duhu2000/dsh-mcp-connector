@@ -525,7 +525,7 @@
   .import-state { display: inline-block; border-radius: 5px; padding: 1px 6px; background: var(--bg); color: var(--text-2); font-size: 12px; }
   .import-state.ready { background: var(--ok-bg); color: var(--ok); }
   .import-state.invalid { background: var(--bad-bg); color: var(--bad); }
-  .import-state.conflict { background: var(--warn-bg); color: var(--warn); }
+  .import-state.conflict, .import-state.pending { background: var(--warn-bg); color: var(--warn); }
   .import-target { display: block; overflow-wrap: anywhere; }
   .import-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin: 12px 0; }
   @media (max-width: 640px) {
@@ -1166,6 +1166,11 @@
       "指定会话可用": "Selected sessions only",
       "会话允许列表": "Session allowlist",
       "管理会话": "Manage sessions",
+      "配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。": "Settings saved. Tool visibility is out of sync in some active sessions. Calls still use the current permissions. Retry sync.",
+      "重试同步": "Retry sync",
+      "工具可见性待同步": "Visibility sync pending",
+      "快照已恢复，部分会话的工具可见性尚未同步。请在“已安装”中点击“重试同步”。": "Snapshot restored. Tool visibility is out of sync in some sessions. Under Installed, choose Retry sync.",
+      "已同步此连接的工具可见性": "Tool visibility is now in sync for this connection.",
       "添加当前会话": "Add current session",
       "当前会话": "Current session",
       "子代理": "Subagent",
@@ -1283,7 +1288,7 @@
       "验证并安装": "Verify and install",
       "适合私有、内网或暂未上架的 MCP Server。凭据只写入 DSH 本机 storage domain。": "For private, intranet, or not-yet-listed MCP servers. Credentials are written only to this DSH host's storage domain.",
       "名称（必填）": "Name (required)",
-      "（工具前缀）": " (tool prefix)",
+      "（工具前缀，最多 32 个字符）": " (tool prefix, up to 32 characters)",
       "传输方式": "Transport",
       "Streamable HTTP（兼容 SSE）": "Streamable HTTP (SSE compatible)",
       "stdio（本地进程）": "stdio (local process)",
@@ -3273,6 +3278,7 @@
     const enabled = r.enabled !== false;
     const injectionMode = r.injectionMode ?? 'always';
     const injectionIssue = sessionInjectionIssueText(r);
+    const injectionUnavailable = injectionIssue && !r.sessionVisibilityPending;
     const diagnostic = r.diagnostic
       ? `<div class="rdiag">${esc(t('{stage} · {code}：{message}；建议：{action}', { stage: r.diagnostic.stageLabel || r.diagnostic.stage, code: r.diagnostic.code, message: r.diagnostic.message, action: r.diagnostic.action }))}${r.lastSuccessfulAt ? esc(t('；最近成功：{at}', { at: new Date(r.lastSuccessfulAt).toLocaleString(t.locale, { hour12: false }) })) : ''}</div>`
       : '';
@@ -3284,12 +3290,13 @@
         ${r.prompts?.length ? scenarioButton(r.key, r.prompts) : ''}
         ${injectionMode === 'session-allowlist' ? `<button class="btn ghost" type="button" onclick="window.__mcp.editSessionAllowlist(${keyJs})">${t('管理会话')}</button>
           ${r.sessionAllowlistEmpty ? `<div class="rdiag">${t('全部会话不可用，请重新选择会话')}</div>` : ''}` : ''}
-        ${injectionMode !== 'always' && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
+        ${(injectionMode !== 'always' || r.sessionVisibilityPending) && injectionIssue ? `<div class="rdiag">${esc(injectionIssue)}</div>` : ''}
+        ${r.sessionVisibilityPending ? `<button class="btn ghost" type="button" onclick="window.__mcp.retrySessionVisibility(${keyJs}, this)">${t('重试同步')}</button>` : ''}
       </div>
       <select class="injection-select" aria-label="${t('{name} 工具注入模式', { name: esc(r.name) })}" title="${esc(injectionIssue || (injectionMode === 'session-allowlist' ? t('仅限指定会话，无需临时激活') : t('按会话模式不会断开连接，只会默认隐藏业务工具 schema')))}" onchange="window.__mcp.changeInjectionMode(${keyJs}, this.value, this)">
         <option value="always" ${injectionMode === 'always' ? 'selected' : ''}>${t('始终注入')}</option>
-        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
-        <option value="session-allowlist" ${injectionMode === 'session-allowlist' ? 'selected' : ''} ${injectionIssue ? 'disabled' : ''}>${t('指定会话可用')}</option>
+        <option value="session" ${injectionMode === 'session' ? 'selected' : ''} ${injectionUnavailable ? 'disabled' : ''}>${t('按会话启用（实验）')}</option>
+        <option value="session-allowlist" ${injectionMode === 'session-allowlist' ? 'selected' : ''} ${injectionUnavailable ? 'disabled' : ''}>${t('指定会话可用')}</option>
       </select>
       <label class="switch" title="${t(enabled ? '停用' : '启用')}" aria-label="${t(enabled ? '停用' : '启用')} ${esc(r.name)}">
         <input type="checkbox" ${r.pendingAuthorization ? 'disabled' : ''} ${enabled ? 'checked' : ''} onchange="window.__mcp.toggle(${keyJs}, this.checked)">
@@ -3443,9 +3450,9 @@
       const success = leaving
         ? t('工具注入模式已更新为“{mode}”', { mode: injectionModeName(mode) })
         : t('已保存会话允许列表，已选择 {count} 个会话', { count: selected.size });
-      showToast(saved.ok ? success : saved.message, saved.ok);
+      showToast(saved.ok ? success : t(saved.message), saved.ok);
       if (root.isConnected) {
-        if (saved.ok) closeModal();
+        if (saved.ok || saved.detail?.saved) closeModal();
         else preview.disabled = false;
       }
       await refresh();
@@ -3453,6 +3460,7 @@
   }
 
   function sessionInjectionIssueText(record) {
+    if (record.sessionVisibilityPending) return t('配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。');
     const capabilities = record.sessionInjectionMissingCapabilities;
     if (!capabilities?.length) return record.sessionInjectionIssue || '';
     const labels = {
@@ -3809,7 +3817,7 @@
       <p class="field-help">${t('适合私有、内网或暂未上架的 MCP Server。凭据只写入 DSH 本机 storage domain。')}</p>
       ${scopeFieldHtml()}
       <div class="form-row"><div><label for="cfg-name">${t('名称（必填）')}</label><input id="cfg-name" value="${esc(preset.name || '')}" placeholder="${t('连接显示名')}" /></div>
-      <div><label for="cfg-sname">serverName${t('（工具前缀）')}</label><input id="cfg-sname" value="${esc(server.serverName || '')}" placeholder="my-server" /></div></div>
+      <div><label for="cfg-sname">serverName${t('（工具前缀，最多 32 个字符）')}</label><input id="cfg-sname" value="${esc(server.serverName || '')}" placeholder="my-server" /></div></div>
       <label for="cfg-transport">${t('传输方式')}</label><select id="cfg-transport" onchange="window.__mcp.syncTransportFields()"><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE (HTTP + SSE)</option><option value="stdio">${t('stdio（本地进程）')}</option></select>
       <div id="cfg-http-fields">
         <p class="field-help">${t('只需填写 MCP 地址。检测到 OAuth 后保存为待身份验证，再由你点击授权；无需市场卡片地址。')}</p><label for="cfg-url">${t('MCP URL（必填）')}</label><input id="cfg-url" type="url" value="${esc(server.url || '')}" placeholder="https://example.com/mcp" />
@@ -4143,12 +4151,29 @@
       call('setEnabled', { key, enabled }).then((r) => showToast(r.message, r.ok));
     },
     async reconnect(key) {
+      const openDetailLoadId = detailLoadId;
       const r = await call('reconnect', { key }, { timeoutMs: 30_000 });
       showToast(r.message, r.ok);
-      if (r.detail?.connectorId) await refreshConnectionUi(r.detail.connectorId);
+      const connectorId = r.detail?.connectorId;
+      const stillOpen = () => connectorId && openDetailLoadId === detailLoadId && isDetailOpenFor(connectorId);
+      // Keep the original detail scope, but only ask the reconnected server
+      // for a fresh tool list. Other entries use their cached observations.
+      if (r.ok && stillOpen()) {
+        await call('toolsList', { connectorId, connectionKey: key, ...workspaceParams() });
+      }
+      if (view === 'market') await loadMarket({ checkHealth: false });
       else await refresh();
+      if (stillOpen()) await refreshOpenToolDetail();
     },
     editSessionAllowlist,
+    async retrySessionVisibility(key, button) {
+      button.disabled = true;
+      try {
+        const result = await call('retrySessionVisibility', { key });
+        showToast(result.ok ? t('已同步此连接的工具可见性') : t(result.message), result.ok);
+        await refresh();
+      } finally { button.disabled = false; }
+    },
     async changeInjectionMode(key, mode, select) {
       const previous = installedItems.find(item => item.key === key)?.injectionMode ?? 'always';
       if (previous === 'session-allowlist' || mode === 'session-allowlist') {
@@ -4165,10 +4190,10 @@
       }
       select.disabled = true;
       const result = await call('setInjectionMode', { key, mode });
-      showToast(result.message, result.ok);
-      if (!result.ok) select.value = previous;
+      showToast(t(result.message), result.ok);
+      if (!result.ok && !result.detail?.saved) select.value = previous;
       select.disabled = false;
-      if (result.ok) await refresh();
+      if (result.ok || result.detail?.saved) await refresh();
     },
     async disconnect(key) {
       if (!await confirmDialog({
@@ -4250,8 +4275,14 @@
       setModalBusy(true, t('正在原子恢复…'));
       const result = await call('restoreSnapshot', { snapshotId });
       setModalBusy(false);
-      showToast(result.message, result.ok);
-      if (result.ok) { closeModal(); await refresh(); }
+      const pending = result.ok && result.detail?.visibilityPending;
+      showToast(pending ? t('快照已恢复，部分会话的工具可见性尚未同步。请在“已安装”中点击“重试同步”。') : result.message,
+        result.ok && !pending);
+      if (result.ok) {
+        closeModal();
+        if (pending) { view = 'installed'; syncTabs(); }
+        await refresh();
+      }
     },
     formatImportJson(silent = false) {
       const input = $('#import-json');
@@ -4433,10 +4464,17 @@
         setModalBusy(false);
         if (!result.ok) { showModalError(result.message); return; }
         markCommunityCtaEligible();
-        const connections = result.detail.connections;
+        const { keys = [], connections, visibilityPendingKeys } = result.detail;
+        const pending = new Set(visibilityPendingKeys);
+        const rows = connections.map((item, index) => {
+          const state = item.pendingAuthorization ? t('待身份验证') : t('已启用');
+          const warning = pending.has(keys[index])
+            ? ` <span class="import-state pending">${esc(t('工具可见性待同步'))}</span>` : '';
+          return `<li><strong>${esc(item.name)}</strong> · ${esc(state)}${warning}</li>`;
+        });
         renderImportModal(t('导入结果'), `<div class="import-review">
           <p class="form-note">${esc(result.message)}</p>
-          <ul class="import-review-list">${connections.map(item => `<li><strong>${esc(item.name)}</strong> · ${esc(item.pendingAuthorization ? t('待身份验证') : t('已启用'))}</li>`).join('')}</ul>
+          <ul class="import-review-list">${rows.join('')}</ul>
           </div><div class="m-actions"><button class="btn" type="button" onclick="window.__mcp.closeModal()">${t('完成')}</button></div>`);
         importReview = null;
         view = 'installed';
@@ -4495,7 +4533,7 @@
       await window.__mcp.showDetail(record.connectorId, {
         id: record.connectorId, connectionKey: key, name: record.name, icon: '🔌',
         ...(options?.scenarioId ? { prompts: record.prompts, promptVariables: record.promptVariables } : {}),
-        authMode: record.authMode, connected: [record], connectionState: record.connectionState, diagnostic: record.diagnostic,
+        authMode: record.authMode, connected: [key], connectionState: record.connectionState, diagnostic: record.diagnostic,
         sessionInjectionIssue: sessionInjectionIssueText(record),
         servers: [{ transport: record.transport }],
         description: options?.scenarioId ? record.serverName : t('本机连接的工具发现与参数详情；不会执行工具。'),
@@ -4737,9 +4775,8 @@
   });
   $('#detail-try-btn').addEventListener('click', async () => {
     if (detailReconnectKey) {
-      const key = detailReconnectKey;
-      detailReconnectKey = '';
-      await window.__mcp.reconnect(key);
+      // A timeout or pending stdio registration must leave a single-key retry.
+      await window.__mcp.reconnect(detailReconnectKey);
       return;
     }
     if (detailNeedsReconfigure) {
@@ -4764,6 +4801,11 @@
       }
       if (detailFailureState === 'reauth' && detailConnector?.authMode === 'oauth2-pkce') {
         await window.__mcp.reauthorize(detailConnector.id);
+        return;
+      }
+      if (detailConnector?.connectionKey) {
+        const scenarioId = $('#detail-prompts details[open]')?.dataset?.scenario;
+        await window.__mcp.showConnectionTools(detailConnector.connectionKey, { scenarioId });
         return;
       }
       const id = detailConnector?.id;
@@ -4839,8 +4881,12 @@
       detailFailureState = result.detail.connectionState || 'unknown';
       const label = t(detailFailureState === 'healthy' ? '已连接' : detailFailureState === 'reauth' ? '凭据已失效'
         : detailFailureState === 'unknown' ? '状态尚未确认' : detailFailureState === 'degraded' ? '部分服务可用' : '当前连接异常');
-      detailNeedsReconfigure = !pending && detailFailureState !== 'healthy';
-      detailReconnectKey = '';
+      if (detailFailureState === 'healthy' || detailFailureState === 'reauth' || detailConnector.connectionComplete === false) {
+        detailReconnectKey = '';
+      } else if (detailFailureState === 'unknown') {
+        detailReconnectKey ||= detailConnector.connectionKey || detailConnector.connected?.[0] || '';
+      }
+      detailNeedsReconfigure = Boolean(detailReconnectKey) || (!pending && detailFailureState !== 'healthy');
       $('#detail-vendor').textContent = detailConnector.vendor ? `${detailConnector.vendor} · ${label}` : label;
       $('#detail-try-btn').textContent = detailTryLabel(detailNeedsReconfigure ? t('🔄 重新检查') : t('try'));
     }

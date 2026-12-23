@@ -144,6 +144,11 @@ jobs:
         run: >-
           node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
           test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs
+      - name: Check session allowlist changes with the DSH JSON backend
+        if: matrix.host == '0.3.0-rc.4'
+        env:
+          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+        run: node --test --test-name-pattern="session allowlist" test/plugin-flow.test.mjs
 
   smart-host:
     name: Smart mode Host (${{ matrix.os }}, 0.2.2-rc.1)

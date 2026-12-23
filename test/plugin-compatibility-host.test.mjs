@@ -10,6 +10,22 @@ import { pathToFileURL } from 'node:url';
 // No plugin code, credentials or user profile are needed to reproduce #352.
 const anchor = process.env.DSH_HOST_INTEGRATION_ANCHOR;
 const hostVersion = process.env.DSH_SESSION_HOST_VERSION;
+test('published DSH MCP client and connector agree on serverName boundaries for both transports', {
+  skip: !anchor || !hostVersion,
+}, async () => {
+  const { serverRefSchema } = await import('../lib/schema.js');
+  const { Config } = await import(pathToFileURL(createRequire(anchor).resolve('@deepseek-ai/dsh-mcp-client')).href);
+  for (const options of [{ transport: 'stdio', command: 'fixture' },
+    { transport: 'streamable-http', url: 'https://example.test/mcp' }]) {
+    for (const serverName of ['x', 'A_-0'.repeat(8), '', 's'.repeat(33), 's'.repeat(55), 'invalid.name']) {
+      const input = { ...options, serverName };
+      const accepted = serverRefSchema.safeParse({ ...input, serverKey: 'main' }).success;
+      if (accepted) assert.equal(Config(input).serverName, serverName);
+      else assert.throws(() => Config(input));
+    }
+  }
+});
+
 test('DSH 0.3 composes the connector bundle without a version exemption', {
   skip: !anchor || !hostVersion,
 }, async (t) => {

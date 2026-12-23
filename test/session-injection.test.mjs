@@ -5,6 +5,7 @@ import {
   normalizeInjectionMode,
 } from '../lib/session-injection.js';
 import { isSessionAllowed } from '../lib/session-allowlist.js';
+import { publicToolName } from '../lib/governance.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -50,6 +51,30 @@ function sessionHost(initialNames) {
     resetDefinitionsCalls() { definitionsCalls = 0; },
   };
 }
+
+test('empty allowlists deny long tool names at every supported length and stale truncated aliases', () => {
+  const records = Array.from({ length: 32 }, (_, i) => 's'.repeat(i + 1)).concat(['x'.repeat(45), 'x'.repeat(46), 'y'.repeat(55), 'z'.repeat(63)])
+    .map(serverName => ({ key: serverName, serverName, injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } }));
+  const names = records.map(({ serverName }) => publicToolName(serverName, 'tool'.repeat(32)));
+  const other = 'mcp__other__lookup';
+  const host = sessionHost([...names, other]);
+  const agent = host.makeAgent('A');
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => records });
+  controller.mountAgents(host.agentCtx);
+  try {
+    const [guard] = host.guards;
+    for (const [index, name] of names.entries()) {
+      assert.equal(name.length, 64);
+      // At 45 the hash separator supplies the second underscore.
+      const serverName = records[index].serverName;
+      assert.equal(name.startsWith('mcp__' + serverName + '__'), serverName.length <= 45);
+      assert.ok(host.denied(agent).has(name), name);
+      assert.ok(guard({ name, agent }), name);
+    }
+    assert.equal(host.denied(agent).has(other), false);
+    assert.ok(!guard({ name: other, agent }));
+  } finally { controller.dispose(); }
+});
 
 test('injectionMode 旧连接默认 always，未知值拒绝', () => {
   assert.equal(normalizeInjectionMode(), 'always');
@@ -122,6 +147,131 @@ test('allowlist masks new tools synchronously, never uses TTL and revokes live A
   controller.refresh();
   assert.deepEqual([...host.denied(b)], [read, write]);
   assert.ok(guard({ name: read, agent: b }));
+  controller.dispose();
+});
+
+test('visibility pending tracks the affected connection while dispatch stays guarded until retry', () => {
+  const read = 'mcp__reports__read', other = 'mcp__reports2__write';
+  const host = sessionHost([read, other]);
+  const a = host.makeAgent('A'), b = host.makeAgent('B');
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'always' };
+  const previous = { key: 'other', serverName: 'reports2', injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
+  const changes = [];
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [record, previous],
+    onVisibilityChange: (...args) => changes.push(args),
+  });
+  controller.mountAgents(host.agentCtx);
+  const restrict = b.ctx.tools.restrict;
+  b.ctx.tools.restrict = () => { throw new Error('Host cannot install a layer'); };
+  Object.assign(record, { injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } });
+  controller.refresh();
+  assert.deepEqual([...host.denied(a)].sort(), [read, other].sort());
+  assert.deepEqual([...host.denied(b)], [other], 'retain the previous restriction');
+  assert.ok([...host.guards][0]({ name: read, agent: b }));
+  assert.equal(controller.visibilityPending(record), true);
+  assert.equal(controller.visibilityPending(previous), false);
+  assert.doesNotThrow(() => controller.assertAvailable());
+  controller.refresh();
+  assert.deepEqual(changes, [[]], 'same unresolved issue does not notify again or disclose identity');
+  b.ctx.tools.restrict = restrict;
+  controller.refresh();
+  assert.deepEqual([...host.denied(b)].sort(), [read, other].sort());
+  assert.equal(controller.visibilityPending(record), false);
+  assert.deepEqual(changes, [[], []]);
+  controller.dispose();
+});
+
+test('visibility pending retries failed removal of an old mask after switching to always', () => {
+  const name = 'mcp__reports__read';
+  const host = sessionHost([name]);
+  const agent = host.makeAgent('A');
+  let blocked = true;
+  const restrict = agent.ctx.tools.restrict;
+  agent.ctx.tools.restrict = filter => {
+    const remove = restrict(filter);
+    return () => {
+      if (blocked) throw new Error('cannot remove');
+      remove();
+    };
+  };
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  controller.mountAgents(host.agentCtx);
+  record.injectionMode = 'always';
+  delete record.sessionAllowlist;
+  controller.refresh();
+  assert.equal(controller.visibilityPending(record), true);
+  assert.deepEqual([...host.denied(agent)], [name]);
+  blocked = false;
+  controller.refresh();
+  assert.equal(controller.visibilityPending(record), false);
+  assert.deepEqual([...host.denied(agent)], []);
+  controller.dispose();
+});
+
+test('visibility pending clears on disposal of the last affected Agent and on tool removal', () => {
+  const name = 'mcp__reports__read';
+  const host = sessionHost([name]);
+  const agents = [host.makeAgent('A'), host.makeAgent('B')];
+  for (const agent of agents) agent.ctx.tools.restrict = () => { throw new Error('unavailable'); };
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  controller.mountAgents(host.agentCtx);
+  assert.equal(controller.visibilityPending(record), true);
+  host.setNames([]);
+  assert.equal(controller.visibilityPending(record), false);
+  host.setNames([name]);
+  for (const agent of agents) {
+    assert.equal(controller.visibilityPending(record), true);
+    host.agents.splice(host.agents.indexOf(agent), 1);
+    host.emit('agent/disposed', { agent });
+  }
+  assert.equal(controller.visibilityPending(record), false);
+  controller.dispose();
+});
+
+test('visibility pending distinguishes failed exact restrictions from temporary registration masks', async () => {
+  const name = 'mcp__reports__read';
+  const host = sessionHost([]);
+  host.ctx.tools.names = () => ({ restrictable: new Set([name]) });
+  const agent = host.makeAgent('A');
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  controller.mountAgents(host.agentCtx);
+  const restrict = agent.ctx.tools.restrict;
+  agent.ctx.tools.restrict = filter => {
+    if (!filter.allow) throw new Error('exact restriction failed');
+    return restrict(filter);
+  };
+  host.setNames([name]);
+  await Promise.resolve();
+  assert.equal(controller.visibilityPending(record), true);
+  assert.deepEqual([...host.denied(agent)], [name], 'temporary mask remains until a successful retry');
+  agent.ctx.tools.restrict = restrict;
+  controller.refresh();
+  assert.equal(controller.visibilityPending(record), false);
+  assert.equal(agent.restrictions.size, 1);
+  controller.dispose();
+});
+
+test('visibility pending reports unavailable Host names without dropping existing layers or blocking unrelated records', () => {
+  const read = 'mcp__reports__read';
+  const host = sessionHost([read, 'mcp__other__search']);
+  const agent = host.makeAgent('A');
+  const record = { key: 'reports', serverName: 'reports', injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] } };
+  const other = { key: 'other', serverName: 'other', injectionMode: 'always' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record, other] });
+  controller.mountAgents(host.agentCtx);
+  const definitions = host.ctx.tools.definitions;
+  host.ctx.tools.definitions = () => { throw new Error('temporary failure'); };
+  controller.refresh();
+  assert.deepEqual([...host.denied(agent)], [read]);
+  assert.equal(controller.visibilityPending(record), true);
+  assert.equal(controller.visibilityPending(other), false);
+  host.ctx.tools.definitions = definitions;
+  controller.refresh();
+  assert.equal(controller.visibilityPending(record), false);
   controller.dispose();
 });
 

@@ -86,8 +86,98 @@ test('连接详情展示 Host 兼容性原因，已保存的按会话连接仍�
   assert.match(uiSource.slice(start, end), /sessionInjectionIssue: sessionInjectionIssueText\(record\)/);
   assert.match(uiSource, /sessionInjectionIssue\.textContent = d\.sessionInjectionIssue \|\| ''/);
   assert.match(uiSource, /sessionInjectionIssue\.hidden = !d\.sessionInjectionIssue/);
-  assert.match(uiSource, /<option value="session"[^>]+injectionIssue \? 'disabled' : ''/);
+  assert.match(uiSource, /<option value="session"[^>]+injectionUnavailable \? 'disabled' : ''/);
   assert.doesNotMatch(uiSource, /<option value="always"[^>]+disabled/);
+});
+
+test('installed rows localize pending visibility and retry only the current connection', async () => {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const en = new Function('return ' + dictionary + '};')();
+  const helpers = ['esc', 'jsString', 'sessionInjectionIssueText', 'rowHtml']
+    .map(name => uiSource.match(new RegExp('^  function ' + name + '\\([^]*?^  }', 'm'))[0]).join('\n');
+  const method = uiSource.match(/^    async retrySessionVisibility\([^]*?^    },/m)[0];
+  const panel = new Function('t', 'call', 'refresh', 'showToast', helpers + '\nreturn {rowHtml, ' + method + '};');
+  for (const [t, warning, button] of [
+    [tZh, /配置已保存.*可见性尚未同步/, '重试同步'],
+    [createTranslator('en', { en }), /Settings saved.*out of sync/, 'Retry sync'],
+  ]) {
+    let refreshed = 0;
+    const calls = [], results = [];
+    const { rowHtml, retrySessionVisibility } = panel(t, async (action, params) => {
+      calls.push({ action, params });
+      return { ok: calls.length > 1, message: '配置已保存，部分活跃会话的工具可见性尚未同步。调用仍按当前权限检查，请重试同步。' };
+    }, () => refreshed++, (message, ok) => results.push({ message, ok }));
+    const record = { key: 'json-reports', injectionMode: 'session-allowlist', sessionVisibilityPending: true };
+    const html = rowHtml(record);
+    assert.match(html, warning);
+    assert.ok(html.includes('retrySessionVisibility(&quot;json-reports&quot;, this)">' + button));
+    assert.match(rowHtml({ ...record, injectionMode: 'always' }), warning);
+    assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false }), /retrySessionVisibility/);
+    assert.match(rowHtml({ ...record, sessionVisibilityPending: false, sessionInjectionIssue: 'unsupported' }),
+      /<option value="session"[^>]*disabled/);
+    const control = {};
+    await retrySessionVisibility(record.key, control);
+    assert.equal(control.disabled, false, 'failed retries can be repeated');
+    assert.match(results[0].message, warning);
+    assert.equal(results[0].ok, false);
+    await retrySessionVisibility(record.key, control);
+    assert.equal(results[1].ok, true);
+    assert.equal(refreshed, 2);
+    assert.deepEqual(calls, Array(2).fill({ action: 'retrySessionVisibility', params: { key: record.key } }));
+  }
+});
+
+test('saved imports and snapshot restores surface only pending visibility and lead to Installed for retry', async () => {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const en = new Function('return ' + dictionary + '};')();
+  const helpers = ['esc', 'importCanSelect', 'importSelection']
+    .map(name => uiSource.match(new RegExp('^  function ' + name + '\\([^]*?^  }', 'm'))[0]).join('\n');
+  const actions = ['restoreBackup', 'jsonImportAction']
+    .map(name => uiSource.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0]).join('\n');
+  const panel = new Function('t', 'call', 'renderImportModal', 'showToast', 'refresh', helpers + `
+    let view = 'market';
+    const $ = () => ({ getAttribute: () => 'false' }), confirmDialog = async () => true;
+    const setModalBusy = () => {}, closeModal = () => {}, markCommunityCtaEligible = () => {}, syncTabs = () => {};
+    let importReview = {
+      entries: [0, 1].map(id => ({ id, token: 'token', status: 'ready' })),
+      overwrites: new Map(), skipped: new Set(), selected: new Set([0, 1]),
+    };
+    return { get view() { return view; }, ${actions} };`);
+  for (const [t, warning, retry] of [
+    [tZh, /可见性待同步/, /快照已恢复.*重试同步/],
+    [createTranslator('en', { en }), /Visibility sync pending/, /Snapshot restored.*Retry sync/],
+  ]) {
+    const calls = [], messages = [];
+    let html, refreshed = 0;
+    const make = pending => panel(t, async method => {
+      calls.push(method);
+      if (method === 'previewSnapshot') return { ok: true, detail: { restorable: true } };
+      return { ok: true, message: 'Committed', detail: {
+        connections: [{ name: 'A' }, { name: 'B' }],
+        ...(pending && { keys: ['first', 'second'], saved: true, visibilityPending: true, visibilityPendingKeys: ['second'] }),
+      } };
+    }, (_, body) => { html = body; }, (message, ok) => messages.push({ message, ok }), () => refreshed++);
+    const imported = make(true);
+    await imported.jsonImportAction('enable');
+    await imported.jsonImportAction('enable');
+    assert.equal(imported.view, 'installed');
+    const rows = [...html.matchAll(/<li>(.*?)<\/li>/gs)].map(match => match[1]);
+    assert.doesNotMatch(rows[0], warning);
+    assert.match(rows[1], warning);
+    const restored = make(true);
+    await restored.restoreBackup('snapshot');
+    assert.equal(restored.view, 'installed');
+    assert.match(messages[0].message, retry);
+    assert.equal(messages[0].ok, false);
+    const healthy = make(false);
+    await healthy.restoreBackup('snapshot');
+    assert.equal(healthy.view, 'market');
+    assert.deepEqual(messages[1], { message: 'Committed', ok: true });
+    await healthy.jsonImportAction('enable');
+    assert.doesNotMatch(html, warning);
+    assert.equal(refreshed, 4);
+    assert.deepEqual(calls, ['enableJsonImport', 'previewSnapshot', 'restoreSnapshot', 'previewSnapshot', 'restoreSnapshot', 'enableJsonImport']);
+  }
 });
 
 test('已安装页说明旧授权检测的作用域，并为非健康连接提供重新连接入口', () => {
@@ -97,6 +187,98 @@ test('已安装页说明旧授权检测的作用域，并为非健康连接提�
   assert.ok(uiSource.includes('window.__mcp.reconnect(${keyJs})'), '已安装列表应提供重新连接入口');
   assert.ok(uiSource.includes("call('reconnect', { key }"), '重新连接应调用同源 API');
   assert.ok(uiSource.includes("'🔄 重新连接'"), '状态未知且已配置的详情主按钮应改为重新连接');
+});
+
+function reconnectPanel(view, call) {
+  const handlers = ['showConnectionTools', 'reconnect'].map(name =>
+    uiSource.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0]);
+  const helpers = ['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail'].map(name =>
+    uiSource.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0]);
+  const listener = uiSource.slice(uiSource.indexOf("  $('#detail-try-btn').addEventListener("),
+    uiSource.indexOf("  $('#detail-disconnect-btn').addEventListener("));
+  return new Function('view', 'call', 't', `
+    const installedItems = [{ key: 'first', connectorId: 'shared' }], marketItems = {};
+    let detailConnector = { id: 'shared', connected: ['first', 'second'] }, detailLoadId = 1;
+    let detailFailureState, detailNeedsReconfigure, detailReconnectKey = 'first', detailToolServers;
+    const button = { addEventListener(name, callback) { this[name] = callback; } };
+    const $ = selector => selector === '#detail-try-btn' ? button : { classList: { contains: () => true } };
+    const workspaceParams = () => ({ workspaceId: 'workspace' });
+    const renderTools = () => {}, showToast = () => {};
+    const sessionInjectionIssueText = () => '';
+    const loadMarket = ({ checkHealth = true } = {}) => checkHealth && call('healthCheck', {});
+    const refresh = () => view === 'market' && loadMarket();
+    ${helpers.join('\n')}
+    const window = { __mcp: {
+      ${handlers.join('\n')}
+      async showDetail(connectorId, descriptor, { cachedOnly = false } = {}) {
+        detailConnector = descriptor ?? { id: connectorId };
+        detailReconnectKey = detailConnector.connected?.[0];
+        return call('toolsList', { connectorId, connectionKey: descriptor?.connectionKey, cachedOnly });
+      },
+    } };
+    ${listener}
+    return { ...window.__mcp, button, refreshOpenToolDetail };
+  `)(view, call, tZh);
+}
+
+test('single reconnect refreshes the selected tools and keeps the open detail scope', async () => {
+  for (const view of ['market', 'installed']) {
+    const calls = [];
+    const api = reconnectPanel(view, async (method, args) => {
+      calls.push([method, args.key ?? args.connectionKey, !!args.cachedOnly]);
+      return { ok: true, detail: { connectorId: 'shared', connectionState: 'healthy', servers: [] } };
+    });
+    if (view === 'installed') {
+      await api.showConnectionTools('first');
+      calls.length = 0;
+    }
+    await api.button.click();
+    assert.equal(api.button.textContent, 'try');
+    assert.deepEqual(calls, [
+      ['reconnect', 'first', false],
+      ['toolsList', 'first', false],
+      ['toolsList', view === 'market' ? undefined : 'first', true],
+    ]);
+  }
+});
+
+test('a failed reconnect keeps the same retry key across pending and unavailable detail refreshes', async () => {
+  for (const view of ['market', 'installed']) {
+    const calls = [];
+    let pending = false;
+    let connectionState = 'unknown';
+    const api = reconnectPanel(view, async (method, args) => {
+      calls.push([method, args.key ?? args.connectionKey, !!args.cachedOnly]);
+      return { ok: false, detail: { connectorId: 'shared', connectionState, servers: [{ pending }] } };
+    });
+    if (view === 'installed') await api.showConnectionTools('first');
+    const cached = ['toolsList', view === 'market' ? undefined : 'first', true];
+    for (const state of ['unknown', 'unknown', 'unavailable']) {
+      connectionState = state;
+      calls.length = 0;
+      await api.button.click();
+      await api.refreshOpenToolDetail();
+      assert.equal(api.button.textContent, '🔄 重新连接');
+      assert.deepEqual(calls, [['reconnect', 'first', false], cached, cached]);
+      pending = !pending;
+    }
+  }
+});
+
+test('an installed detail recheck never drops its connection key', async () => {
+  const calls = [];
+  let connectionState = 'healthy';
+  const api = reconnectPanel('installed', async (method, args) => {
+    calls.push([method, args.connectionKey, !!args.cachedOnly]);
+    return { ok: true, detail: { connectionState, servers: [{}] } };
+  });
+  await api.showConnectionTools('first');
+  await api.refreshOpenToolDetail();
+  connectionState = 'unavailable';
+  await api.refreshOpenToolDetail();
+  calls.length = 0;
+  await api.button.click();
+  assert.deepEqual(calls, [['toolsList', 'first', false]]);
 });
 
 test('授权和本地启动错误不追加 API Key、JSON 或 URL 建议', () => {

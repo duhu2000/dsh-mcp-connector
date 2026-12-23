@@ -412,6 +412,40 @@ test('buildManualRecord: 局域网 HTTP 默认拒绝，仅显式授权的私有 
   assert.throws(() => buildManualRecord({ name: 'A', url: 'ftp://x/stream' }), /protocol|invalid url/);
 });
 
+test('serverName is checked after normalization without truncating identities or display names', () => {
+  const url = 'https://example.test/mcp';
+  const boundary = 'a'.repeat(32);
+  const longer = boundary + '-another';
+  const record = buildManualRecord({ name: longer, serverName: boundary.toUpperCase(), url });
+  assert.equal(record.name, longer);
+  assert.equal(record.serverName, boundary);
+  assert.equal(record.key, 'custom-' + boundary);
+  assert.equal(buildManualRecord({ name: 'My     DB', url }).serverName, 'my-db');
+  assert.match(buildManualRecord({ name: '数据库', url }).serverName, /^srv-[a-f0-9]{16}$/);
+  for (const input of [{ url }, { transport: 'sse', url }, { transport: 'stdio', command: 'fixture' }]) {
+    for (const name of [boundary + 'b', 'a'.repeat(55), 'a'.repeat(80)]) {
+      assert.throws(() => buildManualRecord({ name, ...input }), /serverName.*32/);
+      assert.throws(() => buildManualRecord({ name: 'Display', serverName: name, ...input }), /serverName.*32/);
+      assert.throws(() => normalizeJsonImport({ mcpServers: { [name]: input } }), /serverName.*32/);
+      assert.throws(() => normalizeJsonImport({ connections: [{ name: 'Display', serverName: name, ...input }] }), /serverName.*32/);
+    }
+    const { records } = normalizeJsonImport({ mcpServers: { [longer]: { ...input, serverName: boundary } } });
+    assert.equal(records[0].key, 'json-' + boundary);
+    assert.equal(records[0].name, longer);
+  }
+});
+
+test('catalog and stored identities must already satisfy the Host serverName contract', () => {
+  const url = 'https://example.test/mcp';
+  const base = buildManualRecord({ name: 'Valid', url });
+  for (const serverName of ['x', 'A_-0'.repeat(8), '', 'a'.repeat(33), 'invalid.name', 'a b']) {
+    const accepted = ['x', 'A_-0'.repeat(8)].includes(serverName);
+    assert.equal(serverRefSchema.safeParse({ serverKey: 'main', serverName, url }).success, accepted);
+    assert.equal(connectionRecordSchema.safeParse({ ...base, serverName }).success, accepted);
+    if (!accepted) assert.throws(() => buildEntryConfig({ ...base, serverName }, new Map()), /serverName.*32/);
+  }
+});
+
 test('buildManualRecord: serverName 归一化', () => {
   const r = buildManualRecord({ name: 'My DB', url: 'https://mcp.example.com/stream', serverName: 'My-DB 2' });
   assert.equal(r.serverName, 'my-db-2');

@@ -193,6 +193,85 @@ contract('normal governance and workspace scopes remain authoritative; disabled 
   assert.deepEqual(f.h.errors, []);
 });
 
+async function checkRegistrationChange(t, alreadyRefreshing) {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  const item = (await search(f, sessionId, 4)).items[0];
+  const inspect = async () => ok(await f.rpc('inspect', { sessionId, sourceId: item.sourceId })).source;
+  const before = await inspect();
+  const row = f.h.rows.find(entry => entry.connectionKey === before.connectionKey && entry.definition.name === before.rawName);
+  const source = f.h.sources.find(source => source.publicName === item.publicName);
+  const start = f.metadataCalls;
+  const syntheticFetch = globalThis.fetch;
+  const endpoints = new Set();
+  let replaced = false;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const response = await syntheticFetch(url, init);
+      endpoints.add(String(url.url ?? url));
+      if (!replaced && JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        // The response already contains the old definition. Replace the Host
+        // registration before the connector receives that response.
+        replaced = true;
+        row.definition.outputSchema.description = 'Replacement during discovery';
+        f.h.replaceRegistration(source);
+      }
+      return response;
+    };
+    if (alreadyRefreshing) {
+      f.h.replaceRegistration(source);
+      await f.waitFor(() => replaced);
+    } else {
+      const result = await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey: before.connectionKey });
+      assert.equal(replaced, true);
+      assert.equal(result.ok, false, 'the stale response must not populate the tools cache');
+    }
+    await search(f, sessionId, 4);
+    assert.notEqual((await inspect()).definitionFingerprint, before.definitionFingerprint);
+    f.h.ctx.emit('tools/change');
+    await search(f, sessionId, 4);
+    assert.equal(endpoints.size, 1, 'both sequences must probe the same member');
+    assert.equal(f.metadataCalls - start, 6, 'one stale sequence, one fresh sequence, no replay on unchanged events');
+  } finally {
+    globalThis.fetch = syntheticFetch;
+  }
+}
+
+contract('a registration change during discovery discards the old result and refreshes only that member',
+  t => checkRegistrationChange(t, false));
+contract('consecutive registration changes during a refresh discard the intermediate definition',
+  t => checkRegistrationChange(t, true));
+
+contract('a registration returning after a completed removal refresh uses fresh metadata', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  await search(f, sessionId, 4);
+  // Keep a disposer for a fifth tool so a whole probe can run while it is absent.
+  const extra = structuredClone(f.h.rows[0]);
+  extra.definition.name = 'fixture_returning_tool';
+  f.h.rows.push(extra);
+  const name = 'mcp__' + extra.serverName + '__' + extra.definition.name;
+  const register = () => f.h.ctx.tools.register({ ...f.h.ctx.tools.get(f.h.sources[0].publicName), name });
+  const unregister = register();
+  ok(await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey: extra.connectionKey }));
+  const { sourceId } = (await search(f, sessionId, 5)).items.find(item => item.publicName === name);
+  const fingerprint = async () => ok(await f.rpc('inspect', { sessionId, sourceId })).source.definitionFingerprint;
+  const before = await fingerprint();
+  const start = f.metadataCalls;
+  unregister();
+  await search(f, sessionId, 4);
+  assert.equal(f.metadataCalls - start, 3);
+  extra.definition.outputSchema.description = 'Updated after removal';
+  register();
+  await search(f, sessionId, 5);
+  assert.notEqual(await fingerprint(), before);
+  assert.equal(f.metadataCalls - start, 6, 'each transition refreshes just the changed member once');
+});
+
 contract('synthetic fingerprint approval enables prepare only in its session; rollback and cold restart discard loading', async (t) => {
   const f = await productionHarness(t); await f.enable();
   const a = ok(await f.rpc('create')); await f.prompt(a.sessionId);
@@ -222,8 +301,11 @@ contract('synthetic fingerprint approval enables prepare only in its session; ro
   assert.equal(f.h.ctx.tools.get(item.publicName, other), undefined);
   const changedRow = f.h.rows.find((row) => row.connectionKey === inspected.source.connectionKey && row.definition.name === inspected.source.rawName);
   changedRow.definition.outputSchema.description = 'Synthetic changed output contract';
+  const beforeReplacement = f.metadataCalls;
   f.h.replaceRegistration(f.h.sources.find((source) => source.publicName === item.publicName));
   await search(f, a.sessionId, 4);
+  assert.equal(f.metadataCalls - beforeReplacement, 3,
+    'replacing a single registration refreshes one server only (initialize, initialized, tools/list)');
   const changed = ok(await f.rpc('inspect', { sessionId: a.sessionId, sourceId: item.sourceId }));
   assert.notEqual(changed.source.definitionFingerprint, inspected.source.definitionFingerprint);
   assert.equal(f.h.ctx.tools.get(item.publicName, agent), undefined);
