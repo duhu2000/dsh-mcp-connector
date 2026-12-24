@@ -7783,6 +7783,43 @@ test('direct JSON import detects conflicting serverName overrides across transpo
   assert.equal(host.loader.entries.size, 0);
 });
 
+test('Web 编辑配置切换到 CGNAT HTTP，确认前保留原连接，确认后校验并重连', async (t) => {
+  const host = makePluginContext({ withWeb: true });
+  t.after(async () => { for (const dispose of [...host.disposers].reverse()) await dispose(); });
+  const probes = [];
+  mockDiscoveryFetch(t, (request, url) => {
+    if (request.method === 'initialize') probes.push(String(url));
+  });
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig());
+  const original = 'https://demo.example.test/mcp';
+  const target = 'http://100.96.1.2/mcp';
+  const created = await host.webCall('configure', { name: 'demo', url: original, authMode: 'none' });
+  assert.equal(created.ok, true, created.message);
+  const { key } = created.detail;
+  const read = async () => JSON.parse((await host.webCall('editableConnectionConfig', { key })).detail.json);
+  const document = await read();
+  const save = () => host.webCall('reconfigureConnection', { key, json: JSON.stringify(document) });
+  document.connections[0].url = target;
+  const denied = await save();
+  assert.equal(denied.ok, false);
+  assert.match(denied.message, /explicit confirmation/);
+  assert.equal(probes.includes(target), false);
+  assert.equal((await read()).connections[0].url, original);
+  assert.equal(host.loader.entries.get(`mcp-${key}`).options.config.url, original);
+  document.connections[0].allowInsecurePrivateNetwork = true;
+  const approved = await save();
+  assert.equal(approved.ok, true, approved.message);
+  assert.ok(probes.includes(target));
+  assert.equal(host.loader.entries.get(`mcp-${key}`).options.config.url, target);
+  const [saved] = (await read()).connections;
+  assert.equal(saved.url, target);
+  assert.equal(saved.allowInsecurePrivateNetwork, true);
+  document.connections[0].url = original;
+  assert.equal((await save()).ok, true);
+  assert.equal((await read()).connections[0].allowInsecurePrivateNetwork, undefined);
+});
+
 test('Web JSON import reviews and enables only selected entries, while keeping the Agent result contract', async (t) => {
   const host = makePluginContext({ withWeb: true });
   const { apply } = await import('../lib/index.js');

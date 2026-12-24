@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs';
 import {
   classifyPublicV4,
   classifyPublicV6,
+  assertPublicInstallUrl,
   assertPublicServerUrl,
   assertPublicPeerAddress,
   assertResolvedPublicAddress,
@@ -67,6 +68,14 @@ test('公网地址分类拒绝回环、私网、链路本地、元数据、保�
     assert.throws(() => assertPublicServerUrl(url), (error) => error.code === EGRESS_ERROR_CODES.TARGET_NOT_PUBLIC, url);
   }
   assert.equal(assertPublicServerUrl('https://93.184.216.34/mcp').hostname, '93.184.216.34');
+});
+
+test('自建连接的 CGNAT 例外不影响市场端点和远程定义下载', () => {
+  for (const host of ['100.96.1.2', '[::ffff:100.96.1.2]']) {
+    const url = `https://${host}/mcp`;
+    assert.throws(() => assertPublicServerUrl(url), { code: EGRESS_ERROR_CODES.TARGET_NOT_PUBLIC });
+    assert.throws(() => assertPublicInstallUrl(url), { code: EGRESS_ERROR_CODES.TARGET_NOT_PUBLIC });
+  }
 });
 
 test('预解析校验要求全部 DNS 结果都是公网地址，解析失败也拒绝', async () => {

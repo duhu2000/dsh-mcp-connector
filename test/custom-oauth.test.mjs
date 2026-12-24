@@ -102,15 +102,17 @@ function mockPrivateLan(t, url, origin) {
   return requests;
 }
 
-test('lan plain-http MCP: explicit allowInsecurePrivateNetwork enables OAuth discovery', async (t) => {
-  const url = 'http://192.168.1.10/mcp';
-  mockPrivateLan(t, url, 'http://192.168.1.10');
-  const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
-  assert.equal(result.ok, true);
-  assert.equal(result.records[0].pendingAuthorization, true);
-  assert.equal(result.records[0].oauthDiscovery.issuer, 'http://192.168.1.10');
-  assert.equal(result.records[0].oauthDiscovery.resource, url);
-});
+for (const origin of ['http://192.168.1.10', 'http://100.96.1.2']) {
+  test(`explicit HTTP consent enables same-origin OAuth discovery on ${origin}`, async (t) => {
+    const url = `${origin}/mcp`;
+    mockPrivateLan(t, url, origin);
+    const result = await prepareCustomConnections([privateRecord(url, { allow: true })]);
+    assert.equal(result.ok, true);
+    assert.equal(result.records[0].pendingAuthorization, true);
+    assert.equal(result.records[0].oauthDiscovery.issuer, origin);
+    assert.equal(result.records[0].oauthDiscovery.resource, url);
+  });
+}
 
 test('lan plain-http MCP: without the explicit flag OAuth discovery still fails closed', async (t) => {
   const url = 'http://192.168.1.10/mcp';
