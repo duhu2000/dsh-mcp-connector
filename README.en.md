@@ -165,7 +165,7 @@ As of 2026-12-02, the public Registry publishes 145 connector descriptors. After
 | Connection diagnostics and last-success cache |  |
 | ![Connection diagnostics](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/en/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.133 (2026-12-23), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
+<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.134 (2026-12-24), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
 
 ## Installation
 
@@ -188,7 +188,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 Run the same command again to upgrade. Fully quit and restart DeepSeek Harness Desktop after installation or upgrade. For `dsh web`, stop the original process before starting it again; `EADDRINUSE 127.0.0.1:3080` means another instance is already listening.
 
-### Upgrading to 0.2.133
+### Upgrading to 0.2.134
+
+On DSH `0.4.0-alpha.1`, project MCP tools stay available when you enter a project subdirectory. When workspaces share a directory, access depends on which workspace owns the session and which directory is active. Changing directories alone does not grant access to another workspace’s project tools.
 
 - Back up your configuration and local storage first. Upgrade all Desktop and Web instances that share storage together, then fully quit and restart each one. Redacted exports omit session IDs. Select sessions again after import. Local snapshots restore the original list and may grant access again to sessions you removed.
 - Check `serverName`. DSH accepts 1–32 ASCII letters, digits, underscores or hyphens. The connector keeps incompatible records in storage and skips them at startup. You can keep the display name. Reconfigure the connection with a valid, unique identifier and check its workspace, governance rules and session list.
@@ -291,7 +293,7 @@ This is a deliberate security trade-off, not an oversight: `frame-ancestors` can
 | Area | Current boundary |
 |---|---|
 | Host and runtime | DSH Desktop / `web` profile; Node.js 20+ |
-| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. Support for 0.4 is limited to `0.4.0-alpha.1`, tested against the host source. See [package.json](package.json) for the full range. |
+| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. Support for 0.4 is limited to `0.4.0-alpha.1`, tested with the published npm host package. See [package.json](package.json) for the full range. |
 | Transports | Streamable HTTP, legacy HTTP + SSE and stdio; explicit `sse` uses the bundled adapter |
 | Configuration scope | Workspace project / profile global, with Host enforcement, impact preview, copy/move, and revision rollback |
 | Configuration exchange | JSON import, redacted export, up to 20 local snapshots, preview, and atomic restore |
@@ -315,7 +317,7 @@ npm run dev:ui
 
 Every Registry merge regenerates `catalog-stats.json`; an hourly workflow in this repository synchronizes the Chinese and English product copy plus a local stats snapshot. The static npm README updates with package releases, while the live badges above read the Registry directly and therefore stay current without another npm release.
 
-<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.133`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.133](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.133).<!-- /generated:version -->
+<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.134`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.134](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.134).<!-- /generated:version -->
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md) for the Desktop release checklist.
 

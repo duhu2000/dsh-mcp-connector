@@ -179,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.133（2026-12-23）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.134（2026-12-24）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -202,7 +202,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 重复执行安装命令即可升级。安装或升级后需完全退出并重启 DeepSeek Harness Desktop；使用 `dsh web` 时需先停止原进程再启动，`EADDRINUSE 127.0.0.1:3080` 表示已有实例正在运行。
 
-### 升级到 0.2.133
+### 升级到 0.2.134
+
+在 DSH `0.4.0-alpha.1` 中，进入项目子目录后仍可使用当前项目的 MCP 工具。多个工作区共用目录时，工具权限取决于会话所属的工作区和当前目录。仅切换目录不会获得其他工作区的项目工具。
 
 - 先备份配置和本机存储。共用同一存储的 Desktop 和 Web 实例请统一升级、完全退出并重启。脱敏导出不含会话名单，导入后请重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的访问权。
 - 核对 `serverName`。DSH 仅支持 1 至 32 个英文字母、数字、下划线或连字符。旧记录不合规时会保留，但启动时会跳过。可保留显示名，换用合规且唯一的标识重新配置，再核对工作区、治理规则和会话名单。
@@ -298,7 +300,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 项目 | 当前边界 |
 |---|---|
 | 宿主与运行时 | DSH Desktop / `web` profile，Node.js 20+ |
-| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列仅支持 `0.4.0-alpha.1`，已用宿主源码验证。 |
+| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列仅支持 `0.4.0-alpha.1`，已使用该版本的 npm 宿主包验证。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio；原生导入 `type: "sse"`，插件自动适配宿主 |
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
@@ -322,7 +324,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.133`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.133](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.133)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.134`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.134](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.134)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。
