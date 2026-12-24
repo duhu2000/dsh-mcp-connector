@@ -5,7 +5,7 @@ import { hostSignal, testedHosts } from './dsh-monitor.mjs';
 
 export { testedHosts };
 // Reviewed release channels. A promotion between two tested builds is still news.
-export const reviewedChannels = { latest: '0.3.0-rc.4', next: '0.3.0-rc.5', alpha: '0.3.0-alpha.1' };
+export const reviewedChannels = { latest: '0.3.0-rc.4', next: '0.3.0-rc.5', alpha: '0.4.0-alpha.1' };
 const channels = Object.keys(reviewedChannels);
 const connector = 'dsh-mcp-connector';
 const host = '@deepseek-ai/dsh';
@@ -64,9 +64,8 @@ export function inspectHosts(metadata, candidate, published) {
     if (!tags.has(version)) tags.set(version, []);
     tags.get(version).push(channel);
   }
-  // Also notice releases that appeared and left a moving tag between polls.
-  const newestTested = semver.rsort([...testedHosts])[0];
-  const newVersions = Object.keys(metadata.versions).filter(v => semver.valid(v) && semver.gt(v, newestTested));
+  // A tested 0.4 alpha must not hide 0.3 releases that left a tag between polls.
+  const newVersions = Object.keys(metadata.versions).filter(v => semver.valid(v) && semver.gt(v, reviewedChannels.latest));
   const versions = [...new Set([...testedHosts, ...tags.keys(), ...newVersions])].sort(semver.compare);
   const results = versions.map(version => {
     const labels = tags.get(version) ?? [];
