@@ -24,6 +24,9 @@ import {
   EGRESS_ERROR_CODES,
 } from '../lib/public-egress.js';
 
+const TRUST_ENV_PROXY = 'DSH_MCP_CONNECTOR_TRUST_ENV_PROXY';
+const trusted = (env) => ({ [TRUST_ENV_PROXY]: '1', ...env });
+
 function errorCodeInChain(error, code) {
   for (let current = error, depth = 0; current && depth < 8; depth += 1) {
     if (current.code === code) return true;
@@ -38,16 +41,27 @@ async function listen(server, host) {
 }
 
 /** 本机 CONNECT 测试代理：只按请求目标（已校验 IP）连接，不代替目标侧做 DNS。 */
-async function startConnectProxy(t, { auth } = {}) {
+async function startConnectProxy(t, { auth, reject } = {}) {
   const hits = [];
   const sockets = new Set();
   const server = http.createServer((req, res) => { res.writeHead(405); res.end(); });
   server.on('connect', (req, clientSocket, head) => {
     sockets.add(clientSocket);
     clientSocket.on('close', () => sockets.delete(clientSocket));
-    hits.push({ authority: req.url, host: req.headers.host, authorization: req.headers['proxy-authorization'] });
+    const hit = { authority: req.url, host: req.headers.host, authorization: req.headers['proxy-authorization'], openedAt: Date.now(), closedAt: undefined };
+    hits.push(hit);
+    clientSocket.on('close', () => { hit.closedAt = Date.now(); });
     if (auth && req.headers['proxy-authorization'] !== auth) {
       clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="test"\r\n\r\n');
+      return;
+    }
+    const rejection = reject?.({ authority: req.url, host: req.headers.host, attempt: hits.length });
+    if (rejection === 'reset') {
+      clientSocket.destroy();
+      return;
+    }
+    if (Number.isInteger(rejection)) {
+      clientSocket.end(`HTTP/1.1 ${rejection} Rejected\r\n\r\n`);
       return;
     }
     const index = req.url.lastIndexOf(':');
@@ -165,7 +179,7 @@ test('不支持的代理路径（如 SOCKS、非法地址）拒绝请求：不�
   let lookupCalls = 0;
   let fetchCalls = 0;
   const fetchImpl = createConstrainedFetch({
-    env: { HTTPS_PROXY: 'socks5://127.0.0.1:9' },
+    env: trusted({ HTTPS_PROXY: 'socks5://127.0.0.1:9' }),
     resolveAddresses: async () => { lookupCalls += 1; return [{ address: '1.1.1.1', family: 4 }]; },
     fetchImpl: async () => { fetchCalls += 1; return new Response('should-not-happen'); },
   });
@@ -178,16 +192,77 @@ test('不支持的代理路径（如 SOCKS、非法地址）拒绝请求：不�
   assert.equal(lookupCalls, 0, '代理路径在本地解析之前就被拒绝');
 
   for (const [env, host] of [
-    [{ HTTPS_PROXY: 'socks5://127.0.0.1:9' }, 'blocked.example.test'],
-    [{ HTTP_PROXY: 'socks5://127.0.0.1:9' }, 'blocked.example.test'],
-    [{ ALL_PROXY: 'socks5://127.0.0.1:9' }, 'blocked.example.test'],
-    [{ HTTPS_PROXY: 'socks5://127.0.0.1:9', NO_PROXY: 'other.example.test' }, 'blocked.example.test'],
-    [{ HTTPS_PROXY: 'not a valid proxy url' }, 'blocked.example.test'],
+    [trusted({ HTTPS_PROXY: 'socks5://127.0.0.1:9' }), 'blocked.example.test'],
+    [trusted({ HTTP_PROXY: 'socks5://127.0.0.1:9' }), 'blocked.example.test'],
+    [trusted({ ALL_PROXY: 'socks5://127.0.0.1:9' }), 'blocked.example.test'],
+    [trusted({ HTTPS_PROXY: 'socks5://127.0.0.1:9', NO_PROXY: 'other.example.test' }), 'blocked.example.test'],
+    [trusted({ HTTPS_PROXY: 'not a valid proxy url' }), 'blocked.example.test'],
   ]) {
     const fn = createConstrainedFetch({ env, fetchImpl: async () => { fetchCalls += 1; return new Response('x'); } });
     await assert.rejects(() => fn(`https://${host}/mcp`), (error) => error.code === EGRESS_ERROR_CODES.PROXY_UNVERIFIED);
   }
   assert.equal(fetchCalls, 0);
+});
+
+test('代理信任开关：默认拒绝，仅精确值 1 开启；切换代理与关闭后恢复拒绝，NO_PROXY 直连不受影响', async (t) => {
+  const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
+  const cert = readFileSync(new URL('cert.pem', fixture));
+  const key = readFileSync(new URL('key.pem', fixture));
+  let targetHits = 0;
+  const server = https.createServer({ cert, key }, (req, res) => { targetHits += 1; res.writeHead(200); res.end('optin-ok'); });
+  const port = await listen(server, '127.0.0.1');
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  const proxyA = await startConnectProxy(t);
+  const proxyB = await startConnectProxy(t);
+  const env = { HTTPS_PROXY: proxyA.url };
+  const via = createConstrainedFetch({
+    env,
+    resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
+    validateAddress: (address) => ({ address }),
+    connectOptions: { ca: cert },
+  });
+  const url = `https://catalog.example.test:${port}/optin`;
+  for (const value of [undefined, '0', 'true', '', ' 1 ']) {
+    if (value === undefined) delete env[TRUST_ENV_PROXY];
+    else env[TRUST_ENV_PROXY] = value;
+    await assert.rejects(
+      () => via(url, { signal: AbortSignal.timeout(1000) }),
+      (error) => error.code === EGRESS_ERROR_CODES.PROXY_UNVERIFIED,
+      `无效或未设置信任值不应开启代理：${JSON.stringify(value)}`,
+    );
+    assert.equal(proxyA.hits.length, 0);
+  }
+  env[TRUST_ENV_PROXY] = '1';
+  let response = await via(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'optin-ok');
+  assert.equal(proxyA.hits.length, 1);
+  assert.equal(targetHits, 1);
+
+  env.HTTPS_PROXY = proxyB.url;
+  response = await via(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'optin-ok');
+  assert.equal(proxyA.hits.length, 1, '切换后的代理不应继续走旧代理');
+  assert.equal(proxyB.hits.length, 1, '信任适用于运行环境后续选出的代理');
+  assert.equal(targetHits, 2);
+
+  delete env[TRUST_ENV_PROXY];
+  env.NO_PROXY = 'catalog.example.test';
+  response = await via(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), 'optin-ok');
+  assert.equal(proxyA.hits.length, 1);
+  assert.equal(proxyB.hits.length, 1);
+  assert.equal(targetHits, 3, 'NO_PROXY 命中时直连不受信任开关影响');
+
+  delete env.NO_PROXY;
+  await assert.rejects(
+    () => via(url, { signal: AbortSignal.timeout(1000) }),
+    (error) => error.code === EGRESS_ERROR_CODES.PROXY_UNVERIFIED,
+    '关闭信任后恢复默认拒绝',
+  );
+  assert.equal(targetHits, 3);
 });
 
 test('NO_PROXY 直连请求使用受约束 dispatcher；字面量非公网目标与解析到非公网的目标都被拒绝', async () => {
@@ -306,7 +381,7 @@ test('代理路径：本地解析并校验目标，只让代理连接固定 IP�
   const proxy = await startConnectProxy(t);
   let lookups = 0;
   const proxied = createConstrainedFetch({
-    env: { HTTPS_PROXY: proxy.url },
+    env: trusted({ HTTPS_PROXY: proxy.url }),
     resolveAddresses: async (hostname) => {
       assert.equal(hostname, 'catalog.example.test');
       lookups += 1;
@@ -328,7 +403,7 @@ test('代理路径：本地解析并校验目标，只让代理连接固定 IP�
 
   // 代理路径不能绕开证书校验：不信任 fixture 证书时必须失败，且请求到不了目标。
   const untrusted = createConstrainedFetch({
-    env: { HTTPS_PROXY: proxy.url },
+    env: trusted({ HTTPS_PROXY: proxy.url }),
     resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
     validateAddress: (address) => ({ address }),
   });
@@ -343,7 +418,7 @@ test('代理路径仍执行公网约束：目标解析到内网地址时拒绝�
   const proxy = await startConnectProxy(t);
   let lookups = 0;
   const mixed = createConstrainedFetch({
-    env: { HTTPS_PROXY: proxy.url },
+    env: trusted({ HTTPS_PROXY: proxy.url }),
     resolveAddresses: async () => {
       lookups += 1;
       return [{ address: '1.1.1.1', family: 4 }, { address: '127.0.0.1', family: 4 }];
@@ -357,7 +432,7 @@ test('代理路径仍执行公网约束：目标解析到内网地址时拒绝�
   assert.equal(lookups, 1);
   assert.equal(proxy.hits.length, 0, '校验失败前不得连接代理');
 
-  const literal = createConstrainedFetch({ env: { HTTPS_PROXY: proxy.url } });
+  const literal = createConstrainedFetch({ env: trusted({ HTTPS_PROXY: proxy.url }) });
   await assert.rejects(
     () => literal('https://127.0.0.1/mcp', { signal: AbortSignal.timeout(3000) }),
     (error) => error.code === EGRESS_ERROR_CODES.TARGET_NOT_PUBLIC,
@@ -383,7 +458,7 @@ test('代理认证只发给代理；407/认证失败不会回退直连', async (
   };
   const via = createConstrainedFetch({
     ...options,
-    env: { HTTPS_PROXY: `http://user:${encodeURIComponent('p@ss')}@127.0.0.1:${proxy.port}` },
+    env: trusted({ HTTPS_PROXY: `http://user:${encodeURIComponent('p@ss')}@127.0.0.1:${proxy.port}` }),
   });
   const response = await via(`https://catalog.example.test:${port}/auth`, { signal: AbortSignal.timeout(5000) });
   assert.equal(response.status, 200);
@@ -394,7 +469,7 @@ test('代理认证只发给代理；407/认证失败不会回退直连', async (
 
   const wrong = createConstrainedFetch({
     ...options,
-    env: { HTTPS_PROXY: `http://user:wrong@127.0.0.1:${proxy.port}` },
+    env: trusted({ HTTPS_PROXY: `http://user:wrong@127.0.0.1:${proxy.port}` }),
   });
   await assert.rejects(
     () => wrong(`https://catalog.example.test:${port}/wrong`, { signal: AbortSignal.timeout(5000) }),
@@ -417,7 +492,7 @@ test('HTTP 目标经代理隧道同样固定已校验 IP（仅 requireHttps=fals
   t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
   const proxy = await startConnectProxy(t);
   const via = createConstrainedFetch({
-    env: { HTTP_PROXY: proxy.url },
+    env: trusted({ HTTP_PROXY: proxy.url }),
     requireHttps: false,
     resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
     validateAddress: (address) => ({ address }),
@@ -427,4 +502,127 @@ test('HTTP 目标经代理隧道同样固定已校验 IP（仅 requireHttps=fals
   assert.equal(await response.text(), 'plain-ok');
   assert.equal(seenHost, `plain.example.test:${port}`);
   assert.equal(proxy.hits[0].authority, `127.0.0.1:${port}`);
+});
+
+test('代理 CONNECT 阶段 reset 时快速失败，不触发 Undici 紧密重连风暴', async (t) => {
+  const proxy = await startConnectProxy(t, { reject: () => 'reset' });
+  let lookups = 0;
+  const via = createConstrainedFetch({
+    env: trusted({ HTTPS_PROXY: proxy.url }),
+    resolveAddresses: async () => { lookups += 1; return [{ address: '127.0.0.1', family: 4 }]; },
+    validateAddress: (address) => ({ address }),
+  });
+  const started = Date.now();
+  await assert.rejects(
+    () => via('https://reset.example.test/mcp', { signal: AbortSignal.timeout(2000) }),
+    (error) => errorCodeInChain(error, 'ERR_PROXY_CONNECT'),
+  );
+  const elapsed = Date.now() - started;
+  assert.equal(lookups, 1);
+  assert.equal(proxy.hits.length, 1, '单地址只允许一次 CONNECT');
+  assert.ok(elapsed < 1500, `reset 应立即失败，不应拖到超时（实际 ${elapsed}ms）`);
+});
+
+test('代理路径按顺序尝试全部已校验地址：网络错误或 502 回退，全部失败次数不超过地址数', async (t) => {
+  const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
+  const cert = readFileSync(new URL('cert.pem', fixture));
+  const key = readFileSync(new URL('key.pem', fixture));
+  let seen = 0;
+  const server = https.createServer({ cert, key }, (req, res) => { seen += 1; res.end('fallback-ok'); });
+  const port = await listen(server, '127.0.0.1');
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  for (const [label, rejection] of [['reset', 'reset'], ['502', 502]]) {
+    const proxy = await startConnectProxy(t, {
+      reject: ({ authority }) => authority.startsWith('127.0.0.2:') ? rejection : undefined,
+    });
+    const via = createConstrainedFetch({
+      env: trusted({ HTTPS_PROXY: proxy.url }),
+      resolveAddresses: async () => [{ address: '127.0.0.2', family: 4 }, { address: '127.0.0.1', family: 4 }],
+      validateAddress: (address) => ({ address }),
+      connectOptions: { ca: cert },
+    });
+    const response = await via(`https://catalog.example.test:${port}/fallback`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200, label);
+    assert.equal(await response.text(), 'fallback-ok');
+    assert.deepEqual(proxy.hits.map((hit) => hit.authority), [`127.0.0.2:${port}`, `127.0.0.1:${port}`], label);
+  }
+  assert.equal(seen, 2);
+
+  const allFail = await startConnectProxy(t, { reject: () => 'reset' });
+  const failing = createConstrainedFetch({
+    env: trusted({ HTTPS_PROXY: allFail.url }),
+    resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }, { address: '127.0.0.2', family: 4 }],
+    validateAddress: (address) => ({ address }),
+  });
+  await assert.rejects(
+    () => failing('https://allfail.example.test/mcp', { signal: AbortSignal.timeout(2000) }),
+    (error) => errorCodeInChain(error, 'ERR_PROXY_CONNECT'),
+  );
+  assert.equal(allFail.hits.length, 2, '全部失败时只尝试每个已校验地址一次');
+  assert.deepEqual(allFail.hits.map((hit) => hit.authority), ['127.0.0.1:443', '127.0.0.2:443']);
+});
+
+test('代理认证或策略拒绝（407/403）立即失败，不尝试后续地址', async (t) => {
+  for (const status of [407, 403]) {
+    const proxy = await startConnectProxy(t, { reject: () => status });
+    const via = createConstrainedFetch({
+      env: trusted({ HTTPS_PROXY: proxy.url }),
+      resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }, { address: '127.0.0.2', family: 4 }],
+      validateAddress: (address) => ({ address }),
+    });
+    await assert.rejects(
+      () => via('https://authfail.example.test/mcp', { signal: AbortSignal.timeout(2000) }),
+      (error) => {
+        for (let current = error, depth = 0; current && depth < 8; depth += 1) {
+          if (current.code === 'ERR_PROXY_CONNECT' && current.statusCode === status) return true;
+          current = current.cause;
+        }
+        return false;
+      },
+    );
+    assert.equal(proxy.hits.length, 1, `HTTP ${status} 不应尝试第二个地址`);
+  }
+});
+
+test('代理 URL 凭据非法百分号编码按代理配置错误拒绝，不泄漏原始 URIError', async () => {
+  let lookups = 0;
+  const via = createConstrainedFetch({
+    env: trusted({ HTTPS_PROXY: 'http://user:%E0%A4%A@127.0.0.1:9' }),
+    resolveAddresses: async () => { lookups += 1; return [{ address: '1.1.1.1', family: 4 }]; },
+  });
+  await assert.rejects(
+    () => via('https://badproxy.example.test/mcp'),
+    (error) => error.code === EGRESS_ERROR_CODES.PROXY_UNVERIFIED && /代理/.test(error.message) && error.cause instanceof URIError,
+  );
+  assert.equal(lookups, 0);
+});
+
+test('请求取消时及时关闭仍在目标 TLS 握手中的隧道，代理端连接也随即关闭', async (t) => {
+  const hanging = net.createServer(() => {});
+  const pending = new Set();
+  hanging.on('connection', (socket) => { pending.add(socket); socket.on('close', () => pending.delete(socket)); });
+  const targetPort = await listen(hanging, '127.0.0.1');
+  t.after(async () => {
+    for (const socket of pending) socket.destroy();
+    await new Promise((resolve) => hanging.close(resolve));
+  });
+  const proxy = await startConnectProxy(t);
+  const via = createConstrainedFetch({
+    env: trusted({ HTTPS_PROXY: proxy.url }),
+    resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
+    validateAddress: (address) => ({ address }),
+  });
+  const started = Date.now();
+  await assert.rejects(
+    () => via(`https://hang.example.test:${targetPort}/mcp`, { signal: AbortSignal.timeout(350) }),
+  );
+  const rejectedAt = Date.now();
+  assert.ok(rejectedAt - started < 1500, `请求应及时失败（实际 ${rejectedAt - started}ms）`);
+  const deadline = Date.now() + 1000;
+  while (proxy.hits[0] && proxy.hits[0].closedAt === undefined && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(proxy.hits.length, 1);
+  assert.ok(proxy.hits[0].closedAt !== undefined, '代理端连接应在请求取消后关闭');
+  assert.ok(proxy.hits[0].closedAt - rejectedAt < 500, `代理端连接关闭过慢（${proxy.hits[0].closedAt - rejectedAt}ms）`);
 });
