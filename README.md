@@ -208,7 +208,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 - 先备份配置和本机存储。共用同一存储的 Desktop 和 Web 实例请统一升级、完全退出并重启。脱敏导出不含会话名单，导入后请重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的访问权。
 - 核对 `serverName`。DSH 仅支持 1 至 32 个英文字母、数字、下划线或连字符。旧记录不合规时会保留，但启动时会跳过。可保留显示名，换用合规且唯一的标识重新配置，再核对工作区、治理规则和会话名单。
-- 远程目录下载仍支持代理。从 URL 安装定义以及远端连接的校验、工具发现、OAuth 和旧版 SSE 桥接会校验公网目标。代理路径无法验证最终地址时，请求会被拒绝，不会自动改为直连。仅在网络策略允许时，为相应域名设置 `NO_PROXY`。
+- 远程目录下载仍支持代理。从 URL 安装定义以及远端连接的校验、工具发现、OAuth 和旧版 SSE 桥接会校验公网目标。配置 HTTP(S) 代理时，连接器先在本地解析并校验目标地址，再让代理通过 CONNECT 连接已校验的 IP，TLS 仍按原域名校验证书。SOCKS 等无法固定目标地址的代理会被拒绝，且不会自动改为直连。仅在网络策略允许时，为相应域名设置 `NO_PROXY`。
 
 ## 使用
 
@@ -263,7 +263,7 @@ Bundle 默认配置位于 `cordis.patch.yml`：
 
 `catalogUrl` 默认通过 jsDelivr CDN 读取公共 [dsh-mcp-connector-registry](https://github.com/duhu2000/dsh-mcp-connector-registry)，支持 ETag/TTL 缓存；主源失败时自动尝试 GitHub raw 备用源，再回退到上次缓存或随包内置目录。jsDelivr 的分支 URL 可能存在缓存延迟，因此 Registry 合并后的新卡片不保证秒级出现。需要离线/私有模式时可将 `catalogUrl` 显式设为空字符串；显式配置其他目录 URL 时不会自动切换到公共备用源。
 
-远程目录请求（包括备用源）支持 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式；同时存在时小写变量优先，未设置 `HTTPS_PROXY` 时 HTTPS 请求使用 `HTTP_PROXY`。代理地址须为 HTTP(S) URL；需要直连的目标可加入 `NO_PROXY`（例如 `localhost,127.0.0.1`）。Node.js 20+ 无需添加 `--use-env-proxy`；此行为不会修改 Host 的全局 fetch dispatcher 或 MCP 传输配置。
+远程目录请求（包括备用源）支持 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式；同时存在时小写变量优先，未设置 `HTTPS_PROXY` 时 HTTPS 请求使用 `HTTP_PROXY`。代理地址须为 HTTP(S) URL；需要直连的目标可加入 `NO_PROXY`（例如 `localhost,127.0.0.1`）。远端来源连接的受限出站请求同样支持 HTTP(S) 代理：连接器在本地解析并校验目标，通过 CONNECT 将代理连接到已校验的 IP，仍按原域名校验 TLS 证书；SOCKS 等无法固定目标地址的代理会被拒绝，不会绕过代理改走直连。Node.js 20+ 无需添加 `--use-env-proxy`；此行为不会修改 Host 的全局 fetch dispatcher 或 MCP 传输配置。
 
 代理变量必须存在于正在运行的 DSH 进程中。修改后请完全退出并重启 DSH Desktop，或从已设置变量的终端启动 `dsh web`；修改 Windows 用户环境变量不会更新已有进程。连接器不会读取系统代理设置，也不会猜测本机代理地址。
 

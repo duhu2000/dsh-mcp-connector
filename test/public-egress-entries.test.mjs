@@ -8,7 +8,9 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { readFileSync } from 'node:fs';
 
 import { apply } from '../lib/index.js';
@@ -59,6 +61,36 @@ async function startTlsFixture(t, handler) {
   return { port, origin: `https://${TARGET_HOST}:${port}` };
 }
 
+async function startConnectProxy(t) {
+  const hits = [];
+  const sockets = new Set();
+  const server = http.createServer((req, res) => { res.writeHead(405); res.end(); });
+  server.on('connect', (req, clientSocket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.on('close', () => sockets.delete(clientSocket));
+    hits.push({ authority: req.url, host: req.headers.host });
+    const index = req.url.lastIndexOf(':');
+    const host = req.url.slice(0, index).replace(/^\[|\]$/g, '');
+    const port = Number(req.url.slice(index + 1));
+    const upstream = net.connect({ host, port });
+    upstream.once('connect', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+    clientSocket.on('close', () => upstream.destroy());
+  });
+  const port = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return { url: `http://127.0.0.1:${port}`, port, hits };
+}
+
 function readBody(req) {
   return new Promise((resolve) => {
     let raw = '';
@@ -71,6 +103,7 @@ function readBody(req) {
 function installPinnedFetch(t, { requireHttps = true } = {}) {
   const hostnames = [];
   setPublicEgressTestHooks({
+    env: {},
     requireHttps,
     resolveAddresses: async (hostname) => {
       hostnames.push(hostname);
@@ -508,9 +541,9 @@ test('legacy SSE 入口：插件侧校验/发现与 Host bridge 配置都走受�
 
 /* ───────────────────────── 6. 代理拒绝分支与本地兼容 ───────────────────────── */
 
-test('代理路径无法验证时各入口统一拒绝并说明原因，不回退直连', async (t) => {
+test('不支持的代理路径（如 SOCKS）各入口统一拒绝并说明原因，不回退直连', async (t) => {
   clearProxyEnv(t);
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:9';
+  process.env.HTTPS_PROXY = 'socks5://127.0.0.1:9';
   t.after(() => { delete process.env.HTTPS_PROXY; });
   let fetchCalls = 0;
   const fetchImpl = t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; return new Response('should-not-happen'); });
@@ -537,6 +570,43 @@ test('代理路径无法验证时各入口统一拒绝并说明原因，不回�
   const sseValidation = await validateConnectionRecord({ ...remoteRecord, transport: 'sse' }, { timeoutMs: 1000 });
   assert.equal(sseValidation.kind, 'proxy-policy');
   assert.equal(fetchCalls, 0, '代理拒绝分支不得调用 fetch 或静默直连');
+});
+
+test('代理路径：远端连接校验经代理隧道访问已校验 IP，不再被一律拒绝', async (t) => {
+  clearProxyEnv(t);
+  const fixtureServer = await startTlsFixture(t, async (req, res) => {
+    if (req.method === 'POST') {
+      const message = JSON.parse(await readBody(req) || '{}');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(message.method === 'initialize' ? mcpInitializeBody(message.id) : JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  const proxy = await startConnectProxy(t);
+  setPublicEgressTestHooks({
+    env: { HTTPS_PROXY: proxy.url },
+    resolveAddresses: async (hostname) => {
+      assert.equal(hostname, TARGET_HOST);
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    // 测试 fixture 监听 loopback；核心测试已另行证明生产判定拒绝回环。
+    validateAddress: (address) => ({ address }),
+    connectOptions: { ca: cert },
+  });
+  t.after(() => setPublicEgressTestHooks(null));
+  const record = {
+    key: 'proxied', connectorId: 'proxied', serverKey: 'main', serverName: 'proxied',
+    transport: 'streamable-http', url: `${fixtureServer.origin}/mcp`,
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const validation = await validateConnectionRecord(record, { timeoutMs: 5000 });
+  assert.equal(validation.ok, true, validation.message);
+  assert.equal(validation.kind, 'connected');
+  assert.equal(proxy.hits.length, 1);
+  assert.equal(proxy.hits[0].authority, `127.0.0.1:${fixtureServer.port}`);
+  assert.equal(proxy.hits[0].host, `127.0.0.1:${fixtureServer.port}`);
 });
 
 test('远端端点审计默认严格，本机 config 来源可显式放行回环/私网（兼容）', () => {
