@@ -80,7 +80,7 @@ function makeHarness() {
     currentDirectories.set(agent.session, cwd);
     emit('session/event', agent.session, { type: 'working-directory/change', data: { cwd } });
   }
-  return { ctx, agentCtx, move, workspaces, guards, makeAgent };
+  return { ctx, agentCtx, move, workspaces, guards, makeAgent, emit };
 }
 
 test('working-directory/change overrides creation sessionIds and refreshes scopes + injection', () => {
@@ -162,5 +162,452 @@ test('falls back to creation-time sessionIds / header.cwd without a directory se
   const nested = host.makeAgent('sess-unlisted', path.join(PATH_B, 'packages', 'sub'));
   assert.equal(tracker.resolveWorkspaceId(nested.agent, { workspaces: host.workspaces }), 'ws-b');
 
+  tracker.dispose();
+});
+
+test('environment workspaces require both explicit ownership and a live directory in that environment', () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const a = { id: 'a', defaultEnvironmentId: 'env-a', sessionIds: [agent.id] };
+  const b = { id: 'b', defaultEnvironmentId: 'env-b', sessionIds: [] };
+  const resources = [{ kind: 'dir', path: PATH_A }, { kind: 'dir', path: PATH_UNREGISTERED }];
+  let owner = a;
+  const registry = host.ctx.workspaceRegistry = {
+    resolveBySession: id => id === agent.id ? owner : undefined,
+    environments: { get: id => id === 'env-a' ? { resources } : { resources: [{ kind: 'dir', path: PATH_A }] } },
+    list: () => [b, a],
+  };
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: registry.list() });
+  assert.equal(resolve(), undefined, 'no live directory');
+  host.move(agent, path.join(PATH_A, 'sub'));
+  assert.equal(resolve(), 'a');
+  owner = b;
+  assert.equal(resolve(), 'b', 'the registry decides between identical roots');
+  owner = undefined;
+  host.move(agent, PATH_A);
+  assert.equal(resolve(), undefined, 'neither the old session list nor the directory establishes ownership');
+  owner = a;
+  host.move(agent, path.join(PATH_UNREGISTERED, 'sub'));
+  assert.equal(resolve(), 'a');
+  host.move(agent, PATH_A + '-other');
+  assert.equal(resolve(), undefined);
+  host.move(agent, PATH_B);
+  assert.equal(resolve(), undefined);
+  host.move(agent, PATH_A);
+  registry.environments.get = () => undefined;
+  assert.equal(resolve(), undefined);
+  registry.resolveBySession = () => { throw new Error('unavailable'); };
+  assert.equal(resolve(), undefined);
+  tracker.dispose();
+});
+
+test('incomplete notifications coalesce and a pending refresh cannot outlive the tracker', async () => {
+  const host = makeHarness();
+  host.ctx.workspaceRegistry = { resolveBySession: () => undefined, environments: {} };
+  let refreshes = 0;
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => { refreshes++; } });
+  const changed = (domain, table) => host.emit('domain/changed', { domain, table });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  changed('other', 'workspaces');
+  changed('workspace', '');
+  await settle();
+  assert.equal(refreshes, 0);
+  changed('workspace', 'workspaces');
+  changed('workspace', 'environments');
+  await Promise.resolve();
+  assert.equal(refreshes, 0, 'the registry still holds the previous record during the write');
+  await settle();
+  assert.equal(refreshes, 1);
+  changed('workspace', 'workspaces');
+  tracker.dispose();
+  changed('workspace', 'environments');
+  await settle();
+  assert.equal(refreshes, 1);
+});
+
+test('keyed workspace notices skip reorders, inactive sessions and unrelated directory updates', async () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const owner = { id: 'a', defaultEnvironmentId: 'env-a', sessionIds: [agent.id, 'idle'] };
+  host.ctx.workspaceRegistry = {
+    get: id => id === owner.id ? owner : undefined,
+    resolveBySession: id => owner.sessionIds.includes(id) ? owner : undefined,
+    environments: {},
+  };
+  const get = host.ctx.get;
+  host.ctx.get = name => name === 'agents' ? host.agentCtx.agents : get(name);
+  let count = 0;
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => count++ });
+  const changed = (table, key, value) => host.emit('domain/changed', {
+    domain: 'workspace', table, key, operation: 'put', value,
+  });
+  const write = sessionIds => {
+    changed('workspaces', owner.id, { ...owner, sessionIds });
+    owner.sessionIds = sessionIds;
+  };
+  write(['idle', agent.id]);
+  write([agent.id]);
+  changed('environments', 'env-b', { resources: [{ kind: 'dir', path: PATH_A }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 0);
+  changed('environments', 'env-a', { resources: [{ kind: 'dir', path: PATH_B }] });
+  assert.equal(count, 1);
+  write([]);
+  assert.equal(count, 2, 'removal takes effect before the registry catches up');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 2, 'settling a removal should not repeat the refresh');
+  write([agent.id]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 3, 'new access waits for registry ownership');
+  host.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: owner.id, operation: 'deleted' });
+  assert.equal(count, 4);
+  tracker.dispose();
+});
+
+test('scope refresh resolves the workspace once per agent and execution guards always read it live', () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  host.makeAgent('other');
+  host.ctx.tools.definitions = () => Array.from({ length: 100 }, (_, i) => ({ name: 'mcp__alpha__read' + i }));
+  const reads = [];
+  let id = 'ws-a';
+  const scopes = createHostScopeController(host.ctx, {
+    getRecords: () => [{ key: 'alpha', serverName: 'alpha' }],
+    getBindings: () => [{ connectionKey: 'alpha', global: false, projects: ['ws-a'] }],
+    workspaceIdForAgent(current) { reads.push(current.id); return id; },
+  });
+  scopes.mountAgents(host.agentCtx);
+  assert.equal(reads.length, 2);
+  assert.deepEqual(reads, ['sess-1', 'other']);
+  const [guard] = host.guards;
+  id = 'ws-b';
+  assert.ok(guard({ name: 'mcp__alpha__read0', agent }));
+  id = 'ws-a';
+  assert.equal(guard({ name: 'mcp__alpha__read0', agent }), undefined);
+  assert.equal(reads.length, 4);
+  scopes.dispose();
+});
+
+test('committed membership can immediately revoke but cannot grant ahead of registry ownership', async () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const owner = { id: 'a', defaultEnvironmentId: 'env-a', sessionIds: [agent.id] };
+  host.ctx.workspaceRegistry = {
+    get: () => owner,
+    resolveBySession: id => owner.sessionIds.includes(id) ? owner : undefined,
+    environments: { get: () => ({ resources: [{ kind: 'dir', path: PATH_A }] }) },
+  };
+  host.move(agent, PATH_A);
+  const resolve = () => tracker.resolveWorkspaceId(agent);
+  let shown = owner.id;
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => { shown = resolve(); } });
+  const publish = sessionIds => host.emit('domain/changed', {
+    domain: 'workspace', table: 'workspaces', key: owner.id, operation: 'put', value: { sessionIds },
+  });
+  publish([]);
+  assert.equal(resolve(), undefined);
+  assert.equal(shown, undefined);
+  owner.sessionIds = [];
+  publish([agent.id]);
+  assert.equal(resolve(), undefined);
+  assert.equal(shown, undefined);
+  await Promise.resolve();
+  owner.sessionIds = [agent.id];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown, owner.id);
+  tracker.dispose();
+});
+
+test('legacy directory service loss cannot restore the creation workspace, even on a later refresh', () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const tracker = createLiveWorkspaceTracker(host.ctx);
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  host.move(agent, PATH_B);
+  assert.equal(resolve(), 'ws-b');
+  host.ctx.get = () => undefined;
+  host.emit('internal/service', 'workingDirectory', undefined);
+  assert.equal(resolve(), undefined);
+  host.emit('session/event', agent.session, { type: 'turn/start' });
+  assert.equal(resolve(), undefined);
+  host.ctx.get = () => ({ get: () => PATH_B });
+  host.emit('internal/service', 'workingDirectory', host.ctx.get());
+  assert.equal(resolve(), 'ws-b');
+  tracker.dispose();
+});
+
+test('a fresh tracker denies stale directory state and unverified history without granting from the log', async () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const tracker = createLiveWorkspaceTracker({ on: host.ctx.on });
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  agent.session.readonlyView = () => ({ getState: key => key === 'workingDirectory'
+    ? { value: PATH_B, meta: { registered: false } } : undefined });
+  assert.equal(resolve(), undefined);
+  agent.session = { id: agent.id, header: { cwd: PATH_A }, readEvents: async () => [
+    { type: 'workspace-root/change', data: { cwd: PATH_B } },
+  ] };
+  assert.equal(resolve(), undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolve(), undefined);
+  agent.session = { id: agent.id, header: { cwd: PATH_A }, readEvents: async () => [{ type: 'turn/start' }] };
+  resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resolve(), 'ws-a');
+  host.emit('session/event', agent.session, { type: 'workspace-root/change' });
+  assert.equal(resolve(), undefined);
+  tracker.dispose();
+});
+
+test('legacy fallback stays closed for ambiguous or failed directory history reads', async () => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  const tracker = createLiveWorkspaceTracker({ get: name => name === 'sessionProjections' ? { register() {} } : undefined });
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  for (const readEvents of [undefined, async () => [{ type: 'working-directory/change' }], async () => { throw Error('offline'); }]) {
+    agent.session = { id: agent.id, seq: 1, header: { cwd: PATH_A }, readEvents };
+    assert.equal(resolve(), undefined);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resolve(), undefined);
+  }
+  tracker.dispose();
+});
+
+test('legacy snapshots prove an unmoved history once and cannot supply a new project', () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker({ on: host.ctx.on,
+    get: name => name === 'sessionProjections' ? { register() {} } : undefined });
+  const { agent } = host.makeAgent();
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  let reads = 0;
+  const history = snapshotEvents => ({ id: agent.id, header: { cwd: PATH_A }, seq: 1, snapshotEvents });
+  agent.session = history(() => { reads++; return [{ type: 'turn/start' }]; });
+  assert.equal(resolve(), 'ws-a');
+  assert.equal(resolve(), 'ws-a');
+  assert.equal(reads, 1);
+  for (const read of [
+    () => [{ type: 'working-directory/change', data: { cwd: PATH_B } }],
+    () => [{ type: 'workspace-root/change', data: { cwd: PATH_B } }],
+    () => [], () => { throw Error('unavailable'); },
+  ]) {
+    agent.session = history(read);
+    assert.equal(resolve(), undefined);
+  }
+  tracker.dispose();
+});
+
+test('a move during a pending history read only invalidates its own session', async () => {
+  const host = makeHarness();
+  const tracker = createLiveWorkspaceTracker({ on: host.ctx.on });
+  const { agent } = host.makeAgent();
+  const other = host.makeAgent('second', PATH_B).agent;
+  const resolve = current => tracker.resolveWorkspaceId(current, { workspaces: host.workspaces });
+  let finish;
+  agent.session.readEvents = () => new Promise(done => { finish = done; });
+  assert.equal(resolve(agent), undefined);
+  host.emit('session/event', agent.session, { type: 'workspace-root/change' });
+  finish([{ type: 'turn/start' }]);
+  await new Promise(done => setImmediate(done));
+  assert.equal(resolve(agent), undefined);
+  assert.equal(resolve(other), 'ws-b');
+  tracker.dispose();
+});
+
+test('unavailable history retries on a later turn, but a confirmed move stays denied', async t => {
+  const host = makeHarness();
+  const { agent } = host.makeAgent();
+  let reads = 0;
+  agent.session.seq = 1;
+  agent.session.readEvents = async () => {
+    if (++reads === 1) throw Error('offline');
+    return reads === 2 ? [] : [{ type: 'turn/start' }];
+  };
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => resolve() });
+  t.after(() => tracker.dispose());
+  const resolve = () => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  const turn = async () => {
+    host.emit('session/event', agent.session, { type: 'turn/start' });
+    await new Promise(done => setImmediate(done));
+  };
+  assert.equal(resolve(), undefined);
+  await new Promise(done => setImmediate(done));
+  assert.equal(resolve(), undefined);
+  assert.equal(reads, 1);
+  await turn();
+  assert.equal(resolve(), undefined);
+  assert.equal(reads, 2);
+  await turn();
+  assert.equal(resolve(), 'ws-a');
+  host.emit('session/event', agent.session, { type: 'workspace-root/change' });
+  await turn();
+  assert.equal(resolve(), undefined);
+  assert.equal(reads, 3);
+});
+
+test('concurrent verified histories publish one refresh and never delay a move', async t => {
+  const host = makeHarness();
+  let count = 0;
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange() { count++; } });
+  t.after(() => tracker.dispose());
+  const agents = Array.from({ length: 12 }, (_, i) => host.makeAgent('peer-' + i).agent);
+  const resolve = agent => tracker.resolveWorkspaceId(agent, { workspaces: host.workspaces });
+  for (const agent of agents) {
+    agent.session.readEvents = async () => [{ type: 'turn/start' }];
+    assert.equal(resolve(agent), undefined);
+  }
+  await new Promise(done => setImmediate(done));
+  assert.equal(count, 1);
+  assert.ok(agents.every(agent => resolve(agent) === 'ws-a'));
+  host.emit('session/event', agents[0].session, { type: 'working-directory/change' });
+  assert.equal(count, 2);
+  assert.equal(resolve(agents[0]), undefined);
+});
+
+test('a guard lookup or failed installation cannot hide a pending workspace deletion', () => {
+  const host = makeHarness();
+  const { agent, scopeDenied } = host.makeAgent();
+  const root = path.join(PATH_A, 'child');
+  const child = { id: 'child', path: root, sessionIds: [] };
+  host.workspaces.push(child);
+  host.move(agent, root);
+  const get = host.ctx.get;
+  host.ctx.get = key => key === 'agents' ? host.agentCtx.agents : get(key);
+  host.ctx.workspaceRegistry = { list: () => host.workspaces };
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => scopes.refresh() });
+  const scopes = createHostScopeController(host.ctx, {
+    getRecords: () => [{ key: 'alpha', serverName: 'alpha' }],
+    getBindings: () => [{ connectionKey: 'alpha', global: false, projects: [child.id] }],
+    workspaceIdForAgent: tracker.resolveWorkspaceId,
+    onScopeApplied: tracker.recordScope,
+  });
+  scopes.mountAgents(host.agentCtx);
+  const name = 'mcp__alpha__ping';
+  assert.ok(!scopeDenied().has(name));
+  host.workspaces.pop();
+  assert.ok([...host.guards][0]({ name, agent }));
+  const restrict = agent.ctx.tools.restrict;
+  agent.ctx.tools.restrict = () => { throw Error('one failed installation'); };
+  host.emit('tools/change');
+  agent.ctx.tools.restrict = restrict;
+  assert.ok(!scopeDenied().has(name));
+  host.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: child.id, operation: 'deleted' });
+  assert.ok(scopeDenied().has(name));
+  tracker.dispose();
+  scopes.dispose();
+});
+
+for (const trigger of ['tools/change', 'binding change', 'release']) {
+  test('scope controller retries one failure after ' + trigger, async t => {
+    const host = makeHarness();
+    const { agent, scopeDenied } = host.makeAgent();
+    const restrict = agent.ctx.tools.restrict;
+    let releaseFailed = false;
+    agent.ctx.tools.restrict = filter => {
+      const dispose = restrict(filter);
+      return () => {
+        if (trigger === 'release' && !releaseFailed) {
+          releaseFailed = true;
+          throw Error('release unavailable');
+        }
+        dispose();
+      };
+    };
+    const bindings = ['alpha', 'beta'].map(connectionKey => ({
+      connectionKey, global: false, projects: [connectionKey === 'alpha' ? 'a' : 'b'],
+    }));
+    const scopes = createHostScopeController(host.ctx, {
+      getRecords: () => bindings.map(({ connectionKey: key }) => ({ key, serverName: key })),
+      getBindings: () => bindings, workspaceIdForAgent: () => 'a',
+    });
+    t.after(() => scopes.dispose());
+    scopes.mountAgents(host.agentCtx);
+    assert.deepEqual([...scopeDenied()], ['mcp__beta__ping']);
+    bindings[0].projects = ['b'];
+    bindings[1].projects = ['a'];
+    let attempts = 0;
+    const names = host.ctx.tools.definitions;
+    host.ctx.tools.definitions = () => {
+      if (++attempts === 1 && trigger !== 'release') throw Error('temporarily offline');
+      return names();
+    };
+    if (trigger === 'tools/change') host.emit('tools/change');
+    else scopes.refresh();
+    await new Promise(done => setImmediate(done));
+    assert.deepEqual([...scopeDenied()], ['mcp__alpha__ping']);
+    assert.equal(attempts, 2);
+    if (trigger === 'tools/change') {
+      // A successful intervening event cancels the first pending retry.
+      attempts = 0;
+      host.ctx.tools.definitions = () => {
+        if (++attempts !== 2) throw Error('offline');
+        return names();
+      };
+      for (let i = 0; i < 3; i++) host.emit('tools/change');
+      await new Promise(done => setImmediate(done));
+      assert.equal(attempts, 4, 'only the last failure needs compensation');
+    }
+  });
+}
+
+for (const failure of ['names', 'restrict', 'persistent']) {
+  test('membership revocation recovers from a failed scope refresh: ' + failure, async t => {
+    const host = makeHarness();
+    const { agent, scopeDenied } = host.makeAgent();
+    const owner = { id: 'a', defaultEnvironmentId: 'env-a', sessionIds: [agent.id] };
+    host.ctx.workspaceRegistry = {
+      get: () => owner,
+      resolveBySession: id => owner.sessionIds.includes(id) ? owner : undefined,
+      environments: { get: () => ({ resources: [{ kind: 'dir', path: PATH_A }] }) },
+    };
+    host.move(agent, PATH_A);
+    const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange: () => scopes.refresh() });
+    const scopes = createHostScopeController(host.ctx, {
+      getRecords: () => [{ key: 'alpha', serverName: 'alpha' }],
+      getBindings: () => [{ connectionKey: 'alpha', global: false, projects: ['a'] }],
+      workspaceIdForAgent: current => tracker.resolveWorkspaceId(current),
+    });
+    t.after(() => { tracker.dispose(); scopes.dispose(); });
+    scopes.mountAgents(host.agentCtx);
+    let attempts = 0;
+    const tools = failure === 'restrict' ? agent.ctx.tools : host.ctx.tools;
+    const method = failure === 'restrict' ? 'restrict' : 'definitions';
+    const original = tools[method];
+    tools[method] = (...args) => {
+      if (++attempts === 1 || (failure === 'persistent' && attempts <= 2)) throw Error('temporarily unavailable');
+      return original(...args);
+    };
+    host.emit('domain/changed', { domain: 'workspace', table: 'workspaces', key: 'a',
+      operation: 'put', value: { sessionIds: [] } });
+    const name = 'mcp__alpha__ping';
+    assert.ok([...host.guards][0]({ name, agent }));
+    owner.sessionIds = [];
+    await new Promise(done => setImmediate(done));
+    assert.equal(attempts, 2);
+    const turn = () => host.emit('session/event', agent.session, { type: 'turn/start' });
+    turn();
+    assert.ok(scopeDenied().has(name));
+    turn();
+    assert.equal(attempts, failure === 'persistent' ? 3 : 2);
+  });
+}
+
+test('a delayed membership update stops triggering refreshes once the registry catches up', async () => {
+  const host = makeHarness();
+  const owner = { id: 'a', sessionIds: [] };
+  host.ctx.workspaceRegistry = { get: () => owner, environments: {} };
+  let refreshes = 0;
+  const tracker = createLiveWorkspaceTracker(host.ctx, { onDirectoryChange() { refreshes++; } });
+  host.emit('domain/changed', {
+    domain: 'workspace', table: 'workspaces', key: owner.id, operation: 'put', value: { sessionIds: ['s'] },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  owner.sessionIds = ['s'];
+  const turn = () => host.emit('session/event', { id: 's' }, { type: 'turn/start' });
+  turn();
+  const settled = refreshes;
+  assert.ok(settled > 0);
+  turn();
+  assert.equal(refreshes, settled);
   tracker.dispose();
 });

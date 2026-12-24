@@ -15,7 +15,7 @@ const client = '@deepseek-ai/dsh-mcp-client';
 const latest = '0.3.0-rc.4';
 const next = '0.3.0-rc.5';
 const untested = '0.3.0-rc.6';
-const alpha = '0.3.0-alpha.1';
+const alpha = '0.4.0-alpha.1';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: '0.3.0-rc.1' } };
 function registry(tags = {}, extra = []) {
   const channels = { latest, next, alpha, ...tags };
@@ -36,6 +36,12 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
   assert.ok(check.includes('dshmarket@' + marketVersion));
   assert.match(check, /ref: [0-9a-f]{40}/);
   assert.ok(ci.includes('test/plugin-compatibility-host.test.mjs'));
+  assert.ok(ci.includes('test/live-workspace-host.test.mjs'));
+  assert.ok(ci.includes('DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR:'));
+  const legacy = read('.github/workflows/ci.yml').split('  smart-host:')[1].split('  fresh-install:')[0];
+  assert.ok(legacy.includes('DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json'));
+  assert.ok(legacy.includes('DSH_SESSION_HOST_VERSION: 0.2.2-rc.1'));
+  assert.ok(legacy.includes('node --test test/live-workspace-host.test.mjs'));
   for (const v of ['0.1.1-rc.2', '0.2.0-rc.1', '0.2.2-rc.1', '0.2.3-alpha.3', ...testedHosts, '0.3.0', '0.3.1-alpha.1', '0.3.5']) {
     assert.deepEqual(rejects(candidate, v), [], v);
   }
@@ -45,16 +51,16 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
   }
 });
 
-test('admitting the 0.4 source alpha still requires review when it reaches npm', () => {
-  const version = '0.4.0-alpha.1';
+test('the tested npm alpha does not mask a published connector missing its exact version', () => {
   const published = { ...candidate, version: '0.2.132', peerDependencies: {
     ...candidate.peerDependencies, [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0 || 0.3.0-alpha.1 || >=0.3.0-rc.1 <0.4.0-0',
   } };
-  const report = inspectHosts(registry({ alpha: version }), candidate, published);
-  assert.deepEqual(report.results.find(r => r.version === version), {
-    version, channels: ['alpha'], tested: false, local: [], live: [client], review: true,
+  const report = inspectHosts(registry(), candidate, published);
+  assert.deepEqual(report.results.find(r => r.version === alpha), {
+    version: alpha, channels: ['alpha'], tested: true, local: [], live: [client], review: false,
   });
-  assert.equal(report.candidateOk, false);
+  assert.equal(report.candidateOk, true);
+  assert.equal(report.publishedOk, false);
 });
 
 test('a compatible candidate cannot mask incompatibility of the published connector', () => {
@@ -74,7 +80,7 @@ test('the alpha-only gap in 0.2.129 fails both published and candidate checks in
   const report = inspectHosts(data, candidate, old);
   assert.equal(report.candidateOk, true);
   assert.equal(report.publishedOk, false);
-  assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version), [alpha]);
+  assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version), ['0.3.0-alpha.1', alpha]);
   assert.equal(inspectHosts(data, old, null).candidateOk, false);
 });
 
@@ -90,7 +96,7 @@ test('new alpha, next, latest and intermediate releases need review even inside 
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));
   }
-  const result = inspectHosts(registry({}, ['0.3.1']), candidate, candidate).results.at(-1);
+  const result = inspectHosts(registry({}, ['0.3.1']), candidate, candidate).results.find(r => r.version === '0.3.1');
   assert.equal(result.review, true);
   assert.deepEqual(result.local, []);
 });
@@ -222,7 +228,7 @@ test('a stale connector next is rejected even when latest admits both DSH channe
   assert.deepEqual(latestOnly.snapshot.connectorNext.rejected, []);
   const newHost = await probeTags(t, old, candidate, registry({ latest: next }, [untested]));
   assert.deepEqual(newHost.snapshot.review, [untested]);
-  assert.deepEqual(newHost.snapshot.connectorNext.rejected, [...testedHosts, untested]);
+  assert.deepEqual(newHost.snapshot.connectorNext.rejected, [...testedHosts, untested].sort(semver.compare));
 });
 
 test('a missing, unreadable or malformed next never falls back to latest or echoes the response', async t => {
