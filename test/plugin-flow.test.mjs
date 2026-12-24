@@ -3488,6 +3488,110 @@ test('shared OAuth snapshot reconciles a timed-out re-mount without waiting for 
   assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
 });
 
+// Keep the original startup in flight until the foreground rollback returns.
+// Its late update must not win over the credential published during cleanup.
+async function timeOutOAuthRestore(t, host, snapshotId, { onStart, onCleanup, onRemount } = {}) {
+  const { loader, tools, webCall } = host;
+  const update = loader.update.bind(loader);
+  const gate = holdStartup(t);
+  let started = false, cleaning = false;
+  t.mock.method(loader, 'update', async (id, patch) => {
+    if (id === 'mcp-company-main' && patch.config) {
+      if (!started) {
+        started = true;
+        await onStart?.();
+        await gate.pending;
+      } else if (cleaning && onRemount) {
+        await onRemount();
+        onRemount = undefined;
+      }
+    }
+    return update(id, patch);
+  });
+  const denied = () => [...tools.guards].some(guard => guard({ name: 'mcp__company-main__lookup', agent: { id: 'other' } }));
+  try {
+    await expectStartupTimeout(webCall('restoreSnapshot', { snapshotId }));
+    assert.ok(started && denied());
+    await onCleanup?.();
+    assert.ok(denied(), 'a peer rotation must not release the pending client');
+  } finally {
+    cleaning = true;
+    gate.resume();
+  }
+  await waitFor(() => !denied());
+  assert.equal(onRemount, undefined);
+}
+
+for (const change of ['rotation before timeout', 'rotation during cleanup', 'rotation during remount', 'resource loss during cleanup']) {
+  test('shared OAuth timeout rollback reconciles the original grant: ' + change, { timeout: 15000 }, async t => {
+    const tokenResources = ['company', 'ipr'];
+    const host = await rotatingSharedGrant(t, { tokenResources, seedPrivate: false, startupTimeoutMs: 1000 });
+    setOAuthOwner(host);
+    const { key, webCall, tables, loader, logs, journal } = host;
+    // Keep the snapshot grant on a disabled peer. Rollback must reload the
+    // current binding shared with risk, not the snapshot's target grant.
+    assert.equal((await webCall('connect', { connectorId: 'ipr' })).detail.grantKey, key);
+    assert.ok((await webCall('setEnabled', { key: 'ipr-main', enabled: false })).ok);
+    const snapshotId = (await webCall('createSnapshot')).detail.id;
+    tokenResources.push('risk');
+    const connecting = webCall('connect', { connectorId: 'risk' });
+    await autoApproveAt(logs, 1);
+    const connected = await connecting;
+    assert.ok(connected.ok, connected.message);
+    const original = connected.detail.grantKey;
+    assert.notEqual(original, key);
+    assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
+    const excluded = change === 'resource loss during cleanup';
+    const rotate = () => rotateInJournal(host, original, excluded ? 'company' : undefined);
+    await timeOutOAuthRestore(t, host, snapshotId, {
+      onStart: change === 'rotation before timeout' ? rotate : undefined,
+      onCleanup: change.endsWith('during cleanup') ? rotate : undefined,
+      onRemount: change === 'rotation during remount' ? rotate : undefined,
+    });
+    assert.equal((await tables.get('connections').get('company-main')).auth.grantKey, original);
+    assert.equal(await mountedOAuthStatus(loader, 'company'), excluded ? null : 200);
+    assert.equal(await mountedOAuthStatus(loader, 'risk'), 200);
+    const latest = await journal.get(original);
+    assert.ok((await tables.get('grants').get(original)).accessToken === latest.accessToken);
+    if (!excluded) {
+      assert.equal(loader.resolve('mcp-company-main').options.config.failOnStartupError, false);
+      assert.ok((await webCall('reconnect', { key: 'company-main' })).ok);
+      assert.equal(await mountedOAuthStatus(loader, 'company'), 200);
+    }
+  });
+}
+
+test('shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON', {
+  skip: !storageAnchor, timeout: 15000,
+}, async t => {
+  const seed = await rotatingSharedGrant(t, { seedPrivate: false, startupTimeoutMs: 1000 });
+  const { key, original, journal, apply, config } = seed;
+  const connection = await seed.tables.get('connections').get('company-main');
+  await seed.dispose();
+  const { openDomain, openOAuthHost } = await realStorageFixture(t);
+  const initial = await openDomain();
+  await initial.tables.get('connections').put(connection.key, connection);
+  await initial.tables.get('grants').put(key, original);
+  await initial.close();
+  const reader = await openOAuthHost();
+  await apply(reader.ctx, config);
+  const snapshotId = (await reader.webCall('createSnapshot')).detail.id;
+  const writer = await openOAuthHost();
+  await apply(writer.ctx, config);
+  const refreshWriter = seed.scheduledRefresh;
+  const header = host => host.loader.entries.get('mcp-company-main')?.options.config.headers.Authorization;
+  await timeOutOAuthRestore(t, reader, snapshotId, { onCleanup: async () => {
+    refreshWriter();
+    await waitFor(() => header(writer) && header(writer) !== 'Bearer ' + original.accessToken);
+    assert.equal(await mountedOAuthStatus(writer.loader, 'company'), 200);
+  } });
+  assert.equal(await mountedOAuthStatus(reader.loader, 'company'), 200);
+  assert.equal(seed.oauth.state.refreshAttempts, 1);
+  const latest = await journal.get(key);
+  assert.ok(header(reader) === 'Bearer ' + latest.accessToken);
+  assert.ok((await reader.tables.get('grants').get(key)).accessToken === latest.accessToken);
+});
+
 for (const action of ['restore', 'rebind']) {
   test('shared OAuth resource loss during ' + action + ' never passes the narrowed credential to an existing client',
     { timeout: 15000 }, async t => {
