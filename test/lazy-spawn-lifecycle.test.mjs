@@ -423,3 +423,66 @@ test('normalizeConnectionRecord preserves explicit processMode and rejects inval
     /invalid connection record: .*processMode/,
   );
 });
+
+test('promoteLateRegistration recovers loader-applied entries and schedules idle reclaim', async () => {
+  const rec = { key: 'slow', serverName: 'slow', enabled: true, injectionMode: 'session', transport: 'stdio' };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'slow' ? rec : null),
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isAccessBlocked: () => null,
+    isStdioConfirmed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    idleReclaimMs: 40,
+    provisionRecord: async () => ({ status: 'loader-applied', reason: 'tools-not-registered-yet' }),
+  });
+  try {
+    ctrl.markDeferred(rec, 'on-demand');
+    const wake = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.equal(wake.ok, false);
+    assert.equal(wake.state, 'loader-applied');
+    assert.equal(ctrl.getStatusView('slow').idleReclaimAt, null);
+
+    // Wrong generation must be rejected (fail-closed)
+    const bad = ctrl.promoteLateRegistration(rec, { generation: wake.generation + 99 });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.reason, 'stale-generation');
+
+    // Matching generation promotes to mounted and schedules idle reclaim
+    const ok = ctrl.promoteLateRegistration(rec, { generation: wake.generation });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.state, 'mounted');
+    assert.equal(ctrl.statusOf('slow').state, 'mounted');
+    assert.equal(ctrl.getStatusView('slow').idleReclaimAt !== null, true);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('wake honors timeout budget up to 30_000 ms for slow-start MCPs', async () => {
+  let seenTimeout = null;
+  const rec = { key: 'blender', serverName: 'blender', enabled: true, injectionMode: 'session', transport: 'stdio' };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'blender' ? rec : null),
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isAccessBlocked: () => null,
+    isStdioConfirmed: () => true,
+    provisionRecord: async (_r, opts) => {
+      seenTimeout = opts.startupRequestTimeoutMs;
+      return { status: 'mounted', reason: 'lazy-wake' };
+    },
+  });
+  try {
+    ctrl.markDeferred(rec, 'on-demand');
+    const res = await ctrl.wake(rec, { agent: { id: 'a1' }, timeoutMs: 30_000 });
+    assert.equal(res.ok, true);
+    assert.equal(seenTimeout, 30_000);
+  } finally {
+    ctrl.dispose();
+  }
+});
