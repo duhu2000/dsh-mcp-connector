@@ -413,6 +413,38 @@ test('buildManualRecord: 局域网 HTTP 默认拒绝，仅显式授权的私有 
   assert.throws(() => buildManualRecord({ name: 'A', url: 'ftp://x/stream' }), /protocol|invalid url/);
 });
 
+test('CGNAT HTTP 仅接受逐条布尔确认，重载时保留授权，回环和 HTTPS 不保留', () => {
+  for (const host of ['100.64.0.0', '100.127.255.255', '100.96.1.2', '[::ffff:100.96.1.2]', '[fd7a:115c:a1e0::1234]']) {
+    const input = { name: 'demo', url: `http://${host}:8080/mcp` };
+    for (const allowInsecurePrivateNetwork of [undefined, false, 'true']) {
+      assert.throws(() => buildManualRecord({ ...input, allowInsecurePrivateNetwork }),
+        { code: 'INSECURE_PRIVATE_NETWORK_REQUIRES_CONFIRMATION' }, host);
+    }
+    const record = buildManualRecord({ ...input, allowInsecurePrivateNetwork: true });
+    assert.equal(record.allowInsecurePrivateNetwork, true);
+    assert.equal(normalizeConnectionRecord(record).allowInsecurePrivateNetwork, true);
+    assert.throws(() => normalizeConnectionRecord({ ...record, allowInsecurePrivateNetwork: false }), /explicit confirmation/);
+    assert.throws(() => normalizeConnectionRecord({ ...record, sourceTrust: 'remote' }), /explicit confirmation/);
+    for (const url of ['http://localhost/mcp', `https://${host}/mcp`]) {
+      assert.equal(normalizeConnectionRecord({ ...record, url }).allowInsecurePrivateNetwork, undefined);
+    }
+  }
+});
+
+test('HTTP 确认不放行共享网段外的公网地址、保留服务、元数据及其 IPv4 映射', () => {
+  for (const ip of [
+    '100.63.255.255', '100.128.0.0', '100.100.0.1', '100.100.100.100', '100.100.100.200',
+    '100.101.102.103', '100.115.92.0', '100.115.93.255', '169.254.169.254',
+  ]) {
+    for (const host of [ip, `[::ffff:${ip}]`]) {
+      assert.throws(() => buildManualRecord({ name: 'demo', url: `http://${host}/mcp`, allowInsecurePrivateNetwork: true }), /protocol/, host);
+    }
+  }
+  for (const host of ['[fd7a:115c:a1e0::53]', '[fd00:ec2::254]', 'device.example.ts.net']) {
+    assert.throws(() => buildManualRecord({ name: 'demo', url: `http://${host}/mcp`, allowInsecurePrivateNetwork: true }), /protocol/, host);
+  }
+});
+
 test('serverName is checked after normalization without truncating identities or display names', () => {
   const url = 'https://example.test/mcp';
   const boundary = 'a'.repeat(32);

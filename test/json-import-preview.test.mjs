@@ -31,6 +31,16 @@ test('serverName errors identify the source field and leave other preview items 
 });
 
 for (const [format, input] of Object.entries(fixtures)) {
+  test(`${format}: CGNAT HTTP requires explicit consent on the imported entry`, () => {
+    const url = 'http://100.96.1.2/mcp';
+    const [unconfirmed, valid] = previewJsonEntries(input({ url }), options);
+    assert.match(unconfirmed.issues[0].message, /allowInsecurePrivateNetwork=true/);
+    assert.ok(valid.record);
+    const [approved, other] = previewJsonEntries(input({ url, allowInsecurePrivateNetwork: true }), options);
+    assert.equal(approved.record.allowInsecurePrivateNetwork, true);
+    assert.equal(other.record.allowInsecurePrivateNetwork, undefined);
+  });
+
   test(`${format}: injection mode errors are localized to the entry, never echo the value`, () => {
     const [invalid, valid] = previewJsonEntries(input({ ...http, injectionMode: 'unrecognized-value' }), options);
     assert.equal(invalid.record, undefined);

@@ -748,7 +748,7 @@
   MESSAGES.en = {
   'JSON 格式错误，请检查输入': 'Invalid JSON. Check the input and try again.',
   '支持 mcpServers 和 connections，可导入 Streamable HTTP、SSE 与 stdio。': 'Supports mcpServers and connections with Streamable HTTP, SSE, and stdio.',
-  '内网明文 HTTP 需在对应条目显式设置 allowInsecurePrivateNetwork=true。': 'For plain HTTP on a private network, set allowInsecurePrivateNetwork=true in the entry.',
+  '私有 IP 或 CGNAT 地址（如 Tailscale）使用 HTTP 时，需在对应条目设置 allowInsecurePrivateNetwork=true。': 'For HTTP on a private or CGNAT address (such as Tailscale), set allowInsecurePrivateNetwork=true on that entry.',
   '预览导入': 'Preview import',
   'stdio · 启动本机程序': 'stdio · Starts a local program',
   '输入含 enabled: true': 'Input includes enabled: true',
@@ -1155,7 +1155,7 @@
       "搜索「{query}」": "Search “{query}”",
       "作用域 revision={revision}": "scope revision={revision}",
       "回滚上次范围变更": "Roll back the last scope change",
-      "局域网 HTTP 风险已确认": "LAN HTTP risk accepted",
+      "明文 HTTP 风险已确认": "Plain HTTP risk accepted",
       "{stage} · {code}：{message}；建议：{action}": "{stage} · {code}: {message}; suggested action: {action}",
       "；最近成功：{at}": "; last success: {at}",
       "已保存会话允许列表，已选择 {count} 个会话": "Session allowlist saved with {count} selected",
@@ -1281,7 +1281,7 @@
       "保存并重连": "Save and reconnect",
       "添加 MCP 连接": "Add MCP connection",
       "粘贴 MCP JSON": "Paste MCP JSON",
-      "支持 {code} 的 Streamable HTTP、SSE 与 stdio（command/args/env/cwd），配置和凭据仅保存在 DSH 本机。私有 IP 明文 HTTP 必须在对应条目显式设置 {flag}。": "Supports {code} Streamable HTTP, SSE, and stdio (command/args/env/cwd). Configuration and credentials are stored only on this DSH host. Plain HTTP to a private IP must be opted into explicitly on that entry with {flag}.",
+      "支持 {code} 的 Streamable HTTP、SSE 与 stdio（command/args/env/cwd），配置和凭据仅保存在 DSH 本机。私有 IP 或 CGNAT 地址使用明文 HTTP 必须在对应条目显式设置 {flag}。": "Supports {code} Streamable HTTP, SSE, and stdio (command/args/env/cwd). Configuration and credentials are stored only on this DSH host. Plain HTTP to a private or CGNAT IP must be opted into explicitly on that entry with {flag}.",
       "校验并导入": "Validate and import",
       "粘贴厂商提供的 ConnectorDescriptor JSON 地址。安装成功后会作为卡片显示在本机「市场」。": "Paste the ConnectorDescriptor JSON URL provided by the vendor. After a successful install it appears as a card in this host's Market.",
       "公共市场如何上架": "How public market listing works.",
@@ -1295,8 +1295,10 @@
       "Streamable HTTP（兼容 SSE）": "Streamable HTTP (SSE compatible)",
       "stdio（本地进程）": "stdio (local process)",
       "MCP URL（必填）": "MCP URL (required)",
-      "我确认这是可信的局域网私有 IP，并接受 HTTP 传输可被同网段监听或篡改的风险。": "I confirm this is a trusted private LAN IP and accept that HTTP traffic can be intercepted or tampered with by hosts on the same network.",
-      "仅放行 10/8、172.16/12、192.168/16 和 IPv6 ULA 字面量；域名、公网 HTTP、链路本地与云元数据地址仍会被拒绝。": "Only literal addresses in 10/8, 172.16/12, 192.168/16, and the IPv6 ULA range are allowed; domain names, public HTTP, link-local, and cloud metadata addresses are still rejected.",
+      '请先核实目标 IP 和网络路径可信，再勾选明文 HTTP 风险确认，或在对应 JSON 条目中设置 "allowInsecurePrivateNetwork": true。': 'Verify that you trust the IP and network path, then check the plain HTTP consent box or set "allowInsecurePrivateNetwork": true in the corresponding JSON entry.',
+      '请使用 HTTPS。HTTP 仅允许回环地址，或经显式确认且符合条件的私有 IP 或 CGNAT 地址。': 'Use HTTPS. HTTP is limited to loopback or explicitly approved, eligible private or CGNAT IP addresses.',
+      "我已核实目标 IP 和网络路径可信，并接受明文 HTTP 可能被监听或篡改的风险。": "I trust the destination IP and network path and accept that plain HTTP traffic may be intercepted or modified.",
+      "仅适用于 10/8、172.16/12、192.168/16、IPv6 ULA 和 100.64.0.0/10（CGNAT）中的 IP，特殊服务地址除外。仅凭 IP 无法确认流量经过 Tailscale。": "Only IP literals in 10/8, 172.16/12, 192.168/16, IPv6 ULA and 100.64.0.0/10 (CGNAT) qualify. Special service addresses are excluded. An IP alone cannot confirm that traffic uses Tailscale.",
       "鉴权方式": "Authentication",
       "无鉴权": "No authentication",
       "额外 Headers（可选 JSON）": "Extra headers (optional JSON)",
@@ -3435,7 +3437,7 @@
     const healthClass = r.connectionState === 'healthy' ? 'pass' : ['reauth', 'recovering', 'degraded'].includes(r.connectionState) ? 'partial' : r.connectionState === 'unavailable' ? 'fail' : '';
     const healthBadge = `<span class="badge ${healthClass}">${esc(t(healthLabels[r.connectionState] || '状态未知'))}</span>`;
     const scopeBadge = `<span class="badge">${esc(t(r.scope?.label || '全局'))}</span>`;
-    const insecureNetworkBadge = r.insecurePrivateNetwork === true ? `<span class="badge partial">${t('局域网 HTTP 风险已确认')}</span>` : '';
+    const insecureNetworkBadge = r.insecurePrivateNetwork === true ? `<span class="badge partial">${t('明文 HTTP 风险已确认')}</span>` : '';
     const enabled = r.enabled !== false;
     // stdio 门禁状态（复审 P1-3）：必须区分「待确认」与「目录/端点不可验证」。
     // 前者给继续确认入口，后者说明停用原因并保持未挂载。
@@ -3673,8 +3675,8 @@
     const text = String(message || t('未知错误'));
     const withAdvice = (advice) => `${text.replace(/[。！？.!?\s]+$/, '')}${t('。')}${t(advice)}`;
     if (/CLI|OAuth|待授权|管理员|本地 MCP/i.test(text)) return text;
-    if (/private-network HTTP requires explicit confirmation/i.test(text)) return withAdvice('如目标是可信的局域网私有 IP，请勾选明文 HTTP 风险确认；请勿对公网或不可信服务开启。');
-    if (/protocol not allowed|only https/i.test(text)) return withAdvice('公网地址必须使用 HTTPS；HTTP 只允许回环地址，或经显式确认的私有 IP 字面量。');
+    if (/private-network HTTP requires explicit confirmation/i.test(text)) return withAdvice('请先核实目标 IP 和网络路径可信，再勾选明文 HTTP 风险确认，或在对应 JSON 条目中设置 "allowInsecurePrivateNetwork": true。');
+    if (/protocol not allowed|only https/i.test(text)) return withAdvice('请使用 HTTPS。HTTP 仅允许回环地址，或经显式确认且符合条件的私有 IP 或 CGNAT 地址。');
     if (/JSON/i.test(text)) return withAdvice('请检查引号、逗号，并确认顶层是 mcpServers 或 connections。');
     if (/401|403|token|凭据|api.?key/i.test(text)) return withAdvice('请核对鉴权方式、Token/API Key 是否有效以及 Header 名。');
     if (/timeout|timed out|fetch|network|ECONN|ENOTFOUND/i.test(text)) return withAdvice('请检查网络、端点是否可达以及 MCP URL 是否完整。');
@@ -3851,7 +3853,7 @@
       <div class="field-label-row"><label for="import-json">${t('粘贴 MCP JSON')}</label><button class="text-btn" type="button" onclick="window.__mcp.formatImportJson(false)">${t('格式化 JSON')}</button></div>
       <textarea id="import-json" rows="8" spellcheck="false" placeholder="${esc(MCP_JSON_EXAMPLE)}" onpaste="setTimeout(() => window.__mcp.formatImportJson(true), 0)">${esc(previous?.json)}</textarea>
       <div class="field-help">${t('支持 mcpServers 和 connections，可导入 Streamable HTTP、SSE 与 stdio。')}</div>
-      <div class="field-help">${t('内网明文 HTTP 需在对应条目显式设置 allowInsecurePrivateNetwork=true。')}</div>
+      <div class="field-help">${t('私有 IP 或 CGNAT 地址（如 Tailscale）使用 HTTP 时，需在对应条目设置 allowInsecurePrivateNetwork=true。')}</div>
       ${scopeFieldHtml({ selected: previous?.scopeValue })}
       <div class="inline-error" id="modal-error" tabindex="-1"></div>
       <div class="m-actions"><button class="btn ghost" type="button" onclick="window.__mcp.closeModal()">${t('取消')}</button><button class="btn" type="button" onclick="window.__mcp.submitImport()">${t('预览导入')}</button></div>`);
@@ -4016,8 +4018,8 @@
       <label for="cfg-transport">${t('传输方式')}</label><select id="cfg-transport" onchange="window.__mcp.syncTransportFields()"><option value="streamable-http">Streamable HTTP</option><option value="sse">SSE (HTTP + SSE)</option><option value="stdio">${t('stdio（本地进程）')}</option></select>
       <div id="cfg-http-fields">
         <p class="field-help">${t('只需填写 MCP 地址。检测到 OAuth 后保存为待身份验证，再由你点击授权；无需市场卡片地址。')}</p><label for="cfg-url">${t('MCP URL（必填）')}</label><input id="cfg-url" type="url" value="${esc(server.url || '')}" placeholder="https://example.com/mcp" />
-        <label class="insecure-network-consent" for="cfg-allow-insecure-lan"><input id="cfg-allow-insecure-lan" type="checkbox" />${t('我确认这是可信的局域网私有 IP，并接受 HTTP 传输可被同网段监听或篡改的风险。')}</label>
-        <div class="field-help">${t('仅放行 10/8、172.16/12、192.168/16 和 IPv6 ULA 字面量；域名、公网 HTTP、链路本地与云元数据地址仍会被拒绝。')}</div>
+        <label class="insecure-network-consent" for="cfg-allow-insecure-lan"><input id="cfg-allow-insecure-lan" type="checkbox" />${t('我已核实目标 IP 和网络路径可信，并接受明文 HTTP 可能被监听或篡改的风险。')}</label>
+        <div class="field-help">${t('仅适用于 10/8、172.16/12、192.168/16、IPv6 ULA 和 100.64.0.0/10（CGNAT）中的 IP，特殊服务地址除外。仅凭 IP 无法确认流量经过 Tailscale。')}</div>
         <label for="cfg-auth">${t('鉴权方式')}</label><select id="cfg-auth" onchange="window.__mcp.syncAuthFields()"><option value="auto" ${suggestedAuth === 'auto' ? 'selected' : ''}>${t('自动检测认证（含 OAuth）')}</option><option value="none" ${suggestedAuth === 'none' ? 'selected' : ''}>${t('无鉴权')}</option><option value="bearer" ${suggestedAuth === 'bearer' ? 'selected' : ''}>Bearer Token</option><option value="api-key" ${suggestedAuth === 'api-key' ? 'selected' : ''}>API Key</option></select>
         <div id="cfg-bearer"><label for="cfg-token">Bearer Token${t('（必填）')}</label><input id="cfg-token" type="password" autocomplete="off" placeholder="${t('仅保存在本机')}" /></div>
         <div id="cfg-apikey" class="form-row"><div><label for="cfg-key-header">API Key Header</label><input id="cfg-key-header" value="${esc(preset.authMode === 'api-key' ? 'X-Api-Key' : '')}" placeholder="X-Api-Key" /></div><div><label for="cfg-key-value">API Key${t('（必填）')}</label><input id="cfg-key-value" type="password" autocomplete="off" placeholder="${t('仅保存在本机')}" /></div></div>
