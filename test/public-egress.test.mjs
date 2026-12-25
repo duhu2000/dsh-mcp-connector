@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { readFileSync } from 'node:fs';
 
 import {
@@ -22,7 +23,9 @@ import {
   createConstrainedFetch,
   proxyRouteFor,
   EGRESS_ERROR_CODES,
+  setPublicEgressTestHooks,
 } from '../lib/public-egress.js';
+import { validateConnectionRecord } from '../lib/mcp-validation.js';
 
 const TRUST_ENV_PROXY = 'DSH_MCP_CONNECTOR_TRUST_ENV_PROXY';
 const trusted = (env) => ({ [TRUST_ENV_PROXY]: '1', ...env });
@@ -40,11 +43,18 @@ async function listen(server, host) {
   return server.address().port;
 }
 
-/** 本机 CONNECT 测试代理：只按请求目标（已校验 IP）连接，不代替目标侧做 DNS。 */
-async function startConnectProxy(t, { auth, reject } = {}) {
+function trustFixtureCA(t, cert) {
+  const original = getCACertificates('default');
+  setDefaultCACertificates([...original, cert.toString('utf8')]);
+  t.after(() => setDefaultCACertificates(original));
+}
+
+/** 本机 CONNECT 测试代理（可选 HTTPS）：只按请求目标（已校验 IP）连接，不代替目标侧做 DNS。 */
+async function startConnectProxy(t, { auth, reject, httpsOptions } = {}) {
   const hits = [];
   const sockets = new Set();
-  const server = http.createServer((req, res) => { res.writeHead(405); res.end(); });
+  const handler = (req, res) => { res.writeHead(405); res.end(); };
+  const server = httpsOptions ? https.createServer(httpsOptions, handler) : http.createServer(handler);
   server.on('connect', (req, clientSocket, head) => {
     sockets.add(clientSocket);
     clientSocket.on('close', () => sockets.delete(clientSocket));
@@ -83,7 +93,7 @@ async function startConnectProxy(t, { auth, reject } = {}) {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
   });
-  return { url: `http://127.0.0.1:${port}`, port, hits };
+  return { url: `${httpsOptions ? 'https' : 'http'}://127.0.0.1:${port}`, port, hits };
 }
 
 test('公网地址分类拒绝回环、私网、链路本地、元数据、保留/文档/组播与 IPv4-mapped 特殊地址', () => {
@@ -597,32 +607,125 @@ test('代理 URL 凭据非法百分号编码按代理配置错误拒绝，不泄
   assert.equal(lookups, 0);
 });
 
-test('请求取消时及时关闭仍在目标 TLS 握手中的隧道，代理端连接也随即关闭', async (t) => {
+async function assertHandshakeCancelSuite(t, { label, httpsOptions, cert, key }) {
   const hanging = net.createServer(() => {});
   const pending = new Set();
   hanging.on('connection', (socket) => { pending.add(socket); socket.on('close', () => pending.delete(socket)); });
   const targetPort = await listen(hanging, '127.0.0.1');
+  const goodServer = https.createServer({ cert, key }, (req, res) => res.end('still-alive'));
+  const goodPort = await listen(goodServer, '127.0.0.1');
   t.after(async () => {
     for (const socket of pending) socket.destroy();
     await new Promise((resolve) => hanging.close(resolve));
+    goodServer.closeAllConnections?.();
+    await new Promise((resolve) => goodServer.close(resolve));
   });
-  const proxy = await startConnectProxy(t);
-  const via = createConstrainedFetch({
+  for (const trigger of ['timeout', 'abort']) {
+    const proxy = await startConnectProxy(t, { httpsOptions });
+    const via = createConstrainedFetch({
+      env: trusted({ HTTPS_PROXY: proxy.url }),
+      resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
+      validateAddress: (address) => ({ address }),
+      connectOptions: { ca: cert },
+    });
+    const controller = new AbortController();
+    const signal = trigger === 'timeout' ? AbortSignal.timeout(350) : controller.signal;
+    const timer = trigger === 'abort' ? setTimeout(() => controller.abort(new Error('manual handshake cancel')), 250) : undefined;
+    const started = Date.now();
+    let caught;
+    try {
+      await via(`https://hang.example.test:${targetPort}/mcp`, { signal });
+    } catch (error) {
+      caught = error;
+    }
+    clearTimeout(timer);
+    assert.ok(caught, `${label}/${trigger} 应失败`);
+    assert.doesNotMatch(`${caught?.code ?? ''} ${caught?.message ?? ''}`, /ERR_INVALID_HANDLE_TYPE|invalid handle/i);
+    const rejectedAt = Date.now();
+    assert.ok(rejectedAt - started < 1500, `${label}/${trigger} 请求应及时失败（实际 ${rejectedAt - started}ms）`);
+    const deadline = Date.now() + 1000;
+    while (proxy.hits[0] && proxy.hits[0].closedAt === undefined && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(proxy.hits.length, 1);
+    assert.ok(proxy.hits[0].closedAt !== undefined, `${label}/${trigger} 代理端连接应在取消后关闭`);
+    assert.ok(proxy.hits[0].closedAt - rejectedAt < 500, `${label}/${trigger} 代理端连接关闭过慢（${proxy.hits[0].closedAt - rejectedAt}ms）`);
+    const ok = await via(`https://catalog.example.test:${goodPort}/alive`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(ok.status, 200, `${label}/${trigger} 取消后进程仍应能继续请求`);
+    assert.equal(await ok.text(), 'still-alive');
+    assert.equal(proxy.hits.length, 2, `${label}/${trigger} 后续正常请求应经同一代理`);
+  }
+}
+
+test('HTTP 代理：TLS 握手超时或主动取消时及时关闭隧道、进程可继续请求', async (t) => {
+  const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
+  const cert = readFileSync(new URL('cert.pem', fixture));
+  const key = readFileSync(new URL('key.pem', fixture));
+  await assertHandshakeCancelSuite(t, { label: 'http', httpsOptions: undefined, cert, key });
+});
+
+test('HTTPS 代理：TLS 握手超时或主动取消时不崩溃、及时关闭隧道且进程可继续请求', async (t) => {
+  const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
+  const cert = readFileSync(new URL('cert.pem', fixture));
+  const key = readFileSync(new URL('key.pem', fixture));
+  trustFixtureCA(t, cert);
+  await assertHandshakeCancelSuite(t, { label: 'https', httpsOptions: { cert, key }, cert, key });
+});
+
+test('validateConnectionRecord 经 HTTPS 代理握手超时：返回 timeout、代理端关闭且后续校验可用', async (t) => {
+  const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
+  const cert = readFileSync(new URL('cert.pem', fixture));
+  const key = readFileSync(new URL('key.pem', fixture));
+  trustFixtureCA(t, cert);
+  const hanging = net.createServer(() => {});
+  const pending = new Set();
+  hanging.on('connection', (socket) => { pending.add(socket); socket.on('close', () => pending.delete(socket)); });
+  const targetPort = await listen(hanging, '127.0.0.1');
+  const goodServer = https.createServer({ cert, key }, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const message = JSON.parse(raw || '{}');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'ok', version: '1' } } }));
+    });
+  });
+  const goodPort = await listen(goodServer, '127.0.0.1');
+  t.after(async () => {
+    for (const socket of pending) socket.destroy();
+    await new Promise((resolve) => hanging.close(resolve));
+    goodServer.closeAllConnections?.();
+    await new Promise((resolve) => goodServer.close(resolve));
+  });
+  const proxy = await startConnectProxy(t, { httpsOptions: { cert, key } });
+  setPublicEgressTestHooks({
     env: trusted({ HTTPS_PROXY: proxy.url }),
     resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
     validateAddress: (address) => ({ address }),
+    connectOptions: { ca: cert },
   });
+  t.after(() => setPublicEgressTestHooks(null));
+  const record = {
+    key: 'https-proxy-timeout', connectorId: 'https-proxy-timeout', serverKey: 'main', serverName: 'https-proxy-timeout',
+    transport: 'streamable-http', url: `https://hang.example.test:${targetPort}/mcp`,
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
   const started = Date.now();
-  await assert.rejects(
-    () => via(`https://hang.example.test:${targetPort}/mcp`, { signal: AbortSignal.timeout(350) }),
-  );
+  const result = await validateConnectionRecord(record, { timeoutMs: 350 });
   const rejectedAt = Date.now();
-  assert.ok(rejectedAt - started < 1500, `请求应及时失败（实际 ${rejectedAt - started}ms）`);
+  assert.equal(result.ok, false);
+  assert.equal(result.kind, 'timeout');
+  assert.match(result.message, /超时/);
+  assert.ok(rejectedAt - started < 1500, `校验应及时返回（实际 ${rejectedAt - started}ms）`);
   const deadline = Date.now() + 1000;
   while (proxy.hits[0] && proxy.hits[0].closedAt === undefined && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   assert.equal(proxy.hits.length, 1);
-  assert.ok(proxy.hits[0].closedAt !== undefined, '代理端连接应在请求取消后关闭');
-  assert.ok(proxy.hits[0].closedAt - rejectedAt < 500, `代理端连接关闭过慢（${proxy.hits[0].closedAt - rejectedAt}ms）`);
+  assert.ok(proxy.hits[0].closedAt !== undefined, 'HTTPS 代理端应及时观察到关闭');
+  assert.ok(proxy.hits[0].closedAt - rejectedAt < 500);
+  const good = await validateConnectionRecord({ ...record, key: 'https-proxy-ok', url: `https://catalog.example.test:${goodPort}/mcp` }, { timeoutMs: 5000 });
+  assert.equal(good.ok, true, good.message);
+  assert.equal(good.kind, 'connected');
+  assert.equal(proxy.hits.length, 2);
 });
