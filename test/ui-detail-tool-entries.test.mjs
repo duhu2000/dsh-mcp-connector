@@ -77,6 +77,34 @@ function panel(servers = fixture()) {
   return { $, list, names, search, chooseEntry, dispatch, calls };
 }
 
+test('#210 等待工具注册只影响对应入口，其他入口仍显示明确错误或成功缓存', () => {
+  const waiting = { serverName: 'slow', ok: false, unknown: true, diagnosticCode: 'host-tools-pending', tools: [] };
+  const p = panel([
+    waiting,
+    { ...waiting, serverName: 'broken', diagnosticCode: 'host-status-error', error: 'Host 工具注册状态读取失败' },
+    { ...waiting, serverName: 'old', diagnosticCode: 'host-status-unavailable', error: '请升级 Host' },
+    { serverName: 'expired', ok: false, errorKind: 'auth', error: '凭据已失效', tools: [] },
+    { ...waiting, serverName: 'last', cached: true, error: '尚未注册', tools: [{ name: 'search' }] },
+  ]);
+  assert.equal(p.list.innerHTML.match(/可继续等待/g)?.length, 1);
+  assert.equal(p.list.innerHTML.match(/加载失败/g)?.length, 3);
+  for (const error of ['Host 工具注册状态读取失败', '请升级 Host', '凭据已失效']) {
+    assert.ok(p.list.innerHTML.includes(`class="tools-error">${error}</div>`));
+  }
+  assert.match(p.list.innerHTML, /最后成功缓存/);
+  assert.deepEqual(p.names(), ['search']);
+  p.chooseEntry('slow');
+  assert.doesNotMatch(p.list.innerHTML, /tools-error|暂无可用工具/);
+  p.chooseEntry('broken');
+  assert.match(p.list.innerHTML, /加载失败/);
+});
+
+test('#210 首次缓存刷新尚无发现记录时保留等待提示', () => {
+  const p = panel([{ serverName: 'new', ok: false, unknown: true, pending: true, tools: [] }]);
+  assert.match(p.list.innerHTML, /正在后台发现工具/);
+  assert.doesNotMatch(p.list.innerHTML, /tools-error|加载失败|暂无可用工具/);
+});
+
 test('全量入口和五个分类入口按同一份工具清单计数、搜索和分页', () => {
   const p = panel();
   assert.equal(p.$('#tools-summary').textContent, '186 个工具 · 6 个服务入口');

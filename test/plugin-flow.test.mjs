@@ -5365,8 +5365,7 @@ for (const [status, reason] of [[401, 'auth'], [429, 'rate-limit'], [503, 'retry
   });
 }
 
-// Run the real detail handlers against the Web route. Stub rendering only;
-// showDetail, not the fixture, decides whether the retry button reconnects.
+// Run the detail handlers and tool list renderer against the Web route.
 async function discoveryDetailPanel(call, installedItems, view) {
   const html = (await readFile(new URL('../ui/index.html', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
   const method = name => html.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0];
@@ -5376,24 +5375,78 @@ async function discoveryDetailPanel(call, installedItems, view) {
   const nodes = new Map();
   const $ = id => {
     if (!nodes.has(id)) nodes.set(id, {
-      style: {}, classList: { contains: () => true }, insertAdjacentHTML() {},
+      value: '', style: {}, classList: { contains: () => true },
+      insertAdjacentHTML(position, block) { assert.equal(position, 'afterbegin'); this.innerHTML = block + this.innerHTML; },
       addEventListener(event, handler) { this[event] = handler; },
     });
     return nodes.get(id);
   };
   return new Function('call', 'installedItems', 'view', '$', `
-    const t = x => x, esc = String, isImageIcon = () => false, connectionLabels = () => [];
+    ${helper('interpolate')}
+    const t = interpolate, esc = String, isImageIcon = () => false, connectionLabels = () => [];
     const marketItems = {}, workspaceParams = () => ({ workspaceId: 'workspace-1' });
     const noop = () => {}, refresh = noop, loadMarket = noop, showToast = noop, setDetailOpen = noop,
       cancelToolParameters = noop, renderPromptPage = noop, resetDetailTools = noop, syncGovernanceBar = noop,
-      recordLocalConversion = noop, renderTools = noop, sessionInjectionIssueText = () => '';
+      recordLocalConversion = noop, sessionInjectionIssueText = () => '';
+    const detailToolSources = new Map(), toolRenderLimit = 50;
+    ${['isDeprecatedTool', 'policyOptions', 'policySelect', 'policyBadge'].map(helper).join('\n')}
+    ${html.slice(html.indexOf('  function normalizeToolSearchText('), html.indexOf('  function openModal('))}
     let detailConnector, detailFailureState, detailNeedsReconfigure, detailReconnectKey, detailPrompts,
       promptPage, detailGovernance, detailToolServers, detailLoadId = 0;
     ${['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail'].map(helper).join('\n')}
     const window = { __mcp: { ${['showDetail', 'showConnectionTools', 'reconnect'].map(method).join('\n')} } };
     ${listener}
-    return { ...window.__mcp, button: $('#detail-try-btn'), server: () => detailToolServers[0] };
+    return { ...window.__mcp, refreshOpenToolDetail, list: $('#detail-tools'), button: $('#detail-try-btn'), server: () => detailToolServers[0] };
   `)(call, installedItems, view, $);
+}
+
+for (const elapsed of [0, 60_001]) {
+  test(`#210 stdio discovery stays unknown and reconnectable after ${elapsed} ms`, async t => {
+    const host = makePluginContext({ withWeb: true });
+    t.after(async () => { for (const dispose of host.disposers.reverse()) await dispose(); });
+    const { apply } = await import('../lib/index.js');
+    const connectorId = 'slow-stdio';
+    const descriptor = { id: connectorId, name: 'Slow', auth: { mode: 'none' }, servers: [
+      { serverKey: 'main', serverName: connectorId, transport: 'stdio', command: 'node', args: ['server.js'] },
+    ] };
+    await apply(host.ctx, baseConfig({ connectors: [descriptor] }));
+    assert.ok((await host.webCall('connect', { connectorId })).ok);
+    const items = (await host.webCall('status')).detail.items;
+    const panel = await discoveryDetailPanel(host.webCall, items, 'market');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = await host.webCall('toolsList', { connectorId });
+    assert.equal(first.detail.servers[0].pending, true);
+    now += elapsed;
+    await panel.showDetail(connectorId, { ...descriptor, connected: [items[0].key] });
+    const initial = panel.list.innerHTML;
+    assert.equal(panel.server().pending, elapsed === 0);
+    assert.doesNotMatch(initial, /tools-error|加载失败|重新检查|暂无可用工具/);
+    if (elapsed) {
+      assert.match(initial, /可继续等待.*重新连接/);
+      assert.doesNotMatch(initial, /正在发现/);
+    } else {
+      assert.equal(initial.match(/正在后台发现工具/g)?.length, 1);
+      assert.doesNotMatch(initial, /Host 日志|重新连接/);
+    }
+    assert.match(panel.button.textContent, /重新连接/);
+    assert.equal(panel.button.style.display, '');
+    await panel.refreshOpenToolDetail();
+    assert.equal(panel.list.innerHTML, initial);
+    assert.match(panel.button.textContent, /重新连接/);
+    const cached = await host.webCall('toolsList', { connectorId, cachedOnly: true });
+    for (const diagnostic of [cached.detail.diagnostic, cached.detail.discoveryDiagnostic]) {
+      assert.equal(diagnostic.code, 'host-tools-pending');
+      if (elapsed) assert.match(diagnostic.action, /可继续等待/);
+      else assert.doesNotMatch(diagnostic.action, /日志|重新检查|重新连接/);
+    }
+    host.tools.register({ name: 'mcp__slow-stdio__search', description: 'Search', parameters: {} });
+    await host.webCall('toolsList', { connectorId });
+    await panel.refreshOpenToolDetail();
+    assert.match(panel.list.innerHTML, /class="tool-name">search</);
+    assert.doesNotMatch(panel.list.innerHTML, /正在发现|可继续等待|tools-error/);
+    assert.doesNotMatch(panel.button.textContent, /重新连接/);
+  });
 }
 
 for (const action of ['reconnect with open detail', 'reopen installed tools']) {
