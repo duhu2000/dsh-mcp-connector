@@ -350,3 +350,86 @@ test('slash-mcp: /mcp status renders all lifecycle badges alongside injection mo
     for (const expected of expectations) assert.ok(list.text.includes(expected), expected + ' not found in: ' + list.text);
   } finally { harness.dispose(); }
 });
+
+test('astra regression: pure-read count, dormant availability, mounted/persistent-failed badges, and honest HTTP stop', async () => {
+  const host = createSessionHost(['mcp__srv__a']);
+  const agent = host.makeAgent('a1');
+  let tNow = 1000;
+  const ctrl = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => [{ key: 'k1', serverName: 'srv', name: 'srv', enabled: true, injectionMode: 'session' }],
+    workspaceIdForAgent: () => 'ws-1',
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    now: () => tNow,
+  });
+  const disposeMount = ctrl.mountAgents(host.agentCtx);
+  const st0 = ctrl.status(agent);
+  ctrl.activate(agent, { connectionKey: 'k1', publicNames: ['mcp__srv__a'], ttlMinutes: 1, expectedRevision: st0.revision, confirmed: true });
+  tNow += 2 * 60_000;
+  assert.equal(ctrl.countActiveSessionsForConnection('k1'), 0);
+  // Pure read must NOT have deleted the expired record or bumped revision yet
+  const stBeforePurge = ctrl.status(agent);
+  assert.equal(stBeforePurge.activeCount, 0);
+  disposeMount();
+  ctrl.dispose();
+
+  const host2 = createSessionHost([]);
+  const ctrl2 = createSessionToolInjectionController(host2.ctx, {
+    getRecords: () => [{ key: 'k2', serverName: 'dorm', name: 'dorm', enabled: true, injectionMode: 'session' }],
+    workspaceIdForAgent: () => 'ws-1',
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    checkLazyActivationBlock: () => ({ reason: 'connection-deferred', message: 'dormant' }),
+  });
+  const dispose2 = ctrl2.mountAgents(host2.agentCtx);
+  const avail = ctrl2.activationAvailabilityMany(agent, [{ connectionKey: 'k2', publicNames: ['mcp__dorm__x'] }]);
+  dispose2();
+  assert.equal(avail[0].unavailableReason, 'connection-deferred');
+  ctrl2.dispose();
+
+  // Slash badges: mounted/ready show 运行中, persistent+failed MUST NOT mask failure, HTTP stop says 已解除挂载, wake always re-reads tools
+  let handler = null;
+  let reads = 0;
+  const ctx = {
+    tools: {
+      definitions: () => {
+        reads += 1;
+        return reads <= 1 ? [{ name: 'mcp__m1__old' }] : [{ name: 'mcp__m1__old' }, { name: 'mcp__m1__new' }];
+      },
+    },
+    inject: (_deps, fn) => fn({ commands: { register: (def) => { handler = def.handler; return () => {}; } } }),
+  };
+  const recs = [
+    { key: 'm1', serverName: 'm1', name: 'm1', enabled: true, injectionMode: 'session' },
+    { key: 'p1', serverName: 'p1', name: 'p1', enabled: true, injectionMode: 'always' },
+  ];
+  const activated = [];
+  const dispose = registerSlashMcp(ctx, {
+    getRecords: () => recs,
+    getDescriptors: () => [],
+    sessionInjection: {
+      status: () => ({ revision: 0, activeCount: 0, active: [] }),
+      activate: (_a, args) => { activated.push(args.publicNames); },
+      deactivate: () => ({ changed: false, activeCount: 0 }),
+    },
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    ensureWoken: async () => ({ ok: true }),
+    getLifecycleStatus: (r) => r.key === 'm1'
+      ? { processMode: 'on-demand', state: 'mounted', activeSessions: 2 }
+      : { processMode: 'persistent', state: 'failed', lastBlockReason: 'boom' },
+    stopConnection: async () => ({ ok: true, processReleased: false }),
+  });
+  const listRes = await handler({ rawInput: '', agent });
+  assert.match(listRes.text, /\[运行中·2会话\]/);
+  assert.doesNotMatch(listRes.text, /mounted/);
+  assert.match(listRes.text, /\[未知\/拒绝回收: boom\]/);
+  const stopRes = await handler({ rawInput: 'stop server:m1', agent });
+  assert.match(stopRes.text, /已解除挂载/);
+  assert.doesNotMatch(stopRes.text, /已释放进程/);
+  // Reset reads so add sees 1 tool before wake and 2 tools after wake
+  reads = 0;
+  await handler({ rawInput: 'add server:m1', agent });
+  assert.deepEqual(activated[0], ['mcp__m1__new', 'mcp__m1__old']);
+  dispose();
+});
