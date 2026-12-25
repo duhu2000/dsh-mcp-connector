@@ -970,6 +970,7 @@
       "历史（{entry}）": "History ({entry})",
       "人员（{entry}）": "Executives ({entry})",
       "正在后台发现工具，请稍候": "Tool discovery is in progress. Please wait.",
+      "尚未发现工具。可继续等待，或查看 Host 日志后重新连接。": "No tools discovered yet. You can keep waiting or check the Host logs and reconnect.",
       "搜索 {count} 个工具的名称或描述…": "Search {count} tools by name or description…",
       "搜索工具名称或描述…": "Search tool names or descriptions…",
       "搜索连接器…": "Search connectors…",
@@ -2510,16 +2511,25 @@
     });
   }
 
+  // A zero-tool Host observation remains inconclusive after fast polling ends.
+  // A cache-only read can also precede the first observation.
+  function awaitingToolDiscovery(server) {
+    return !server.ok && !server.cached && server.unknown &&
+      (server.diagnosticCode === 'host-tools-pending' || (server.pending && !server.diagnosticCode));
+  }
+
   function renderEntryStatus(server, showHeader) {
     if (!showHeader && !server.error && (server.ok || server.cached)) return '';
     const label = toolEntryLabel(server);
     const serverSelect = policySelect('server', server.policy?.configuredEffect, server.serverName, '', '', t('{label} Server 策略', { label }));
-    const status = server.ok || server.cached ? cacheLabel(server) : t(server.pending ? '正在发现' : '加载失败');
-    let message = server.error;
+    const waiting = awaitingToolDiscovery(server);
+    const status = server.ok || server.cached ? cacheLabel(server)
+      : t(server.pending ? '正在发现' : waiting ? '尚未发现' : '加载失败');
+    let message = waiting && !server.pending ? t('尚未发现工具。可继续等待，或查看 Host 日志后重新连接。') : server.error;
     if (message && server.cached) message = t('实时读取失败：{error}；以下为最后成功缓存。', { error: message });
     if (!message && !server.ok && !server.cached) message = t(server.pending ? '正在后台发现工具，请稍候' : '未知错误');
     if (!message && server.managed && !server.tools?.length) message = t('Host 已完成 stdio 初始化，但该 Server 当前没有可展示的工具。');
-    return `<div class="tools-server"><div class="tools-server-header"><span class="tools-server-copy">${esc(label)} <span class="count">${esc(status)}</span></span>${serverSelect}</div>${message ? `<div class="tools-error">${esc(message)}</div>` : ''}</div>`;
+    return `<div class="tools-server"><div class="tools-server-header"><span class="tools-server-copy">${esc(label)} <span class="count">${esc(status)}</span></span>${serverSelect}</div>${message ? `<div class="${waiting ? 'tools-loading' : 'tools-error'}">${esc(message)}</div>` : ''}</div>`;
   }
 
   function matchedDetailTools(groups, entry, query) {
@@ -2570,7 +2580,8 @@
     const remaining = matched.length - visible.length;
     const more = remaining ? `<button class="tools-more" id="tools-more" type="button">${t('再显示 {step} 个（剩余 {remaining}）', { step: Math.min(50, remaining), remaining })}</button>` : '';
     const empty = query ? t('没有匹配“{query}”的工具', { query: $('#tools-search').value.trim() }) : t('暂无可用工具');
-    const items = visible.length ? `<div class="tools-server">${visible.map(renderDetailTool).join('')}</div>` : `<div class="tools-empty">${esc(empty)}</div>`;
+    const items = visible.length ? `<div class="tools-server">${visible.map(renderDetailTool).join('')}</div>`
+      : !query && servers.some(awaitingToolDiscovery) ? '' : `<div class="tools-empty">${esc(empty)}</div>`;
     $('#detail-tools').innerHTML = status + items + more;
     if (query) $('#tools-summary').textContent = t('匹配 {matched} 个工具 · 已渲染 {shown}', { matched: matched.length, shown: visible.length });
   }
@@ -4985,7 +4996,7 @@
         detailToolServers = toolsResult.detail?.servers || [];
         if (detailToolServers.length > 0) {
           renderTools();
-          $('#detail-tools').insertAdjacentHTML('afterbegin', failureHtml);
+          if (!detailToolServers.every(awaitingToolDiscovery)) $('#detail-tools').insertAdjacentHTML('afterbegin', failureHtml);
         } else {
           $('#detail-tools').innerHTML = failureHtml;
         }
