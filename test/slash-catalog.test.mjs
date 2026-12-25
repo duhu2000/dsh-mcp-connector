@@ -33,7 +33,9 @@ async function callRoute(route, { method = 'GET', url = '/', headers = { host: '
   const req = Readable.from(body !== undefined ? [Buffer.from(JSON.stringify(body), 'utf8')] : []);
   req.method = method;
   req.url = url;
-  req.headers = headers;
+  req.headers = body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')
+    ? { ...headers, 'content-type': 'application/json' }
+    : headers;
   let status = 200;
   let responseHeaders = {};
   const chunks = [];
@@ -439,7 +441,43 @@ test('session-tool-revoke: rejects always/session-allowlist and revokes only tar
     assert.equal(okRes.json.ok, true);
     assert.equal(okRes.json.changed, true);
     assert.deepEqual(active.map((e) => e.publicName), ['mcp__qmd__b']);
+
+    // Non-JSON content-type must be rejected with 415
+    const badCt = await callRoute(wctx.routes.get('/mcp-connector/session-tool-revoke'), {
+      method: 'POST', url: '/mcp-connector/session-tool-revoke',
+      headers: { host: '127.0.0.1:3000', 'content-type': 'text/plain' },
+      body: { sessionId: 's1', connectionKey: 'k-qmd', publicName: 'mcp__qmd__b' },
+    });
+    assert.equal(badCt.status, 415);
   } finally {
     dispose();
   }
+});
+
+test('slash-catalog: hidden longer-prefix server does not leak into visible shorter-prefix server', () => {
+  const visible = { key: 'k-a', serverName: 'a', name: 'A', enabled: true, injectionMode: 'session' };
+  const hidden = { key: 'k-ab', serverName: 'a__b', name: 'AB', enabled: true, injectionMode: 'session' };
+  const payload = buildSlashCatalogPayload({
+    sessionId: 's1',
+    workspaceId: 'ws-1',
+    records: [visible, hidden],
+    isRecordVisible: (r) => r.key === 'k-a',
+    observedNames: ['mcp__a__ok', 'mcp__a__b__secret'],
+  });
+  const srvA = payload.servers.find((s) => s.connectionKey === 'k-a');
+  assert.ok(srvA);
+  assert.deepEqual(srvA.tools.map((t) => t.publicName), ['mcp__a__ok']);
+});
+
+test('slash-catalog: visibility check precedes disabled/mode errors', async () => {
+  const hiddenDisabled = { key: 'k-hid', serverName: 'hid', name: 'HID', enabled: false, injectionMode: 'always' };
+  const { control } = makeFixture({
+    records: [hiddenDisabled],
+    observed: [],
+    workspaceByKey: new Map([['k-hid', { connectionKey: 'k-hid', global: false, projects: [{ workspaceId: 'ws-other' }] }]]),
+  });
+  const grantRes = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
+  assert.equal(grantRes.status, 403);
+  const revokeRes = await control.revokeSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
+  assert.equal(revokeRes.status, 403);
 });
