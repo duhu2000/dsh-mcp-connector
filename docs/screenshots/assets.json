@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "capture": {
     "locale": "zh-CN",
-    "capturedOn": "2026-12-24",
+    "capturedOn": "2026-12-25",
     "sourceVersion": "0.2.134",
-    "sourceFingerprint": "52a6a3552a515c798f96368221825511d3cf7bbe65a7aee35431c712941b8c2e",
+    "sourceFingerprint": "05c8a0e02694a12eba7714673cb6bae1f682681698a1192f00b556334924168d",
     "browserViewport": {
       "width": 1280,
       "height": 720
@@ -17,63 +17,63 @@
   "screenshots": [
     {
       "path": "docs/screenshots/01-market-overview.jpg",
-      "sha256": "02010c7c6bcf9f5a1dfa9bbc59bd94c0534094f9e9b2c98aa416f2b90b295dc8",
+      "sha256": "469baa34f7577d66386a72320ffc10ae4bffdb0fd7a8bb0319366d014e23fdb3",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/02-connector-detail.jpg",
-      "sha256": "028b885515ac04fae1b241d55ab07ffc02a795b2e4dab979f14cb1489e2b0f40",
+      "sha256": "775eabcaeb69255af9913411c8c8e25947e84a0b482c31bd5d3322997e0ed7a0",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/03-tool-discovery.jpg",
-      "sha256": "aee7cf5f42a262b3ac391298cc35feeeaa3c6f9d4157dae390508ec6190dbfbb",
+      "sha256": "ef467f0817b5b08941b2df49a298ffbc4d7d690df50d2ca7a106a4a37884b307",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/04-json-import.jpg",
-      "sha256": "fda87e583e870e666eac4993a29b699b2e93199f82f4a3bad5b7c133e120186b",
+      "sha256": "570e2daa9b16f21bc44167a1aed32392e4178ecad6fef6a83689cbd815023347",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/05-unified-tool-search.png",
-      "sha256": "34f693805b63ea6eeb9b5a572dbaa3ba9616ecc67826bd7a386ade84f51e2f2c",
+      "sha256": "20fcb661643eda5aa57852d715c6da5b3753934ef4cffa3e12ab41aadc793f59",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/06-tool-parameters.png",
-      "sha256": "0b1bf9493247d12494e1d9070021b4effea5bf5479cf33c0b45d256c062a7b8d",
+      "sha256": "43166e6bffba6208d61ea5437d85456ea250e1b472b83ee97b3d948b90990b60",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/07-connection-diagnostics.png",
-      "sha256": "dd0fed75e8c4db8b3b4d3f2586245b98b70282ab827f674b8faa90acc7b96c8d",
+      "sha256": "4b154423fc709bfca3bf569c89a351e7842ca96db98d175a6bfeedcc09a5976f",
       "width": 1280,
       "height": 720,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     },
     {
       "path": "docs/screenshots/08-ten-recommendations.jpg",
-      "sha256": "46482006d60e85fde98f75e6f43c94252a9a733c9cf2f12e538ed0fc781418a0",
+      "sha256": "dd19bd8d62f14d6dcfe467d2cb57052d78d6069b5895f05f6c714ccfd70f6855",
       "width": 1280,
       "height": 1400,
       "browserViewport": {
@@ -81,16 +81,16 @@
         "height": 1400
       },
       "panelHeight": 1280,
-      "capturedOn": "2026-12-24",
+      "capturedOn": "2026-12-25",
       "sourceVersion": "0.2.134"
     }
   ],
   "demo": {
     "path": "docs/demo.gif",
-    "sha256": "3c1bf098429d221b2400b4f3dd02dd32c1a6ea8fa0426c6584425a4ab9c02aa5",
+    "sha256": "f27840c281aa9cb459eae17c379eeb38073ddefa5a0d06f78bfcbe86c58968be",
     "width": 960,
     "height": 540,
-    "capturedOn": "2026-12-24",
+    "capturedOn": "2026-12-25",
     "sourceVersion": "0.2.134",
     "durationSeconds": 36
   }
