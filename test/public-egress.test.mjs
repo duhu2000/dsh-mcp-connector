@@ -9,7 +9,6 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
-import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { readFileSync } from 'node:fs';
 
 import {
@@ -41,12 +40,6 @@ function errorCodeInChain(error, code) {
 async function listen(server, host) {
   await new Promise((resolve) => server.listen(0, host, resolve));
   return server.address().port;
-}
-
-function trustFixtureCA(t, cert) {
-  const original = getCACertificates('default');
-  setDefaultCACertificates([...original, cert.toString('utf8')]);
-  t.after(() => setDefaultCACertificates(original));
 }
 
 /** 本机 CONNECT 测试代理（可选 HTTPS）：只按请求目标（已校验 IP）连接，不代替目标侧做 DNS。 */
@@ -607,7 +600,7 @@ test('代理 URL 凭据非法百分号编码按代理配置错误拒绝，不泄
   assert.equal(lookups, 0);
 });
 
-async function assertHandshakeCancelSuite(t, { label, httpsOptions, cert, key }) {
+async function assertHandshakeCancelSuite(t, { label, httpsOptions, cert, key, proxyConnectOptions }) {
   const hanging = net.createServer(() => {});
   const pending = new Set();
   hanging.on('connection', (socket) => { pending.add(socket); socket.on('close', () => pending.delete(socket)); });
@@ -627,6 +620,7 @@ async function assertHandshakeCancelSuite(t, { label, httpsOptions, cert, key })
       resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
       validateAddress: (address) => ({ address }),
       connectOptions: { ca: cert },
+      ...(proxyConnectOptions ? { proxyConnectOptions } : {}),
     });
     const controller = new AbortController();
     const signal = trigger === 'timeout' ? AbortSignal.timeout(350) : controller.signal;
@@ -668,15 +662,13 @@ test('HTTPS 代理：TLS 握手超时或主动取消时不崩溃、及时关闭�
   const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
   const cert = readFileSync(new URL('cert.pem', fixture));
   const key = readFileSync(new URL('key.pem', fixture));
-  trustFixtureCA(t, cert);
-  await assertHandshakeCancelSuite(t, { label: 'https', httpsOptions: { cert, key }, cert, key });
+  await assertHandshakeCancelSuite(t, { label: 'https', httpsOptions: { cert, key }, cert, key, proxyConnectOptions: { ca: cert } });
 });
 
 test('validateConnectionRecord 经 HTTPS 代理握手超时：返回 timeout、代理端关闭且后续校验可用', async (t) => {
   const fixture = new URL('./fixtures/catalog-proxy/', import.meta.url);
   const cert = readFileSync(new URL('cert.pem', fixture));
   const key = readFileSync(new URL('key.pem', fixture));
-  trustFixtureCA(t, cert);
   const hanging = net.createServer(() => {});
   const pending = new Set();
   hanging.on('connection', (socket) => { pending.add(socket); socket.on('close', () => pending.delete(socket)); });
@@ -703,6 +695,7 @@ test('validateConnectionRecord 经 HTTPS 代理握手超时：返回 timeout、�
     resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
     validateAddress: (address) => ({ address }),
     connectOptions: { ca: cert },
+    proxyConnectOptions: { ca: cert },
   });
   t.after(() => setPublicEgressTestHooks(null));
   const record = {
