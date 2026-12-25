@@ -8,8 +8,12 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 
 import { apply } from '../lib/index.js';
 import { validateConnectionRecord, validateConnectionRecords } from '../lib/mcp-validation.js';
@@ -28,7 +32,7 @@ const cert = readFileSync(new URL('cert.pem', fixture));
 const key = readFileSync(new URL('key.pem', fixture));
 const TARGET_HOST = 'catalog.example.test';
 
-const PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY'];
+const PROXY_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'NODE_USE_ENV_PROXY', 'DSH_MCP_CONNECTOR_TRUST_ENV_PROXY'];
 
 function clearProxyEnv(t) {
   const saved = {};
@@ -51,12 +55,65 @@ function errorCodeInChain(error, code) {
   return false;
 }
 
+function errorHasProxyStatus(error, status) {
+  for (let current = error, depth = 0; current && depth < 8; depth += 1) {
+    if (current.code === 'ERR_PROXY_CONNECT' && current.statusCode === status) return true;
+    current = current.cause;
+  }
+  return false;
+}
+
 async function startTlsFixture(t, handler) {
   const server = https.createServer({ cert, key }, handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const port = server.address().port;
   return { port, origin: `https://${TARGET_HOST}:${port}` };
+}
+
+async function startConnectProxy(t, { auth, reject } = {}) {
+  const hits = [];
+  const sockets = new Set();
+  const server = http.createServer((req, res) => { res.writeHead(405); res.end(); });
+  server.on('connect', (req, clientSocket, head) => {
+    sockets.add(clientSocket);
+    clientSocket.on('close', () => sockets.delete(clientSocket));
+    const hit = { authority: req.url, host: req.headers.host, authorization: req.headers['proxy-authorization'], openedAt: Date.now(), closedAt: undefined };
+    hits.push(hit);
+    clientSocket.on('close', () => { hit.closedAt = Date.now(); });
+    if (auth && req.headers['proxy-authorization'] !== auth) {
+      clientSocket.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="test"\r\n\r\n');
+      return;
+    }
+    const rejection = reject?.({ authority: req.url, host: req.headers.host, attempt: hits.length });
+    if (rejection === 'reset') {
+      clientSocket.destroy();
+      return;
+    }
+    if (Number.isInteger(rejection)) {
+      clientSocket.end(`HTTP/1.1 ${rejection} Rejected\r\n\r\n`);
+      return;
+    }
+    const index = req.url.lastIndexOf(':');
+    const host = req.url.slice(0, index).replace(/^\[|\]$/g, '');
+    const port = Number(req.url.slice(index + 1));
+    const upstream = net.connect({ host, port });
+    upstream.once('connect', () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head?.length) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+    upstream.on('error', () => clientSocket.destroy());
+    clientSocket.on('error', () => upstream.destroy());
+    clientSocket.on('close', () => upstream.destroy());
+  });
+  const port = await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  return { url: `http://127.0.0.1:${port}`, port, hits };
 }
 
 function readBody(req) {
@@ -71,6 +128,7 @@ function readBody(req) {
 function installPinnedFetch(t, { requireHttps = true } = {}) {
   const hostnames = [];
   setPublicEgressTestHooks({
+    env: {},
     requireHttps,
     resolveAddresses: async (hostname) => {
       hostnames.push(hostname);
@@ -508,9 +566,10 @@ test('legacy SSE 入口：插件侧校验/发现与 Host bridge 配置都走受�
 
 /* ───────────────────────── 6. 代理拒绝分支与本地兼容 ───────────────────────── */
 
-test('代理路径无法验证时各入口统一拒绝并说明原因，不回退直连', async (t) => {
+test('不支持的代理路径（如 SOCKS）各入口统一拒绝并说明原因，不回退直连', async (t) => {
   clearProxyEnv(t);
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:9';
+  process.env.DSH_MCP_CONNECTOR_TRUST_ENV_PROXY = '1';
+  process.env.HTTPS_PROXY = 'socks5://127.0.0.1:9';
   t.after(() => { delete process.env.HTTPS_PROXY; });
   let fetchCalls = 0;
   const fetchImpl = t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; return new Response('should-not-happen'); });
@@ -537,6 +596,227 @@ test('代理路径无法验证时各入口统一拒绝并说明原因，不回�
   const sseValidation = await validateConnectionRecord({ ...remoteRecord, transport: 'sse' }, { timeoutMs: 1000 });
   assert.equal(sseValidation.kind, 'proxy-policy');
   assert.equal(fetchCalls, 0, '代理拒绝分支不得调用 fetch 或静默直连');
+});
+
+test('代理默认拒绝：未开启显式信任时，受支持的 HTTP(S) 代理也统一拒绝且不连接代理', async (t) => {
+  clearProxyEnv(t);
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:9';
+  let fetchCalls = 0;
+  const fetchImpl = t.mock.method(globalThis, 'fetch', async () => { fetchCalls += 1; return new Response('should-not-happen'); });
+  setPublicEgressTestHooks({ fetchImpl });
+  t.after(() => setPublicEgressTestHooks(null));
+  const remoteRecord = {
+    key: 'proxy-default-deny', connectorId: 'proxy-default-deny', serverKey: 'main', serverName: 'proxy-default-deny',
+    transport: 'streamable-http', url: 'https://proxy-default-deny.example.test/mcp',
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const validation = await validateConnectionRecord(remoteRecord, { timeoutMs: 1000 });
+  assert.equal(validation.ok, false);
+  assert.equal(validation.kind, 'proxy-policy');
+  assert.equal(validation.code, 'EGRESS_PROXY_UNVERIFIED');
+  assert.match(validation.message, /代理/);
+  await assert.rejects(
+    () => listMcpTools(remoteRecord, { timeoutMs: 1000, retryCount: 0 }),
+    (error) => errorCodeInChain(error, 'EGRESS_PROXY_UNVERIFIED') && /代理/.test(error.message),
+  );
+  await assert.rejects(
+    () => discoverProtectedResource('https://proxy-default-deny.example.test/mcp', 1000, { requirePublicEgress: true }),
+    (error) => error.code === 'EGRESS_PROXY_UNVERIFIED' && /代理/.test(error.message),
+  );
+  const sseValidation = await validateConnectionRecord({ ...remoteRecord, transport: 'sse' }, { timeoutMs: 1000 });
+  assert.equal(sseValidation.kind, 'proxy-policy');
+  assert.equal(fetchCalls, 0, '默认拒绝分支不得调用 fetch 或静默直连');
+  const sseEntry = buildEntryConfig({ ...remoteRecord, transport: 'sse', url: 'https://proxy-default-deny.example.test/sse' }, new Map());
+  assert.equal('DSH_MCP_CONNECTOR_TRUST_ENV_PROXY' in sseEntry.env, false, '未开启时不应向 SSE 子进程传信任开关');
+});
+
+test('legacy SSE 桥接子进程：默认拒绝代理；显式信任时收到代理配置与开关并实际经代理', async (t) => {
+  clearProxyEnv(t);
+  const hits = [];
+  let stream;
+  const fixtureServer = await startTlsFixture(t, async (req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    if (req.method === 'GET' && req.url === '/sse') {
+      stream = res;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('event: endpoint\ndata: /messages?session=pinned\n\n');
+      req.on('close', () => { if (stream === res) stream = undefined; });
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/messages?session=pinned') {
+      const message = JSON.parse(await readBody(req) || '{}');
+      res.writeHead(202); res.end();
+      if (message.id === undefined) return;
+      const result = message.method === 'initialize'
+        ? { protocolVersion: '2024-11-05', serverInfo: { name: 'legacy-pinned', version: '1' }, capabilities: { tools: {} } }
+        : { tools: [] };
+      stream?.write('event: message\ndata: ' + JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\n\n');
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  const proxy = await startConnectProxy(t);
+  const hook = new URL('./fixtures/public-egress-hooks.mjs', import.meta.url).href;
+  const record = {
+    key: 'sse-child', connectorId: 'sse-child', serverKey: 'main', serverName: 'sse-child',
+    transport: 'sse', url: `${fixtureServer.origin}/sse`, headers: { apiKey: 'test-only-key' },
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const proxyEnv = { HTTPS_PROXY: proxy.url, NO_PROXY: 'localhost,127.0.0.1,::1', NODE_USE_ENV_PROXY: '1' };
+  function hostChildEnv(config) {
+    // 模拟 Host buildChildEnv：scrubbedParentEnv 移除父进程 DSH_*，再叠加 config.env。
+    const env = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined && !/^DSH_/i.test(key) && key !== 'NODE_OPTIONS') env[key] = value;
+    }
+    Object.assign(env, proxyEnv, config.env);
+    return env;
+  }
+  function startChild() {
+    const config = buildEntryConfig(record, new Map());
+    const child = spawn(config.command, ['--import', hook, ...config.args], {
+      env: hostChildEnv(config), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (data) => { stdout += data; });
+    child.stderr.on('data', (data) => { stderr += data; });
+    const exited = once(child, 'exit', { signal: AbortSignal.timeout(8000) });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    return { child, config, exited, getStdout: () => stdout, getStderr: () => stderr };
+  }
+
+  delete process.env.DSH_MCP_CONNECTOR_TRUST_ENV_PROXY;
+  const denied = startChild();
+  assert.equal('DSH_MCP_CONNECTOR_TRUST_ENV_PROXY' in denied.config.env, false);
+  denied.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'probe', version: '1' } },
+  }) + '\n');
+  const [deniedCode] = await denied.exited;
+  assert.equal(deniedCode, 1);
+  assert.match(denied.getStderr(), /EGRESS_PROXY_UNVERIFIED/);
+  assert.equal(hits.length, 0, '默认拒绝时 SSE 子进程不得连接目标');
+  assert.equal(proxy.hits.length, 0, '默认拒绝时 SSE 子进程不得连接代理');
+
+  process.env.DSH_MCP_CONNECTOR_TRUST_ENV_PROXY = '1';
+  const allowed = startChild();
+  assert.equal(allowed.config.env.DSH_MCP_CONNECTOR_TRUST_ENV_PROXY, '1');
+  allowed.child.stdin.write(JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'probe', version: '1' } },
+  }) + '\n');
+  const deadline = Date.now() + 5000;
+  let response;
+  while (Date.now() < deadline) {
+    const line = allowed.getStdout().split('\n').find(Boolean);
+    if (line) {
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed.id === 1) { response = parsed; break; }
+      } catch {}
+    }
+    if (allowed.child.exitCode !== null) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(response, `bridge should respond; stdout=${allowed.getStdout()} stderr=${allowed.getStderr()}`);
+  assert.equal(response.result.serverInfo.name, 'legacy-pinned');
+  allowed.child.stdin.end();
+  const [allowedCode] = await allowed.exited;
+  assert.equal(allowedCode, 0, allowed.getStderr());
+  assert.ok(hits.includes('GET /sse') && hits.some((hit) => hit.startsWith('POST /messages')));
+  assert.ok(proxy.hits.length >= 1, 'SSE 子进程请求应实际经过代理');
+  assert.ok(proxy.hits.every((hit) => hit.authority === `127.0.0.1:${fixtureServer.port}`));
+  assert.ok(proxy.hits.every((hit) => hit.host === `127.0.0.1:${fixtureServer.port}`));
+});
+
+test('代理路径：远端连接校验经代理隧道访问已校验 IP，不再被一律拒绝', async (t) => {
+  clearProxyEnv(t);
+  const fixtureServer = await startTlsFixture(t, async (req, res) => {
+    if (req.method === 'POST') {
+      const message = JSON.parse(await readBody(req) || '{}');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(message.method === 'initialize' ? mcpInitializeBody(message.id) : JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }));
+      return;
+    }
+    res.writeHead(405);
+    res.end();
+  });
+  const proxy = await startConnectProxy(t);
+  setPublicEgressTestHooks({
+    env: { HTTPS_PROXY: proxy.url, DSH_MCP_CONNECTOR_TRUST_ENV_PROXY: '1' },
+    resolveAddresses: async (hostname) => {
+      assert.equal(hostname, TARGET_HOST);
+      return [{ address: '127.0.0.1', family: 4 }];
+    },
+    // 测试 fixture 监听 loopback；核心测试已另行证明生产判定拒绝回环。
+    validateAddress: (address) => ({ address }),
+    connectOptions: { ca: cert },
+  });
+  t.after(() => setPublicEgressTestHooks(null));
+  const record = {
+    key: 'proxied', connectorId: 'proxied', serverKey: 'main', serverName: 'proxied',
+    transport: 'streamable-http', url: `${fixtureServer.origin}/mcp`,
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const validation = await validateConnectionRecord(record, { timeoutMs: 5000 });
+  assert.equal(validation.ok, true, validation.message);
+  assert.equal(validation.kind, 'connected');
+  assert.equal(proxy.hits.length, 1);
+  assert.equal(proxy.hits[0].authority, `127.0.0.1:${fixtureServer.port}`);
+  assert.equal(proxy.hits[0].host, `127.0.0.1:${fixtureServer.port}`);
+});
+
+test('代理 407：校验提示代理凭据，listMcpTools 不因 407 自动重试', async (t) => {
+  clearProxyEnv(t);
+  const proxy = await startConnectProxy(t, { reject: () => 407 });
+  setPublicEgressTestHooks({
+    env: { HTTPS_PROXY: proxy.url, DSH_MCP_CONNECTOR_TRUST_ENV_PROXY: '1' },
+    resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }, { address: '127.0.0.2', family: 4 }],
+    validateAddress: (address) => ({ address }),
+    connectOptions: { ca: cert },
+  });
+  t.after(() => setPublicEgressTestHooks(null));
+  const record = {
+    key: 'proxy-auth-407', connectorId: 'proxy-auth-407', serverKey: 'main', serverName: 'proxy-auth-407',
+    transport: 'streamable-http', url: `https://${TARGET_HOST}/mcp`,
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const validation = await validateConnectionRecord(record, { timeoutMs: 2000 });
+  assert.equal(validation.ok, false);
+  assert.equal(validation.kind, 'proxy-policy');
+  assert.equal(validation.code, 'ERR_PROXY_CONNECT');
+  assert.match(validation.message, /代理/);
+  assert.match(validation.message, /407/);
+  assert.equal(proxy.hits.length, 1, '校验 407 只尝试一次 CONNECT');
+  await assert.rejects(
+    () => listMcpTools(record, { timeoutMs: 2000 }),
+    (error) => errorCodeInChain(error, 'ERR_PROXY_CONNECT') && errorHasProxyStatus(error, 407),
+  );
+  assert.equal(proxy.hits.length, 2, 'listMcpTools 默认配置下也不因 407 自动重试');
+});
+
+test('代理提前 reset：listMcpTools 关闭重试时一次请求只发起一次 CONNECT', async (t) => {
+  clearProxyEnv(t);
+  const proxy = await startConnectProxy(t, { reject: () => 'reset' });
+  setPublicEgressTestHooks({
+    env: { HTTPS_PROXY: proxy.url, DSH_MCP_CONNECTOR_TRUST_ENV_PROXY: '1' },
+    resolveAddresses: async () => [{ address: '127.0.0.1', family: 4 }],
+    validateAddress: (address) => ({ address }),
+  });
+  t.after(() => setPublicEgressTestHooks(null));
+  const record = {
+    key: 'proxy-reset', connectorId: 'proxy-reset', serverKey: 'main', serverName: 'proxy-reset',
+    transport: 'streamable-http', url: `https://${TARGET_HOST}/mcp`,
+    sourceTrust: 'remote', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  const started = Date.now();
+  await assert.rejects(
+    () => listMcpTools(record, { timeoutMs: 2000, retryCount: 0 }),
+    (error) => errorCodeInChain(error, 'ERR_PROXY_CONNECT'),
+  );
+  assert.equal(proxy.hits.length, 1, 'retryCount:0 时一次请求只发起一次 CONNECT');
+  assert.ok(Date.now() - started < 1500, 'reset 应快速失败而不是等到超时');
 });
 
 test('远端端点审计默认严格，本机 config 来源可显式放行回环/私网（兼容）', () => {
