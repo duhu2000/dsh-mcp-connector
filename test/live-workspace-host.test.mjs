@@ -62,7 +62,7 @@ async function fixture(t, { withDirectory = true, nestedProject = false } = {}) 
   const projectA = await registry.create(a, 'A');
   const projectB = await registry.create(nestedProject ? sub : b, 'B');
   const modern = typeof registry.resolveBySession === 'function';
-  if (version === '0.4.0-alpha.1' || version === '0.4.0-alpha.2') {
+  if (version.startsWith('0.4.0-alpha.')) {
     assert.equal(modern, true);
     assert.equal('path' in projectA, false);
   }
