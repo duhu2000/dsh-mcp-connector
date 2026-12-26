@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import { mountWebRoutes } from '../lib/web.js';
 import { buildSlashCatalogPayload, createSlashControl } from '../lib/slash-catalog.js';
+import { createLazySpawnController } from '../lib/lazy-spawn.js';
 import { isSessionAllowed } from '../lib/session-allowlist.js';
 
 function createMockWctx({ admit } = {}) {
@@ -332,7 +333,7 @@ test('session-tool-grant: rejects always, session-allowlist, deny, cross-workspa
     assert.equal((await grant('k-always', 'mcp__alw__t')).status, 400);
     assert.equal((await grant('k-allow', 'mcp__alwlist__t')).status, 400);
     assert.equal((await grant('k-deny', 'mcp__deny__t')).status, 403);
-    assert.equal((await grant('k-other-ws', 'mcp__otherws__t')).status, 403);
+    assert.equal((await grant('k-other-ws', 'mcp__otherws__t')).status, 404);
     assert.equal(calls.wake.length, 0);
     assert.equal(calls.activate.length, 0);
   } finally {
@@ -469,15 +470,407 @@ test('slash-catalog: hidden longer-prefix server does not leak into visible shor
   assert.deepEqual(srvA.tools.map((t) => t.publicName), ['mcp__a__ok']);
 });
 
-test('slash-catalog: visibility check precedes disabled/mode errors', async () => {
-  const hiddenDisabled = { key: 'k-hid', serverName: 'hid', name: 'HID', enabled: false, injectionMode: 'always' };
+test('slash-catalog: missing and hidden connections return identical anonymous 404 without leaking name/key', async () => {
+  const hiddenDisabled = { key: 'k-hid', serverName: 'hid', name: 'SECRET_HID_NAME', enabled: false, injectionMode: 'always' };
   const { control } = makeFixture({
     records: [hiddenDisabled],
     observed: [],
     workspaceByKey: new Map([['k-hid', { connectionKey: 'k-hid', global: false, projects: [{ workspaceId: 'ws-other' }] }]]),
   });
-  const grantRes = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
-  assert.equal(grantRes.status, 403);
-  const revokeRes = await control.revokeSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
-  assert.equal(revokeRes.status, 403);
+  const missingGrant = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-missing', publicName: 'mcp__hid__t' });
+  const hiddenGrant = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
+  assert.deepEqual(hiddenGrant, missingGrant);
+  assert.equal(hiddenGrant.status, 404);
+  assert.equal(hiddenGrant.error.includes('k-hid'), false);
+  assert.equal(hiddenGrant.error.includes('SECRET_HID_NAME'), false);
+
+  const missingRevoke = await control.revokeSessionTool({ sessionId: 's1', connectionKey: 'k-missing', publicName: 'mcp__hid__t' });
+  const hiddenRevoke = await control.revokeSessionTool({ sessionId: 's1', connectionKey: 'k-hid', publicName: 'mcp__hid__t' });
+  assert.deepEqual(hiddenRevoke, missingRevoke);
+  assert.equal(hiddenRevoke.status, 404);
+  assert.equal(hiddenRevoke.error.includes('k-hid'), false);
+  assert.equal(hiddenRevoke.error.includes('SECRET_HID_NAME'), false);
+});
+
+function makeRealLazyFixture({
+  record,
+  observed = [],
+  cachedByKey = new Map(),
+  getLatestRecord = (key) => (key === record.key ? record : null),
+  provisionRecord = async () => ({ status: 'loader-applied', reason: 'loader-pending' }),
+  sessionInjectionStatusImpl,
+  resolveAgentImpl,
+  recordsOverride,
+} = {}) {
+  const agentA = { id: 's1', session: { id: 's1' } };
+  let currentAgent = agentA;
+  let currentObserved = [...observed];
+  const calls = { activate: [], publish: [] };
+  let revision = 0;
+
+  const lazy = createLazySpawnController({
+    sessionLazyStartup: true,
+    enableProcessMode: true,
+    getLatestRecord,
+    getAllRecords: () => (recordsOverride ? recordsOverride() : [record]),
+    getScopeBinding: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isStdioConfirmed: () => true,
+    provisionRecord,
+  });
+
+  const sessionInjection = {
+    capabilities: () => ({}),
+    status: (targetAgent) => {
+      if (typeof sessionInjectionStatusImpl === 'function') return sessionInjectionStatusImpl(targetAgent, revision);
+      return {
+        revision,
+        active: [],
+        activeCount: 0,
+        partial: false,
+        restrictionPending: false,
+        statusUnavailable: false,
+        maskSynchronized: true,
+      };
+    },
+    inspect: () => ({ active: false }),
+    activate: (targetAgent, opts) => {
+      calls.activate.push({ agent: targetAgent, opts });
+      revision += 1;
+      return {
+        activated: opts.publicNames.length,
+        mutationRevision: revision,
+        partial: false,
+        restrictionPending: false,
+        statusUnavailable: false,
+        maskSynchronized: true,
+      };
+    },
+  };
+
+  const control = createSlashControl({
+    getRecords: () => (recordsOverride ? recordsOverride() : [record]),
+    getDescriptors: () => [],
+    sessionRecordReady: () => true,
+    isSessionAllowed,
+    scopeBindingForKey: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    workspaceNames: () => new Map([['ws-1', 'WS1']]),
+    isToolAllowed: () => true,
+    cachedToolsForRecord: (r) => (cachedByKey.has(r.key) ? { entry: { tools: cachedByKey.get(r.key) } } : null),
+    readObservedNames: () => currentObserved,
+    resolveSessionAgent: (sid) => {
+      if (typeof resolveAgentImpl === 'function') return resolveAgentImpl(sid, currentAgent);
+      return sid === 's1' ? currentAgent : null;
+    },
+    resolveSessionWorkspaceId: () => 'ws-1',
+    recordConnectionView: () => ({ connectionState: 'connected' }),
+    sessionInjectionIssueOf: () => '',
+    sessionInjection,
+    getLazySpawn: () => lazy,
+    publish: (event) => calls.publish.push(event),
+  });
+
+  return {
+    lazy,
+    control,
+    calls,
+    agentA,
+    setAgent: (next) => { currentAgent = next; },
+    setObserved: (names) => { currentObserved = [...names]; },
+  };
+}
+
+test('session-tool-grant with real createLazySpawnController: loader-applied promotes to mounted and activates', async () => {
+  const rec = { key: 'k-late', serverName: 'late', name: 'Late', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const { lazy, control, calls, agentA } = makeRealLazyFixture({
+    record: rec,
+    observed: ['mcp__late__search'],
+    cachedByKey: new Map([['k-late', [{ name: 'search' }]]]),
+  });
+
+  const wakeRes = await lazy.wake(rec, { agent: agentA });
+  assert.equal(wakeRes.ok, false);
+  assert.equal(lazy.statusOf(rec.key).state, 'loader-applied');
+  assert.equal(lazy.getStatusView(rec).state, 'loader-applied');
+
+  const grantRes = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-late', publicName: 'mcp__late__search' });
+  assert.equal(grantRes.ok, true);
+  assert.equal(lazy.statusOf(rec.key).state, 'mounted');
+  assert.equal(calls.activate.length, 1);
+  assert.ok(calls.publish.includes('connections'));
+  assert.ok(calls.publish.includes('tools'));
+  lazy.dispose();
+});
+
+test('session-tool-grant with real createLazySpawnController: loader-applied unobserved tool returns 409', async () => {
+  const rec = { key: 'k-late-miss', serverName: 'latemiss', name: 'LateMiss', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const { lazy, control, calls, agentA } = makeRealLazyFixture({
+    record: rec,
+    observed: [],
+    cachedByKey: new Map([['k-late-miss', [{ name: 'search' }]]]),
+  });
+
+  await lazy.wake(rec, { agent: agentA });
+  assert.equal(lazy.statusOf(rec.key).state, 'loader-applied');
+
+  const grantRes = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-late-miss', publicName: 'mcp__latemiss__search' });
+  assert.equal(grantRes.ok, false);
+  assert.equal(grantRes.status, 409);
+  assert.equal(lazy.statusOf(rec.key).state, 'loader-applied');
+  assert.equal(calls.activate.length, 0);
+  lazy.dispose();
+});
+
+test('session-tool-grant with real createLazySpawnController: loader-applied promote failure returns 409 without activating', async () => {
+  const rec = { key: 'k-late-fail', serverName: 'latefail', name: 'LateFail', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  let liveRec = rec;
+  const { lazy, control, calls, agentA } = makeRealLazyFixture({
+    record: rec,
+    observed: ['mcp__latefail__search'],
+    cachedByKey: new Map([['k-late-fail', [{ name: 'search' }]]]),
+    getLatestRecord: (key) => (key === rec.key ? liveRec : null),
+  });
+
+  await lazy.wake(rec, { agent: agentA });
+  assert.equal(lazy.statusOf(rec.key).state, 'loader-applied');
+
+  // Simulate state invalidation before promoteLateRegistration runs (real controller rejects it)
+  liveRec = { ...rec, enabled: false };
+
+  const grantRes = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-late-fail', publicName: 'mcp__latefail__search' });
+  assert.equal(grantRes.ok, false);
+  assert.equal(grantRes.status, 409);
+  assert.equal(lazy.statusOf(rec.key).state, 'loader-applied');
+  assert.equal(calls.activate.length, 0);
+  lazy.dispose();
+});
+
+test('session-tool-grant: agent replaced during wake returns 409 even when revision matches', async () => {
+  const rec = { key: 'k-qmd', serverName: 'qmd', name: 'QMD', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const agent1 = { id: 's1', session: { id: 's1' }, instance: 1 };
+  const agent2 = { id: 's1', session: { id: 's1' }, instance: 2 };
+  let activeAgent = agent1;
+  let currentObserved = [];
+  const calls = { activate: [] };
+
+  const control = createSlashControl({
+    getRecords: () => [rec],
+    getDescriptors: () => [],
+    sessionRecordReady: () => true,
+    isSessionAllowed,
+    scopeBindingForKey: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    workspaceNames: () => new Map([['ws-1', 'WS1']]),
+    isToolAllowed: () => true,
+    cachedToolsForRecord: () => ({ entry: { tools: [{ name: 'search' }] } }),
+    readObservedNames: () => currentObserved,
+    resolveSessionAgent: (sid) => (sid === 's1' ? activeAgent : null),
+    resolveSessionWorkspaceId: () => 'ws-1',
+    recordConnectionView: () => ({ connectionState: 'connected' }),
+    sessionInjectionIssueOf: () => '',
+    sessionInjection: {
+      status: () => ({ revision: 0, active: [], partial: false, restrictionPending: false, statusUnavailable: false, maskSynchronized: true }),
+      inspect: () => ({ active: false }),
+      activate: (target, opts) => {
+        calls.activate.push({ target, opts });
+        return { activated: 1, mutationRevision: 1, partial: false, restrictionPending: false, statusUnavailable: false, maskSynchronized: true };
+      },
+    },
+    getLazySpawn: () => ({
+      getStatusView: () => ({ processMode: 'on-demand', state: 'deferred', dormant: true }),
+      statusOf: () => ({ state: 'deferred', generation: 0 }),
+      wake: async () => {
+        activeAgent = agent2;
+        currentObserved = ['mcp__qmd__search'];
+        return { ok: true };
+      },
+    }),
+  });
+
+  const res = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-qmd', publicName: 'mcp__qmd__search' });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 409);
+  assert.equal(calls.activate.length, 0);
+});
+
+test('session-tool-grant: sessionInjection.status throwing before wake returns 409 without waking', async () => {
+  const rec = { key: 'k-qmd', serverName: 'qmd', name: 'QMD', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const calls = { wake: [], activate: [] };
+  const control = createSlashControl({
+    getRecords: () => [rec],
+    getDescriptors: () => [],
+    sessionRecordReady: () => true,
+    isSessionAllowed,
+    scopeBindingForKey: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    workspaceNames: () => new Map([['ws-1', 'WS1']]),
+    isToolAllowed: () => true,
+    cachedToolsForRecord: () => ({ entry: { tools: [{ name: 'search' }] } }),
+    readObservedNames: () => [],
+    resolveSessionAgent: (sid) => (sid === 's1' ? { id: 's1' } : null),
+    resolveSessionWorkspaceId: () => 'ws-1',
+    recordConnectionView: () => ({ connectionState: 'connected' }),
+    sessionInjectionIssueOf: () => '',
+    sessionInjection: {
+      status: () => { throw new Error('status-boom Basic dXNlcjpwYXNz {"apiKey":"secret123"} /Users/alice/secret'); },
+      inspect: () => ({ active: false }),
+      activate: () => { calls.activate.push(true); return {}; },
+    },
+    getLazySpawn: () => ({
+      getStatusView: () => ({ processMode: 'on-demand', state: 'deferred', dormant: true }),
+      statusOf: () => ({ state: 'deferred', generation: 0 }),
+      wake: async () => { calls.wake.push(true); return { ok: true }; },
+    }),
+  });
+
+  const res = await control.grantSessionTool({ sessionId: 's1', connectionKey: 'k-qmd', publicName: 'mcp__qmd__search' });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 409);
+  assert.equal(calls.wake.length, 0);
+  assert.equal(calls.activate.length, 0);
+  assert.equal(res.error.includes('dXNlcjpwYXNz'), false);
+  assert.equal(res.error.includes('secret123'), false);
+  assert.equal(res.error.includes('/Users/alice/secret'), false);
+});
+
+test('session-tool-grant with real createLazySpawnController: first status() throw returns 409 without waking or activating', async () => {
+  const rec = { key: 'k-qmd-once', serverName: 'qmdonce', name: 'QMDOnce', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  let statusCalls = 0;
+  let provisionCalls = 0;
+  let wakeCalls = 0;
+  const activateCalls = [];
+  let currentObserved = [];
+
+  const lazy = createLazySpawnController({
+    sessionLazyStartup: true,
+    enableProcessMode: true,
+    getLatestRecord: (key) => (key === rec.key ? rec : null),
+    getAllRecords: () => [rec],
+    getScopeBinding: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isStdioConfirmed: () => true,
+    provisionRecord: async () => {
+      provisionCalls += 1;
+      currentObserved = ['mcp__qmdonce__search'];
+      return { status: 'mounted' };
+    },
+  });
+
+  const lazySpy = Object.assign(Object.create(lazy), {
+    wake: (...args) => {
+      wakeCalls += 1;
+      return lazy.wake(...args);
+    },
+  });
+
+  const control = createSlashControl({
+    getRecords: () => [rec],
+    getDescriptors: () => [],
+    sessionRecordReady: () => true,
+    isSessionAllowed,
+    scopeBindingForKey: (key) => ({ connectionKey: key, global: true, projects: [] }),
+    workspaceIdForAgent: () => 'ws-1',
+    workspaceNames: () => new Map([['ws-1', 'WS1']]),
+    isToolAllowed: () => true,
+    cachedToolsForRecord: () => ({ entry: { tools: [{ name: 'search' }] } }),
+    readObservedNames: () => currentObserved,
+    resolveSessionAgent: (sid) => (sid === 's1' ? { id: 's1', session: { id: 's1' } } : null),
+    resolveSessionWorkspaceId: () => 'ws-1',
+    recordConnectionView: () => ({ connectionState: 'connected' }),
+    sessionInjectionIssueOf: () => '',
+    sessionInjection: {
+      status: () => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          throw new Error('first-status-boom Basic dXNlcjpwYXNz');
+        }
+        return { revision: 0, active: [], activeCount: 0, partial: false, restrictionPending: false, statusUnavailable: false, maskSynchronized: true };
+      },
+      inspect: () => ({ active: false }),
+      activate: (target, opts) => {
+        activateCalls.push({ target, opts });
+        return { activated: 1, mutationRevision: 1, partial: false, restrictionPending: false, statusUnavailable: false, maskSynchronized: true };
+      },
+    },
+    getLazySpawn: () => lazySpy,
+  });
+
+  try {
+    lazy.markDeferred(rec);
+    assert.equal(lazy.getStatusView(rec).dormant, true);
+    const res = await control.grantSessionTool({ sessionId: 's1', connectionKey: rec.key, publicName: 'mcp__qmdonce__search' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 409);
+    assert.equal(statusCalls, 1);
+    assert.equal(wakeCalls, 0);
+    assert.equal(provisionCalls, 0);
+    assert.equal(activateCalls.length, 0);
+    assert.equal(res.error.includes('dXNlcjpwYXNz'), false);
+  } finally {
+    lazy.dispose();
+  }
+});
+
+test('session-tool-grant with real createLazySpawnController: missing revision returns 409 without waking or activating', async () => {
+  const rec = { key: 'k-qmd-norev', serverName: 'qmdnorev', name: 'QMDNoRev', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  let wakeCalls = 0;
+  const { lazy, control, calls } = makeRealLazyFixture({
+    record: rec,
+    observed: [],
+    cachedByKey: new Map([[rec.key, [{ name: 'search' }]]]),
+    sessionInjectionStatusImpl: () => ({ active: [], activeCount: 0, partial: false, restrictionPending: false, statusUnavailable: false, maskSynchronized: true }),
+    provisionRecord: async () => {
+      wakeCalls += 1;
+      return { status: 'mounted' };
+    },
+  });
+  try {
+    lazy.markDeferred(rec);
+    assert.equal(lazy.getStatusView(rec).dormant, true);
+    const res = await control.grantSessionTool({ sessionId: 's1', connectionKey: rec.key, publicName: 'mcp__qmdnorev__search' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 409);
+    assert.match(res.error, /revision-unavailable/);
+    assert.equal(wakeCalls, 0);
+    assert.equal(calls.activate.length, 0);
+  } finally {
+    lazy.dispose();
+  }
+});
+
+test('slash-catalog: prefix-conflicting cached tools and duplicate trimmed serverNames are unavailable', () => {
+  const shortRec = { key: 'k-a', serverName: 'a', name: 'A', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const longRec = { key: 'k-ab', serverName: 'a__b', name: 'AB', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const dup1 = { key: 'k-dup-1', serverName: ' dup ', name: 'Dup1', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const dup2 = { key: 'k-dup-2', serverName: 'dup', name: 'Dup2', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+
+  const payload = buildSlashCatalogPayload({
+    sessionId: 's1',
+    workspaceId: 'ws-1',
+    records: [shortRec, longRec, dup1, dup2],
+    cachedToolsByKey: new Map([
+      ['k-a', [{ name: 'ok' }, { name: 'b__secret' }]],
+      ['k-ab', [{ name: 'secret' }]],
+      ['k-dup-1', [{ name: 't1' }]],
+      ['k-dup-2', [{ name: 't2' }]],
+    ]),
+    lifecycleStatusForKey: () => ({ processMode: 'on-demand', state: 'deferred', dormant: true }),
+  });
+
+  const srvA = payload.servers.find((s) => s.connectionKey === 'k-a');
+  assert.deepEqual(srvA.tools.map((t) => ({ name: t.toolName, status: t.status })), [
+    { name: 'b__secret', status: 'unavailable' },
+    { name: 'ok', status: 'enableable' },
+  ]);
+
+  const srvDup1 = payload.servers.find((s) => s.connectionKey === 'k-dup-1');
+  const srvDup2 = payload.servers.find((s) => s.connectionKey === 'k-dup-2');
+  assert.equal(srvDup1.serverName, 'dup');
+  assert.equal(srvDup1.tools[0].status, 'unavailable');
+  assert.equal(srvDup2.tools[0].status, 'unavailable');
 });
