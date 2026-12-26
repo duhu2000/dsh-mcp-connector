@@ -337,7 +337,7 @@ Select sessions again after importing a redacted configuration. A local snapshot
 | 能力 | 当前支持 | 说明 |
 |---|---|---|
 | DSH 宿主 | Desktop / `web` profile | Node.js 20+；连接保存于当前 profile |
-| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列仅支持 `0.4.0-alpha.1`，已用宿主源码验证。 |
+| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列中，本仓库源码支持 `0.4.0-alpha.1` 和 `0.4.0-alpha.2`。已发布的连接器 `0.2.135` 仅支持其中的 `0.4.0-alpha.1`。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio | 厂商 `type: "sse"` 配置直接导入，由插件自动适配宿主 |
 | 鉴权 | 无鉴权、Bearer、API Key、OAuth 2.0 PKCE | OAuth 支持动态客户端注册和 Grant 共享 |
 | 配置交换 | JSON 导入、脱敏导出、本机快照 | 占位符需重填；恢复原子执行；OAuth 撤销后需重新授权 |

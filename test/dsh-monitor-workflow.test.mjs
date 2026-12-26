@@ -331,6 +331,7 @@ for (const [added, retained] of [
   ['0.3.0-rc.4', '0.3.0-rc.3/china'],
   ['0.3.0-rc.5', '0.3.0-rc.4/global'],
   ['0.4.0-alpha.1', '0.3.0-rc.5/china'],
+  ['0.4.0-alpha.2', '0.4.0-alpha.1/global'],
 ]) {
   test(`upgrading a checkpoint requires both ${added} regions before advancing the market clock`, t => {
     const previous = state();
