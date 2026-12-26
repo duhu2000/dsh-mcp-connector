@@ -296,7 +296,7 @@ This is a deliberate security trade-off, not an oversight: `frame-ancestors` can
 | Area | Current boundary |
 |---|---|
 | Host and runtime | DSH Desktop / `web` profile; Node.js 20+ |
-| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. For DSH 0.4, the source in this repository supports `0.4.0-alpha.1` and `0.4.0-alpha.2`. Of these two versions, connector `0.2.135` on npm supports only `0.4.0-alpha.1`. See [package.json](package.json) for the full range. |
+| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. For DSH 0.4, the source in this repository supports `0.4.0-alpha.1`, `0.4.0-alpha.2` and `0.4.0-alpha.3`. Of these three versions, connector `0.2.135` on npm supports only `0.4.0-alpha.1`. See [package.json](package.json) for the full range. |
 | Transports | Streamable HTTP, legacy HTTP + SSE and stdio; explicit `sse` uses the bundled adapter |
 | Configuration scope | Workspace project / profile global, with Host enforcement, impact preview, copy/move, and revision rollback |
 | Configuration exchange | JSON import, redacted export, up to 20 local snapshots, preview, and atomic restore |

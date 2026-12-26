@@ -15,7 +15,7 @@ const client = '@deepseek-ai/dsh-mcp-client';
 const latest = '0.3.0-rc.5';
 const next = '0.3.0-rc.5';
 const untested = '0.3.0-rc.6';
-const alpha = '0.4.0-alpha.2';
+const alpha = '0.4.0-alpha.3';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: '0.3.0-rc.1' } };
 function registry(tags = {}, extra = []) {
   const channels = { latest, next, alpha, ...tags };
@@ -24,8 +24,7 @@ function registry(tags = {}, extra = []) {
 }
 
 test('real Host CI, scheduled checks and the manifest agree on the supported matrix', () => {
-  assert.ok(testedHosts.includes('0.4.0-alpha.1'));
-  assert.ok(testedHosts.includes(alpha));
+  for (const version of ['0.4.0-alpha.1', '0.4.0-alpha.2', alpha]) assert.ok(testedHosts.includes(version), version);
   const ci = read('.github/workflows/ci.yml').split('  host-03:')[1].split('  smart-host:')[0];
   const check = read('.github/workflows/dsh-monitor.yml');
   for (const section of [ci, check]) {
@@ -47,7 +46,7 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
     assert.deepEqual(rejects(candidate, v), [], v);
   }
   for (const v of ['0.3.0-alpha.0', '0.3.0-alpha.2', '0.3.0-beta.1',
-    '0.4.0-alpha.0', '0.4.0-alpha.3', '0.4.0-beta.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
+    '0.4.0-alpha.0', '0.4.0-alpha.4', '0.4.0-beta.1', '0.4.0-rc.1', '0.4.0', '0.4.1']) {
     assert.deepEqual(rejects(candidate, v), [client], v);
   }
 });
@@ -81,7 +80,8 @@ test('the alpha-only gap in 0.2.129 fails both published and candidate checks in
   const report = inspectHosts(data, candidate, old);
   assert.equal(report.candidateOk, true);
   assert.equal(report.publishedOk, false);
-  assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version), ['0.3.0-alpha.1', '0.4.0-alpha.1', alpha]);
+  assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version),
+    ['0.3.0-alpha.1', '0.4.0-alpha.1', '0.4.0-alpha.2', alpha]);
   assert.equal(inspectHosts(data, old, null).candidateOk, false);
 });
 
@@ -92,7 +92,7 @@ test('promoting the tested alpha alerts without blocking the candidate', () => {
 });
 
 test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { alpha: '0.4.0-alpha.3' }, { next: untested }, { latest: '0.3.0' }]) {
+  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { alpha: '0.4.0-alpha.4' }, { next: untested }, { latest: '0.3.0' }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));
@@ -209,7 +209,7 @@ async function probeTags(t, tag, published = candidate, metadata = registry()) {
   return { code, snapshot: JSON.parse(snapshot), signal, summary: readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8') };
 }
 
-test('both npm tags on 0.2.135 still report only the alpha.2 gap after the checkout passes', async t => {
+test('both npm tags on 0.2.135 still reject alpha.2 and alpha.3 after the checkout passes', async t => {
   const published = { ...candidate, version: '0.2.135', peerDependencies: {
     ...candidate.peerDependencies,
     [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0 || 0.3.0-alpha.1 || >=0.3.0-rc.1 <0.4.0-0 || 0.4.0-alpha.1',
@@ -218,8 +218,9 @@ test('both npm tags on 0.2.135 still report only the alpha.2 gap after the check
   assert.equal(code, 1);
   assert.deepEqual(snapshot.review, []);
   assert.deepEqual(snapshot.local, []);
-  assert.deepEqual(snapshot.live, ['0.4.0-alpha.2']);
-  assert.deepEqual(snapshot.connectorNext, { version: published.version, rejected: ['0.4.0-alpha.2'] });
+  const rejected = ['0.4.0-alpha.2', '0.4.0-alpha.3'];
+  assert.deepEqual(snapshot.live, rejected);
+  assert.deepEqual(snapshot.connectorNext, { version: published.version, rejected });
 });
 
 test('a stale connector next is rejected even when latest admits both DSH channels', async t => {
