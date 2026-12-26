@@ -8,7 +8,7 @@ import {
   normalizeProcessMode,
   resolveEffectiveProcessMode,
 } from '../lib/process-mode.js';
-import { createLazySpawnController } from '../lib/lazy-spawn.js';
+import { createLazySpawnController, sanitizeErrorMessage } from '../lib/lazy-spawn.js';
 import { normalizeConnectionRecord } from '../lib/schema.js';
 
 function delay(ms) {
@@ -484,5 +484,521 @@ test('wake honors timeout budget up to 30_000 ms for slow-start MCPs', async () 
     assert.equal(seenTimeout, 30_000);
   } finally {
     ctrl.dispose();
+  }
+});
+
+test('bumpEpoch cancels in-flight wake, releases waking gate, and prevents stale wake from overwriting new persistent state', async () => {
+  let rec = {
+    key: 'switch-p', serverName: 'switch-p', transport: 'streamable-http',
+    url: 'https://example.com/switch', enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  let releaseProvision;
+  let provisionStarted;
+  const startedPromise = new Promise((resolve) => { provisionStarted = resolve; });
+  const ctrl = createLazySpawnController({
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    verifyStopped: async () => true,
+    provisionRecord: async () => {
+      provisionStarted();
+      await new Promise((resolve) => { releaseProvision = resolve; });
+      return { status: 'mounted', reason: 'stale-wake' };
+    },
+  });
+  try {
+    ctrl.markDeferred(rec, 'on-demand');
+    const oldWake = ctrl.wake(rec, { agent: { id: 'a1' } });
+    await startedPromise;
+    assert.equal(ctrl.isWaking('switch-p'), true);
+
+    // Simulate switching to persistent mode mid-wake
+    const epochBefore = ctrl.bumpEpoch('switch-p');
+    assert.equal(typeof epochBefore, 'number');
+    assert.ok(epochBefore >= 1);
+    // Waking gate must have been released by bumpEpoch (stop fails on active-sessions, not busy)
+    const gateCheck = await ctrl.stop(rec, { checkConsumers: () => ({ activeSessions: 1, inFlight: 0 }) });
+    assert.equal(gateCheck.reason, 'active-sessions');
+
+    // Simulate record flipped to persistent (on-demand lazy disabled)
+    rec = { ...rec, processMode: 'persistent' };
+    const staleNote = ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: epochBefore - 1 });
+    assert.deepEqual(staleNote, { ok: false, reason: 'superseded-by-transition' });
+
+    ctrl.noteProvisionOutcome(rec, { status: 'mounted', reason: 'persistent-switch' });
+    assert.equal(ctrl.statusOf('switch-p').state, 'mounted');
+    assert.equal(ctrl.isWaking('switch-p'), false);
+
+    // Old wake resolves after record became persistent (would have written disabled/lazy-feature-disabled without guard)
+    releaseProvision();
+    const res = await oldWake;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'superseded-by-transition');
+    assert.equal(ctrl.statusOf('switch-p').state, 'mounted');
+    assert.notEqual(ctrl.statusOf('switch-p').state, 'disabled');
+    assert.notEqual(ctrl.statusOf('switch-p').reason, 'lazy-feature-disabled');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('captureState and restoreState round-trip deferred/mounted state, lastBlockReason, and idle timer', async () => {
+  const rec = {
+    key: 'snap', serverName: 'snap', transport: 'streamable-http',
+    url: 'https://example.com/snap', enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  const ctrl = createLazySpawnController({
+    idleReclaimMs: 200,
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    verifyStopped: async () => true,
+    provisionRecord: async () => ({ status: 'mounted' }),
+  });
+  try {
+    // Capture non-existent entry (read-only)
+    const emptySnap = ctrl.captureState('snap');
+    assert.equal(emptySnap.exists, false);
+    assert.equal(emptySnap.entry, null);
+    assert.equal(emptySnap.lastBlockReason, null);
+    assert.equal(emptySnap.hadIdleTimer, false);
+
+    // Deferred + lastBlockReason round-trip
+    ctrl.markDeferred(rec, 'on-demand');
+    const blocked = await ctrl.stop(rec, { checkConsumers: () => ({ activeSessions: 1, inFlight: 0 }) });
+    assert.equal(blocked.blocked, true);
+    const deferredSnap = ctrl.captureState('snap');
+    assert.equal(deferredSnap.exists, true);
+    assert.equal(deferredSnap.entry.state, 'deferred');
+    assert.equal(deferredSnap.lastBlockReason, 'active-sessions');
+    assert.equal(deferredSnap.hadIdleTimer, false);
+
+    // Mutate to mounted with active idle timer
+    const wakeRes = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.equal(wakeRes.ok, true);
+    const mountedSnap = ctrl.captureState('snap');
+    assert.equal(mountedSnap.exists, true);
+    assert.equal(mountedSnap.entry.state, 'mounted');
+    assert.equal(mountedSnap.hadIdleTimer, true);
+
+    // Restore deferred snapshot -> clears timer and restores entry + lastBlockReason
+    ctrl.restoreState('snap', deferredSnap, rec);
+    assert.equal(ctrl.statusOf('snap').state, 'deferred');
+    assert.equal(ctrl.getStatusView('snap').lastBlockReason, 'active-sessions');
+    assert.equal(ctrl.getStatusView('snap').idleReclaimAt, null);
+
+    // Restore mounted snapshot -> restores entry and reschedules idle timer
+    ctrl.restoreState('snap', mountedSnap, rec);
+    assert.equal(ctrl.statusOf('snap').state, 'mounted');
+    assert.equal(ctrl.getStatusView('snap').lastBlockReason, null);
+    assert.notEqual(ctrl.getStatusView('snap').idleReclaimAt, null);
+
+    // Restore empty snapshot -> deletes entry and clears timer
+    ctrl.restoreState('snap', emptySnap, rec);
+    assert.equal(ctrl.captureState('snap').exists, false);
+    assert.equal(ctrl.getStatusView('snap').idleReclaimAt, null);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('promoteLateRegistration requires generation, rejects fingerprint change and active stop gate, and promotes valid entry', async () => {
+  let rec = {
+    key: 'late', serverName: 'late', enabled: true, injectionMode: 'session',
+    transport: 'stdio', command: 'node', args: ['server-a.js'],
+  };
+  let releaseStop;
+  let stopEntered;
+  const stopEnteredPromise = new Promise((resolve) => { stopEntered = resolve; });
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'late' ? rec : null),
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isAccessBlocked: () => null,
+    isStdioConfirmed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    idleReclaimMs: 200,
+    disableEntry: async () => {
+      stopEntered();
+      await new Promise((resolve) => { releaseStop = resolve; });
+    },
+    verifyStopped: async () => true,
+    provisionRecord: async () => ({ status: 'loader-applied', reason: 'tools-not-registered-yet' }),
+  });
+  try {
+    ctrl.markDeferred(rec, 'on-demand');
+    const wake = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.equal(wake.state, 'loader-applied');
+    assert.ok(Number.isInteger(wake.generation) && wake.generation > 0);
+
+    // Missing / invalid generation rejected
+    assert.deepEqual(ctrl.promoteLateRegistration(rec), { ok: false, reason: 'generation-required' });
+    assert.deepEqual(ctrl.promoteLateRegistration(rec, { generation: 0 }), { ok: false, reason: 'generation-required' });
+    assert.deepEqual(ctrl.promoteLateRegistration(rec, { generation: -1 }), { ok: false, reason: 'generation-required' });
+
+    // Changed command (fingerprint mismatch) rejected without overwriting state/fingerprint
+    const originalRec = rec;
+    rec = { ...rec, command: 'node-evil' };
+    const fpMismatch = ctrl.promoteLateRegistration(rec, { generation: wake.generation });
+    assert.equal(fpMismatch.ok, false);
+    assert.equal(fpMismatch.reason, 'stale-config-fingerprint');
+    assert.equal(ctrl.statusOf('late').state, 'loader-applied');
+    rec = originalRec;
+
+    // Active stop gate blocks promotion
+    const stopPromise = ctrl.stop(rec, { reason: 'manual' });
+    await stopEnteredPromise;
+    const duringStop = ctrl.promoteLateRegistration(rec, { generation: wake.generation });
+    assert.equal(duringStop.ok, false);
+    assert.equal(duringStop.reason, 'transition-in-progress');
+    releaseStop();
+    await stopPromise;
+
+    // Re-enter loader-applied and promote cleanly with matching generation & fingerprint
+    const wake2 = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.equal(wake2.state, 'loader-applied');
+    const ok = ctrl.promoteLateRegistration(rec, { generation: wake2.generation });
+    assert.deepEqual(ok, { ok: true, state: 'mounted', generation: wake2.generation });
+    assert.equal(ctrl.statusOf('late').state, 'mounted');
+    assert.equal(ctrl.getStatusView('late').generation, wake2.generation);
+    assert.notEqual(ctrl.getStatusView('late').idleReclaimAt, null);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('wake passes absolute deadlineAt and bounded startupRequestTimeoutMs within remaining budget', async () => {
+  const t0 = 1_000_000;
+  let seen = null;
+  const rec = { key: 'dl', serverName: 'dl', enabled: true, injectionMode: 'session', transport: 'stdio' };
+  const ctrl = createLazySpawnController({
+    now: () => t0,
+    getLatestRecord: (k) => (k === 'dl' ? rec : null),
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isAccessBlocked: () => null,
+    isStdioConfirmed: () => true,
+    provisionRecord: async (_r, opts) => {
+      seen = { timeout: opts.startupRequestTimeoutMs, deadlineAt: opts.deadlineAt };
+      return { status: 'mounted', reason: 'lazy-wake' };
+    },
+  });
+  try {
+    const res1 = await ctrl.wake(rec, { agent: { id: 'a1' }, timeoutMs: 5_000 });
+    assert.equal(res1.ok, true);
+    assert.equal(seen.deadlineAt, t0 + 5_000);
+    assert.equal(seen.timeout, 5_000);
+    assert.ok(seen.timeout <= seen.deadlineAt - t0);
+
+    const res2 = await ctrl.wake(rec, { agent: { id: 'a1' }, timeoutMs: 60_000 });
+    assert.equal(res2.ok, true);
+    assert.equal(seen.deadlineAt, t0 + 30_000);
+    assert.equal(seen.timeout, 30_000);
+    assert.ok(seen.timeout <= seen.deadlineAt - t0);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('sanitizeErrorMessage redacts Basic auth and quoted JSON secrets', () => {
+  const basic = sanitizeErrorMessage('Authorization: Basic dXNlcjpwYXNz');
+  assert.ok(!basic.includes('dXNlcjpwYXNz'), basic);
+  assert.ok(basic.includes('[redacted]'), basic);
+
+  const rawBasic = sanitizeErrorMessage('failed with Basic dXNlcjpwYXNz here');
+  assert.ok(!rawBasic.includes('dXNlcjpwYXNz'), rawBasic);
+  assert.ok(rawBasic.includes('Basic [redacted]'), rawBasic);
+
+  const json = sanitizeErrorMessage('{"token":"secret123","api_key":"abc"}');
+  assert.ok(!json.includes('secret123'), json);
+  assert.ok(!json.includes('abc'), json);
+  assert.ok(json.includes('[redacted]'), json);
+
+  const single = sanitizeErrorMessage("{'api_key':'xyz987','password':'pw!'}");
+  assert.ok(!single.includes('xyz987'), single);
+  assert.ok(!single.includes('pw!'), single);
+  assert.ok(single.includes('[redacted]'), single);
+});
+
+test('getStatusView exposes generation across lifecycle transitions', async () => {
+  const rec = {
+    key: 'gen', serverName: 'gen', transport: 'streamable-http',
+    url: 'https://example.com/gen', enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    verifyStopped: async () => true,
+    provisionRecord: async () => ({ status: 'mounted' }),
+  });
+  try {
+    assert.equal(ctrl.getStatusView('gen').generation, 0);
+    ctrl.markDeferred(rec, 'on-demand');
+    assert.equal(ctrl.getStatusView('gen').generation, 0);
+    const wakeRes = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.equal(wakeRes.ok, true);
+    assert.equal(ctrl.getStatusView('gen').generation, wakeRes.generation);
+    assert.ok(ctrl.getStatusView('gen').generation > 0);
+    const stopRes = await ctrl.stop(rec, { reason: 'manual' });
+    assert.equal(stopRes.ok, true);
+    assert.equal(ctrl.getStatusView('gen').generation, stopRes.generation);
+    assert.ok(ctrl.getStatusView('gen').generation > wakeRes.generation);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('beginTransition/endTransition block wake and stop, keep gate across noteProvisionOutcome, and prevent stale wake overwrite', async () => {
+  let rec = {
+    key: 'tr', serverName: 'tr', transport: 'streamable-http',
+    url: 'https://example.com/tr', enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  let provisions = 0;
+  let releaseProvision = null;
+  let provisionStarted = null;
+  const startedPromise = new Promise((resolve) => { provisionStarted = resolve; });
+  const ctrl = createLazySpawnController({
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    verifyStopped: async () => true,
+    provisionRecord: async () => {
+      provisions += 1;
+      if (provisions === 1) {
+        provisionStarted();
+        await new Promise((resolve) => { releaseProvision = resolve; });
+      }
+      return { status: 'mounted' };
+    },
+  });
+  try {
+    // Holding transition gate rejects both wake() and stop() without calling provisionRecord
+    const t0 = ctrl.beginTransition('tr');
+    assert.equal(t0.ok, true);
+    assert.equal(typeof t0.token, 'symbol');
+    assert.equal(typeof t0.epoch, 'number');
+    assert.deepEqual(ctrl.beginTransition('tr'), { ok: false, reason: 'transition-in-progress' });
+
+    const blockedWake = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.deepEqual(blockedWake, { ok: false, reason: 'transition-in-progress' });
+    assert.equal(provisions, 0);
+    assert.equal(ctrl.captureState('tr').exists, false);
+
+    const blockedStop = await ctrl.stop(rec);
+    assert.equal(blockedStop.ok, false);
+    assert.equal(blockedStop.reason, 'busy');
+
+    assert.equal(ctrl.endTransition('tr', Symbol('wrong')), false);
+    assert.equal(ctrl.endTransition('tr', t0.token), true);
+
+    // Start a wake, then enter transition, commit mounted, and settle the old wake
+    ctrl.markDeferred(rec, 'on-demand');
+    const oldWake = ctrl.wake(rec, { agent: { id: 'a1' } });
+    await startedPromise;
+    assert.equal(ctrl.isWaking('tr'), true);
+
+    const t1 = ctrl.beginTransition('tr');
+    assert.equal(t1.ok, true);
+    assert.ok(t1.epoch > t0.epoch);
+
+    rec = { ...rec, processMode: 'persistent' };
+    // Matching expectedEpoch succeeds while holding transition gate
+    const mounted = ctrl.noteProvisionOutcome(rec, { status: 'mounted', reason: 'mode-switch', expectedEpoch: t1.epoch });
+    assert.equal(mounted.state, 'mounted');
+    // Without expectedEpoch, bumpEpoch runs but preserves the transition gate
+    const mounted2 = ctrl.noteProvisionOutcome(rec, { status: 'mounted', reason: 'mode-switch-2' });
+    assert.equal(mounted2.state, 'mounted');
+    const wakeStillBlocked = await ctrl.wake(rec, { agent: { id: 'a1' } });
+    assert.deepEqual(wakeStillBlocked, { ok: false, reason: 'transition-in-progress' });
+    const stopStillBlocked = await ctrl.stop(rec);
+    assert.equal(stopStillBlocked.reason, 'busy');
+
+    // Releasing old wake must NOT overwrite mounted with disabled
+    releaseProvision();
+    const oldRes = await oldWake;
+    assert.equal(oldRes.ok, false);
+    assert.equal(oldRes.reason, 'superseded-by-transition');
+    assert.equal(ctrl.statusOf('tr').state, 'mounted');
+    assert.equal(ctrl.statusOf('tr').reason, 'mode-switch-2');
+    assert.equal(ctrl.endTransition('tr', t1.token), true);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('restoreState never leaves an orphan waking state after bumpEpoch cancels flight', async () => {
+  const rec = {
+    key: 'orphan', serverName: 'orphan', transport: 'streamable-http',
+    url: 'https://example.com/orphan', enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  let releaseProvision = null;
+  let provisionStarted = null;
+  const startedPromise = new Promise((resolve) => { provisionStarted = resolve; });
+  const ctrl = createLazySpawnController({
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    provisionRecord: async () => {
+      provisionStarted();
+      await new Promise((resolve) => { releaseProvision = resolve; });
+      return { status: 'mounted' };
+    },
+  });
+  try {
+    const wakePromise = ctrl.wake(rec, { agent: { id: 'a1' } });
+    await startedPromise;
+    const wakingSnap = ctrl.captureState('orphan');
+    assert.equal(wakingSnap.exists, true);
+    assert.equal(wakingSnap.entry.state, 'waking');
+
+    ctrl.bumpEpoch('orphan');
+    ctrl.restoreState('orphan', wakingSnap, rec);
+    assert.equal(ctrl.statusOf('orphan').state, 'deferred');
+    assert.equal(ctrl.statusOf('orphan').reason, 'wake-cancelled');
+    assert.equal(ctrl.isWaking('orphan'), false);
+
+    // Non-on-demand record normalizes orphan waking to unknown
+    ctrl.restoreState('orphan', wakingSnap, { ...rec, processMode: 'persistent' });
+    assert.equal(ctrl.statusOf('orphan').state, 'unknown');
+    assert.equal(ctrl.statusOf('orphan').reason, 'wake-cancelled');
+
+    releaseProvision();
+    const res = await wakePromise;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, 'superseded-by-transition');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('wake timeout preserves loader-applied when provisionRecord called onLoaderApplied', async () => {
+  const rec = {
+    key: 'la-to', serverName: 'la-to', transport: 'stdio',
+    command: 'node', args: ['slow.js'], enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: () => rec,
+    getAllRecords: () => [rec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isStdioConfirmed: () => true,
+    provisionRecord: async (_r, opts) => {
+      opts.onLoaderApplied();
+      await delay(150);
+      return { status: 'mounted' };
+    },
+  });
+  try {
+    ctrl.markDeferred(rec, 'on-demand');
+    const res = await ctrl.wake(rec, { agent: { id: 'a1' }, timeoutMs: 50 });
+    assert.equal(res.ok, false);
+    assert.equal(res.timedOut, true);
+    assert.equal(res.state, 'loader-applied');
+    assert.equal(res.reason, 'wake-timeout');
+    assert.equal(ctrl.statusOf('la-to').state, 'loader-applied');
+    assert.equal(ctrl.statusOf('la-to').reason, 'wake-timeout');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('sanitizeErrorMessage redacts escaped quotes inside JSON credentials', () => {
+  const payload = JSON.stringify({ password: 'abc"SUFFIX' });
+  const sanitized = sanitizeErrorMessage(payload);
+  assert.ok(!sanitized.includes('SUFFIX'), sanitized);
+  assert.ok(!sanitized.includes('abc'), sanitized);
+  assert.ok(sanitized.includes('[redacted]'), sanitized);
+
+  const singleEscaped = sanitizeErrorMessage("{'token':'pre\\'SECRET'}");
+  assert.ok(!singleEscaped.includes('SECRET'), singleEscaped);
+  assert.ok(singleEscaped.includes('[redacted]'), singleEscaped);
+});
+
+test('getStatusView exposes stopping during stop(), and stop() reports verified/processReleased honestly', async () => {
+  const stdioRec = {
+    key: 'stp', serverName: 'stp', transport: 'stdio',
+    command: 'node', args: ['srv.js'], enabled: true, injectionMode: 'session', processMode: 'on-demand',
+  };
+  let releaseDisable = null;
+  let disableEntered = null;
+  const enteredPromise = new Promise((resolve) => { disableEntered = resolve; });
+
+  const ctrlNoVerify = createLazySpawnController({
+    getLatestRecord: () => stdioRec,
+    getAllRecords: () => [stdioRec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isStdioConfirmed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {
+      disableEntered();
+      await new Promise((resolve) => { releaseDisable = resolve; });
+    },
+    provisionRecord: async () => ({ status: 'mounted' }),
+  });
+  try {
+    await ctrlNoVerify.wake(stdioRec, { agent: { id: 'a1' } });
+    const stopPromise = ctrlNoVerify.stop(stdioRec);
+    await enteredPromise;
+    const viewDuringStop = ctrlNoVerify.getStatusView('stp');
+    assert.equal(viewDuringStop.state, 'stopping');
+    assert.equal(viewDuringStop.dormant, false);
+    assert.equal(viewDuringStop.coldSkip, false);
+    const wakeDuringStop = await ctrlNoVerify.wake(stdioRec, { agent: { id: 'a1' } });
+    assert.deepEqual(wakeDuringStop, { ok: false, reason: 'transition-in-progress' });
+    releaseDisable();
+    const unverifiedStop = await stopPromise;
+    assert.equal(unverifiedStop.ok, true);
+    assert.equal(unverifiedStop.verified, false);
+    assert.equal(unverifiedStop.processReleased, false);
+  } finally {
+    ctrlNoVerify.dispose();
+  }
+
+  const ctrlVerified = createLazySpawnController({
+    getLatestRecord: () => stdioRec,
+    getAllRecords: () => [stdioRec],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    isStdioConfirmed: () => true,
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    verifyStopped: async () => true,
+    provisionRecord: async () => ({ status: 'mounted' }),
+  });
+  try {
+    await ctrlVerified.wake(stdioRec, { agent: { id: 'a1' } });
+    const verifiedStop = await ctrlVerified.stop(stdioRec);
+    assert.equal(verifiedStop.ok, true);
+    assert.equal(verifiedStop.verified, true);
+    assert.equal(verifiedStop.processReleased, true);
+  } finally {
+    ctrlVerified.dispose();
   }
 });
