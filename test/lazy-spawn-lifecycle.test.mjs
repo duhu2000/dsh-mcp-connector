@@ -146,12 +146,13 @@ test('B1 wake coalesces single-flight and B2 stop enforces fail-closed guards', 
     assert.equal(blockedPersistent.reason, 'persistent-mode');
     rec.processMode = 'on-demand';
 
-    // Unconfirmed verifyStopped stays unknown
+    // Unconfirmed verifyStopped must not claim dormancy
     verifyResult = false;
     const unconfirmed = await ctrl.stop('srv');
     assert.equal(unconfirmed.ok, false);
     assert.equal(unconfirmed.unconfirmed, true);
-    assert.equal(ctrl.statusOf('srv').state, 'unknown');
+    assert.equal(ctrl.statusOf('srv').state, 'unverified');
+    assert.equal(ctrl.getStatusView('srv').dormant, false);
 
     // disableEntry throw marks failed honestly
     verifyResult = true;
