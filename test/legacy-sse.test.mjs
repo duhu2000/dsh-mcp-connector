@@ -175,7 +175,8 @@ test('SSE catalog cards retain API-key and OAuth credentials through auditing an
       servers: [{ serverKey: 'main', serverName: 'legacy', transport: 'sse', url: 'https://mcp.example.com/sse' }] }));
     assert.equal(descriptor.servers[0].transport, 'sse');
   }
-  const entry = buildEntryConfig({ transport: 'sse', url: 'https://mcp.example.com/sse', auth: { mode: 'oauth', grantKey: 'fake' } }, new Map([['fake', { accessToken: fakeKey }]]));
+  const entry = buildEntryConfig({ transport: 'sse', serverName: 'legacy', url: 'https://mcp.example.com/sse', auth: { mode: 'oauth', grantKey: 'fake' } }, new Map([['fake', { accessToken: fakeKey }]]));
+  assert.equal(entry.serverName, 'legacy');
   assert.equal(JSON.parse(entry.env.DSH_LEGACY_SSE_CONFIG).headers.Authorization, `Bearer ${fakeKey}`);
   assert.ok(!JSON.stringify(entry.args).includes(fakeKey));
 });

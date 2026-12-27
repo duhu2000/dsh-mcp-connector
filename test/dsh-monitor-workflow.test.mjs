@@ -329,6 +329,11 @@ test('adding alpha preserves earlier RC findings and schedules a full market obs
 for (const [added, retained] of [
   ['0.3.0-rc.3', '0.3.0-rc.2/global'],
   ['0.3.0-rc.4', '0.3.0-rc.3/china'],
+  ['0.3.0-rc.5', '0.3.0-rc.4/global'],
+  ['0.4.0-alpha.1', '0.3.0-rc.5/china'],
+  ['0.4.0-alpha.2', '0.4.0-alpha.1/global'],
+  ['0.4.0-alpha.3', '0.4.0-alpha.2/china'],
+  ['0.4.0-rc.1', '0.4.0-alpha.3/global'],
 ]) {
   test(`upgrading a checkpoint requires both ${added} regions before advancing the market clock`, t => {
     const previous = state();

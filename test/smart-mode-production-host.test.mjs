@@ -193,6 +193,261 @@ contract('normal governance and workspace scopes remain authoritative; disabled 
   assert.deepEqual(f.h.errors, []);
 });
 
+async function checkRegistrationChange(t, alreadyRefreshing) {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  const item = (await search(f, sessionId, 4)).items[0];
+  const inspect = async () => ok(await f.rpc('inspect', { sessionId, sourceId: item.sourceId })).source;
+  const before = await inspect();
+  const row = f.h.rows.find(entry => entry.connectionKey === before.connectionKey && entry.definition.name === before.rawName);
+  const source = f.h.sources.find(source => source.publicName === item.publicName);
+  const start = f.metadataCalls;
+  const syntheticFetch = globalThis.fetch;
+  const endpoints = new Set();
+  let replaced = false;
+  try {
+    globalThis.fetch = async (url, init) => {
+      const response = await syntheticFetch(url, init);
+      endpoints.add(String(url.url ?? url));
+      if (!replaced && JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        // The response already contains the old definition. Replace the Host
+        // registration before the connector receives that response.
+        replaced = true;
+        row.definition.outputSchema.description = 'Replacement during discovery';
+        f.h.replaceRegistration(source);
+      }
+      return response;
+    };
+    if (alreadyRefreshing) {
+      f.h.replaceRegistration(source);
+      await f.waitFor(() => replaced);
+    } else {
+      const result = await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey: before.connectionKey });
+      assert.equal(replaced, true);
+      assert.equal(result.ok, false, 'the stale response must not populate the tools cache');
+    }
+    await search(f, sessionId, 4);
+    assert.notEqual((await inspect()).definitionFingerprint, before.definitionFingerprint);
+    f.h.ctx.emit('tools/change');
+    await search(f, sessionId, 4);
+    assert.equal(endpoints.size, 1, 'both sequences must probe the same member');
+    assert.equal(f.metadataCalls - start, 6, 'one stale sequence, one fresh sequence, no replay on unchanged events');
+  } finally {
+    globalThis.fetch = syntheticFetch;
+  }
+}
+
+contract('a registration change during discovery discards the old result and refreshes only that member',
+  t => checkRegistrationChange(t, false));
+contract('consecutive registration changes during a refresh discard the intermediate definition',
+  t => checkRegistrationChange(t, true));
+
+for (const phase of ['background cache write', 'manual cache write', 'sibling response']) {
+  contract('a registration change during a ' + phase + ' keeps targeted discovery due', async t => {
+    const f = await productionHarness(t);
+    await f.enable();
+    const { sessionId } = ok(await f.rpc('create'));
+    await f.prompt(sessionId);
+    await search(f, sessionId, 4);
+    const [first, second] = f.h.records;
+    const source = f.h.sources.find(item => item.connectionKey === first.key);
+    const { definition } = f.h.rows.find(row => row.connectionKey === first.key);
+    const explorer = async () => (await f.legacy('toolExplorer', { connectionKey: first.key })).detail;
+    await f.waitFor(async () => (await explorer()).connections.every(row => row.retryReason === 'success'));
+
+    const batch = phase === 'sibling response';
+    const catalog = f.tables.get('tool_catalog');
+    const put = catalog.put.bind(catalog);
+    const fetch = globalThis.fetch;
+    const lists = [];
+    let replaced = false;
+    const replace = () => {
+      replaced = true;
+      definition.description = 'Replacement fixture';
+      f.h.replaceRegistration(source);
+    };
+    definition.description = 'Superseded fixture';
+    t.mock.method(catalog, 'put', async (key, value) => {
+      // The old response has already reached the connector. Interrupt
+      // persistence before the table exposes it to the next reader.
+      if (key === first.key && !batch && !replaced) replace();
+      await put(key, value);
+    });
+    try {
+      globalThis.fetch = async (url, init) => {
+        const response = await fetch(url, init);
+        if (JSON.parse(init.body ?? '{}').method === 'tools/list') {
+          const record = f.h.records.find(row => row.url === String(url.url ?? url));
+          lists.push(record.key);
+          if (batch && record === second && !replaced) {
+            assert.equal((await catalog.get(first.key)).tools[0].description, 'Superseded fixture');
+            replace();
+          }
+        }
+        return response;
+      };
+      if (phase === 'background cache write') f.h.replaceRegistration(source);
+      else await f.legacy('toolsList', { connectorId: first.connectorId, connectionKey: batch ? undefined : first.key });
+
+      const view = await f.waitFor(async () => {
+        if (!replaced) return;
+        const latest = await explorer();
+        if (latest.selectedConnections[0].retryReason === 'success') return latest;
+      });
+      const expected = batch ? f.h.records.map(row => row.key) : [first.key];
+      assert.deepEqual(lists.sort(), [...expected, first.key].sort(), 'only the changed member should be rediscovered');
+      assert.equal(view.items[0].description, 'Replacement fixture');
+      assert.equal((await catalog.get(first.key)).tools[0].description, 'Replacement fixture');
+      const item = (await search(f, sessionId, 4)).items.find(row => row.publicName === source.publicName);
+      const inspected = ok(await f.rpc('inspect', { sessionId, sourceId: item.sourceId }));
+      assert.equal(inspected.definition.description, 'Replacement fixture');
+    } finally { globalThis.fetch = fetch; }
+  });
+}
+
+for (const [status, reason] of [[401, 'auth'], [429, 'rate-limit'], [503, 'retry']]) {
+  contract('a superseded batch cannot overwrite a replacement registration HTTP ' + status, async t => {
+    const f = await productionHarness(t);
+    await f.enable();
+    const [first, second] = f.h.records;
+    const source = f.h.sources.find(row => row.connectionKey === first.key);
+    const inspect = async () => (await f.legacy('toolExplorer', { connectionKey: first.key })).detail.selectedConnections[0];
+    await f.waitFor(async () => (await inspect()).retryReason === 'success');
+    const fetch = globalThis.fetch;
+    let release, waiting = false, replaced = false;
+    const gate = new Promise(resolve => { release = resolve; });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        const endpoint = String(url.url ?? url);
+        if (endpoint === second.url) { waiting = true; await gate; }
+        if (replaced && endpoint === first.url) {
+          return new Response(null, { status, headers: status === 429 ? { 'retry-after': '600' } : {} });
+        }
+      }
+      return fetch(url, init);
+    });
+    const batch = f.legacy('toolsList', { connectorId: first.connectorId });
+    let expected;
+    try {
+      await f.waitFor(() => waiting);
+      replaced = true;
+      f.h.replaceRegistration(source);
+      expected = await f.waitFor(async () => {
+        const row = await inspect();
+        if (row.retryReason === reason) return row;
+      });
+    } finally { release(); }
+    const { servers } = (await batch).detail;
+    const after = await inspect();
+    assert.equal(after.retryReason, reason);
+    assert.equal(after.nextDiscoveryAt, expected.nextDiscoveryAt);
+    assert.equal(after.checkedAt, expected.checkedAt);
+    assert.equal(after.toolCount, 0, 'old registration must not be offered as the new tool cache');
+    assert.equal(await f.tables.get('tool_catalog').get(first.key), undefined);
+    assert.ok(servers.find(row => row.serverName === second.serverName).ok);
+    assert.equal(servers.find(row => row.serverName === first.serverName).ok, false);
+  });
+}
+
+contract('a late 429 after registration replacement still limits the same endpoint', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const source = f.h.sources[0];
+  const { connectionKey } = source;
+  const endpoint = f.h.records.find(row => row.key === connectionKey).url;
+  const plan = async () => (await f.legacy('toolExplorer', { connectionKey })).detail.selectedConnections[0];
+  await f.waitFor(async () => (await plan()).retryReason === 'success');
+  const fetch = globalThis.fetch;
+  let lists = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url.url ?? url) === endpoint && JSON.parse(init.body ?? '{}').method === 'tools/list' && ++lists === 1) {
+      f.h.replaceRegistration(source);
+      return new Response(null, { status: 429, headers: { 'retry-after': '600' } });
+    }
+    return fetch(url, init);
+  });
+  const result = await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey });
+  const held = await plan();
+  assert.equal(held.retryReason, 'rate-limit');
+  assert.ok(held.nextDiscoveryAt > Date.now() + 590_000);
+  assert.equal(result.detail.servers[0].errorKind, 'rate-limit');
+  assert.equal(held.toolCount, 0);
+  await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey });
+  assert.equal(lists, 1);
+});
+
+contract('replacing a registration during reconnect preserves the discovery rate limit', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  await search(f, sessionId, 4);
+  const source = f.h.sources[0];
+  const { connectionKey } = source;
+  const plan = async () => (await f.legacy('toolExplorer', { connectionKey })).detail.selectedConnections[0];
+  const syntheticFetch = globalThis.fetch;
+  let limited = true;
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (limited && JSON.parse(init.body ?? '{}').method === 'tools/list') {
+        return new Response(null, { status: 429, headers: { 'retry-after': '600' } });
+      }
+      return syntheticFetch(url, init);
+    };
+    assert.equal((await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey })).ok, false);
+    const before = await plan();
+    assert.equal(before.retryReason, 'rate-limit');
+    limited = false;
+    const update = f.services.loader.update.bind(f.services.loader);
+    let replaced = false;
+    t.mock.method(f.services.loader, 'update', async (id, patch) => {
+      await update(id, patch);
+      if (patch.config) {
+        f.h.replaceRegistration(source);
+        replaced = true;
+      }
+    });
+    const start = f.metadataCalls;
+    ok(await f.legacy('reconnect', { key: connectionKey }));
+    assert.equal(replaced, true);
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const after = await plan();
+    assert.equal(after.retryReason, 'rate-limit');
+    assert.equal(after.nextDiscoveryAt, before.nextDiscoveryAt);
+    assert.equal(f.metadataCalls - start, 1, 'only the explicit handshake should run');
+  } finally { globalThis.fetch = syntheticFetch; }
+});
+
+contract('a registration returning after a completed removal refresh uses fresh metadata', async t => {
+  const f = await productionHarness(t);
+  await f.enable();
+  const { sessionId } = ok(await f.rpc('create'));
+  await f.prompt(sessionId);
+  await search(f, sessionId, 4);
+  // Keep a disposer for a fifth tool so a whole probe can run while it is absent.
+  const extra = structuredClone(f.h.rows[0]);
+  extra.definition.name = 'fixture_returning_tool';
+  f.h.rows.push(extra);
+  const name = 'mcp__' + extra.serverName + '__' + extra.definition.name;
+  const register = () => f.h.ctx.tools.register({ ...f.h.ctx.tools.get(f.h.sources[0].publicName), name });
+  const unregister = register();
+  ok(await f.legacy('toolsList', { connectorId: 'qcc-company', connectionKey: extra.connectionKey }));
+  const { sourceId } = (await search(f, sessionId, 5)).items.find(item => item.publicName === name);
+  const fingerprint = async () => ok(await f.rpc('inspect', { sessionId, sourceId })).source.definitionFingerprint;
+  const before = await fingerprint();
+  const start = f.metadataCalls;
+  unregister();
+  await search(f, sessionId, 4);
+  assert.equal(f.metadataCalls - start, 3);
+  extra.definition.outputSchema.description = 'Updated after removal';
+  register();
+  await search(f, sessionId, 5);
+  assert.notEqual(await fingerprint(), before);
+  assert.equal(f.metadataCalls - start, 6, 'each transition refreshes just the changed member once');
+});
+
 contract('synthetic fingerprint approval enables prepare only in its session; rollback and cold restart discard loading', async (t) => {
   const f = await productionHarness(t); await f.enable();
   const a = ok(await f.rpc('create')); await f.prompt(a.sessionId);
@@ -222,8 +477,11 @@ contract('synthetic fingerprint approval enables prepare only in its session; ro
   assert.equal(f.h.ctx.tools.get(item.publicName, other), undefined);
   const changedRow = f.h.rows.find((row) => row.connectionKey === inspected.source.connectionKey && row.definition.name === inspected.source.rawName);
   changedRow.definition.outputSchema.description = 'Synthetic changed output contract';
+  const beforeReplacement = f.metadataCalls;
   f.h.replaceRegistration(f.h.sources.find((source) => source.publicName === item.publicName));
   await search(f, a.sessionId, 4);
+  assert.equal(f.metadataCalls - beforeReplacement, 3,
+    'replacing a single registration refreshes one server only (initialize, initialized, tools/list)');
   const changed = ok(await f.rpc('inspect', { sessionId: a.sessionId, sourceId: item.sourceId }));
   assert.notEqual(changed.source.definitionFingerprint, inspected.source.definitionFingerprint);
   assert.equal(f.h.ctx.tools.get(item.publicName, agent), undefined);

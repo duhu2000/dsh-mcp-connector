@@ -67,6 +67,15 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+test('catalog reference templates reject serverName values over the Host limit without truncation', () => {
+  const make = serverName => createCatalogReferenceTemplate([{ ...TRUSTED_CATALOG[0], serverName }], {
+    connectorId: 'public-demo', serverKey: 'main', generatedAt: 0,
+  });
+  const limit = 's'.repeat(32);
+  assert.equal(make(limit).catalogConnections[0].serverName, limit);
+  assert.throws(() => make(limit + 'x'), /serverName.*32/);
+});
+
 test('纯函数生成受信任目录引用和全重填自定义模板', () => {
   const catalog = createCatalogReferenceTemplate(TRUSTED_CATALOG, {
     connectorId: 'public-demo',

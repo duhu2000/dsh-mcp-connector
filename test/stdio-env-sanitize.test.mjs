@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync, mkdtempSync, existsSync } from 'node:fs';
+import { readFileSync, mkdtempSync, existsSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,13 +16,18 @@ const waitFor = async (file, timeoutMs = 10_000) => {
   return false;
 };
 
-test('stdio 守卫剥离加载器类环境变量后再启动第三方 server', { timeout: 20_000 }, async () => {
-  // 守卫只在收到首个 JSON-RPC 行时才启动真实 server；stdout 是协议通道，
-  // 因此让"第三方 server"把环境变量写到临时文件，再回一条 initialize 结果。
+test('stdio 守卫剥离加载器类环境变量后再启动第三方 server', { timeout: 20_000 }, async (t) => {
+  // stdout 是协议通道。临时文件只记录断言涉及的变量，避免保存宿主环境中的凭据。
   const dir = mkdtempSync(join(tmpdir(), 'mc-env-'));
   const dump = join(dir, 'env.json');
+  t.after(() => {
+    rmSync(dump, { force: true });
+    rmdirSync(dir);
+  });
   const script = [
-    `require('node:fs').writeFileSync(${JSON.stringify(dump)}, JSON.stringify(process.env));`,
+    "const keys = ['FORWARDED_MARKER', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'PYTHONPATH', 'PERL5LIB'];",
+    'const seen = Object.fromEntries(keys.map(key => [key, process.env[key]]));',
+    `require('node:fs').writeFileSync(${JSON.stringify(dump)}, JSON.stringify(seen));`,
     "let buf = '';",
     "process.stdin.on('data', (chunk) => {",
     "  buf += chunk;",

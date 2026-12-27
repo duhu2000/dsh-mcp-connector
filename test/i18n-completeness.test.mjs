@@ -35,6 +35,7 @@ function collectMsgids(source) {
 
 const SOURCES = [
   'lib/index.js',
+  'lib/slash-mcp.js',
   'lib/tools.js',
   'lib/diagnostics.js',
   'lib/mcp-validation.js',

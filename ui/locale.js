@@ -57,7 +57,7 @@ export const EN = Object.freeze({
   "生成时间无效": "Invalid generation time",
   "{field} 必须是公开目录标识": "{field} must be a public catalog identifier",
   "名称必须是 1–80 字符的公开名称，不得包含路径或控制字符": "The name must be a public name of 1–80 characters with no paths or control characters",
-  "serverName 必须是已规范化的小写 ASCII 名称": "serverName must be a normalized lowercase ASCII name",
+  "serverName 必须是 1 至 32 个字符的规范小写 ASCII 名称": "serverName must be a normalized lowercase ASCII name of 1 to 32 characters",
   "公开目录引用无效": "Invalid public catalog reference",
   "必须提供受信任的公开目录引用白名单": "A trusted public catalog reference allowlist is required",
   "所选 Connector 不在已审计的公开目录白名单中": "The selected Connector is not in the audited public catalog allowlist",

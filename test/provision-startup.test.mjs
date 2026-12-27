@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { buildEntryConfig, provision } from '../lib/mcp-provision.js';
+import { bindClientLifetime, buildEntryConfig, provision } from '../lib/mcp-provision.js';
 
 const guard = fileURLToPath(new URL('../lib/stdio-startup-guard.js', import.meta.url));
 const record = { key: 'json-fixture', serverName: 'fixture', transport: 'stdio', command: 'fixture-node', args: ['server.js', '--flag'], cwd: '/fixture-workspace', env: { TEST_TOKEN: 'synthetic-token' }, enabled: true };
@@ -42,6 +42,50 @@ test('provision forwards the startup guard to the actual loader entry and keeps 
   assert.equal(created.id, 'mcp-json-fixture');
   assert.equal(created.disabled, false);
   assert.equal(created.config.args[0], guard);
+});
+
+test('adopting a restricted stdio client binds its lifetime before starting the sanitized final configuration', async () => {
+  const id = 'mcp-json-fixture';
+  const entry = { options: { name: '@deepseek-ai/dsh-mcp-client', inject: ['loader'],
+    config: { transport: 'stdio', env: { OLD: 'obsolete' } } } };
+  const updates = [];
+  let dispose, removed;
+  const ctx = {
+    provide() {},
+    effect(fn) { dispose = fn(); },
+    loader: {
+      resolve: key => key === id ? entry : undefined,
+      async update(key, patch) {
+        assert.equal(key, id);
+        updates.push(patch);
+        Object.assign(entry.options, patch);
+      },
+      async remove(key) { removed = key; },
+    },
+  };
+  const lifetime = bindClientLifetime(ctx, console);
+  const options = { lifetime, startupRequestTimeoutMs: 800 };
+  const restricted = {
+    ...record, connectorId: 'market-stdio', serverName: 'a'.repeat(32),
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['synthetic-session'] },
+    localOverrides: { argsAppend: ['--extra'], env: { Node_Options: 'discard', MODE: 'read' } },
+  };
+  const mount = row => provision(ctx, { entryPrefix: 'mcp' }, row, new Map(), options);
+  await assert.rejects(mount({ ...restricted, serverName: restricted.serverName + 'x' }), /serverName.*32/);
+  assert.equal(updates.length, 0);
+  assert.equal(lifetime.ids.size, 0);
+  assert.equal(await mount(restricted), id);
+  assert.deepEqual(updates[0], { disabled: true, inject: { loader: null, [lifetime.name]: null } });
+  assert.equal(updates[1].disabled, false);
+  const { config } = updates[1];
+  assert.equal(config.serverName, restricted.serverName);
+  assert.deepEqual(config.args, [guard, '--timeout-ms', '800', '--', record.command, ...record.args, '--extra']);
+  assert.deepEqual(config.env, { TEST_TOKEN: record.env.TEST_TOKEN, MODE: 'read', DSH_STDIO_EXPLICIT_ENV: 'TEST_TOKEN,MODE' });
+  assert.ok(!JSON.stringify(config).includes('synthetic-session'));
+  await dispose();
+  assert.equal(removed, id);
+  await assert.rejects(mount(restricted), /unloaded/);
+  assert.equal(updates.length, 2);
 });
 
 test('guarded OAuth stdio tokens remain runtime-only and request budgets fail closed', () => {

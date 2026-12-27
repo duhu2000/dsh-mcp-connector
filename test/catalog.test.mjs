@@ -11,6 +11,8 @@ import {
   readLimitedJson,
 } from '../lib/catalog.js';
 import { normalizeConnectorDescriptor } from '../lib/schema.js';
+import { createTranslator } from '../lib/i18n/index.js';
+import { EN_DICTIONARY } from '../lib/i18n/locales/en.js';
 
 function desc(id, { published = true, featured = false, category = '其他' } = {}) {
   return normalizeConnectorDescriptor({
@@ -159,6 +161,33 @@ test('远程目录中 HTTP Server 的 oauthResource 经审计后保留（Exa 同
   } finally {
     server.close();
   }
+});
+
+test('远程 stdio 目录在校验前剥离启动确认字段，并按当前语言报告 Host 名称上限', async (ctx) => {
+  const entry = {
+    serverKey: 'main', transport: 'stdio', command: 'node', serverName: 'x'.repeat(32),
+    stdioLaunchConfirmed: true, stdioLaunchFingerprint: 'remote',
+  };
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify([{
+      id: 'remote-stdio', name: 'Remote', auth: { mode: 'none' }, servers: [entry],
+      // 即使类型不合法，来自目录的确认字段也应在解析前被丢弃。
+      stdioConfirmedServers: 'main', stdioConfirmedFingerprints: { main: 'remote' },
+    }]));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  ctx.after(() => server.close());
+  const url = `http://127.0.0.1:${server.address().port}/catalog.json`;
+  const t = createTranslator('en', { en: EN_DICTIONARY });
+  const { connectors: [card] } = await fetchRemoteCatalog(url, { t });
+  assert.equal(card.servers[0].serverName, entry.serverName);
+  assert.equal(card.stdioConfirmedServers, undefined);
+  assert.equal(card.stdioConfirmedFingerprints, undefined);
+  assert.equal(card.servers[0].stdioLaunchConfirmed, undefined);
+  assert.equal(card.servers[0].stdioLaunchFingerprint, undefined);
+  entry.serverName += 'x';
+  await assert.rejects(fetchRemoteCatalog(url, { t }), /serverName must use 1 to 32 ASCII characters/);
 });
 
 test('fetchRemoteCatalogWithFallback 主源失败后改用备用源且不混用 ETag', async () => {

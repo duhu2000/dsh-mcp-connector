@@ -9,6 +9,7 @@
  * 本机禁止 child_process.spawn（EPERM），故复用 stdio-confirmation-gate.test.mjs 的假 Host ctx。
  */
 import { test } from 'node:test';
+import { mockCardFetch } from './mock-public-egress.mjs';
 import assert from 'node:assert/strict';
 import { apply, stdioLaunchFingerprint } from '../lib/index.js';
 
@@ -143,21 +144,6 @@ function baseConfig(overrides = {}) {
 }
 
 const execute = (host, name, input = {}) => host.tools.defs.get('mcp_connector_' + name).execute(input, { signal: undefined });
-
-/** 让 installFromUrl 拿到指定卡片：只接管 globalThis.fetch 的卡片下载。 */
-function mockCardFetch(t, cards) {
-  t.mock.method(globalThis, 'fetch', async (input) => {
-    const url = String(input?.url ?? input);
-    const card = cards[url];
-    if (!card) throw new Error('unexpected fetch: ' + url);
-    const response = new Response(JSON.stringify(card), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-    Object.defineProperty(response, 'url', { value: url, configurable: true });
-    return response;
-  });
-}
 
 function stdioServer(serverKey, { command = 'node', args = ['server.js'], env, cwd, serverName } = {}) {
   return {

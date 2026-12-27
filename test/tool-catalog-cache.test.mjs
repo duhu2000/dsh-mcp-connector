@@ -75,6 +75,18 @@ test('缓存有工具数和总大小上限，并用连接签名隔离旧端点',
   assert.doesNotMatch(JSON.stringify(record), /tenant=one/);
 });
 
+for (const transport of ['streamable-http', 'stdio']) {
+  test('OAuth catalog cache binds metadata to the grant without storing its key: ' + transport, () => {
+    const base = connection({ transport, ...(transport === 'stdio' && { command: 'node', args: ['local.js'] }) });
+    const bound = grantKey => ({ ...base, auth: { mode: 'oauth', grantKey } });
+    const catalog = createToolCatalogRecord(bound('grant:first'), [{ name: 'lookup' }]);
+    assert.equal(catalog.connectionSignature, connectionToolCacheSignature(bound('grant:first')));
+    assert.notEqual(catalog.connectionSignature, connectionToolCacheSignature(bound('grant:second')));
+    assert.notEqual(catalog.connectionSignature, connectionToolCacheSignature(base), 'an endpoint-only cache has no proven grant');
+    assert.doesNotMatch(JSON.stringify(catalog), /grant:first/);
+  });
+}
+
 test('工具搜索支持中英紧邻归一化、稳定排序且不跨字段拼接命中', () => {
   const entries = [createToolCatalogRecord(connection(), [
     { name: 'mcp_connector_search', title: 'MCP连接器搜索', description: '搜索连接能力' },

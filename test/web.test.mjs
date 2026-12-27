@@ -114,6 +114,38 @@ test('fence：跨站 / 外部域名拒绝', () => {
   assert.equal(isTrustedWebRequest({ headers: {} }), false);
 });
 
+test('stdio confirmation receives only the Host-verified owner and the selected connection scope', async () => {
+  for (const owner of [false, true]) {
+    const wctx = makeWctx();
+    const peer = { principal: { kind: 'owner' } };
+    if (owner) wctx.get = () => ({ browserPeer: peer, admit: () => ({ peer }) });
+    const calls = [];
+    mountWebRoutes(wctx, {
+      confirmStdioLaunch(...args) { calls.push(args); return { ok: true }; },
+      healthCheck(...args) { calls.push(args); return { ok: true }; },
+    });
+    const route = wctx.routes.get('/mcp-connector/api');
+    const localOverrides = { argsAppend: ['--local'] };
+    for (const [method, params] of [
+      ['confirmStdioLaunch', { connectorId: 'shared', serverKey: 'one', acknowledgedFingerprint: 'current', localOverrides, owner: !owner }],
+      ['healthCheck', { connectorId: 'shared', workspaceId: 'workspace', connectionKey: 'first' }],
+    ]) {
+      const res = new FakeRes();
+      await route.handler(fakeReq({
+        method: 'POST',
+        url: '/mcp-connector/api',
+        headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+        body: JSON.stringify({ method, params }),
+      }), res);
+      assert.equal(res.status, 200);
+    }
+    assert.deepEqual(calls, [
+      ['shared', 'one', { acknowledgedFingerprint: 'current', localOverrides, owner }],
+      ['shared', 'workspace', 'first'],
+    ]);
+  }
+});
+
 test('api 路由：method 白名单调度 + 非 POST/未知方法', async () => {
   const wctx = makeWctx();
   mountWebRoutes(wctx, api, { logger: { warn() {} } });

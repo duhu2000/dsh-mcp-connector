@@ -113,7 +113,9 @@ stdio 市场卡片也可能显示一个或多个凭据字段，例如 API Token�
 
 OAuth 一键连接要求服务商支持标准 OAuth 2.1/PKCE 和公开元数据发现。动态客户端注册既支持无需客户端密钥的 `none`，也支持服务商签发密钥的 `client_secret_post` 与 `client_secret_basic`。客户端密钥仅与 OAuth Grant 一同保存在 DSH 本机，用于换取、刷新和撤销 Token；插件不会要求用户把 OAuth Token 或客户端密钥复制到聊天中。如服务商在动态客户端注册阶段返回 HTTP 403，页面会明确提示“客户端注册被拒绝、尚未进入浏览器授权”；这通常需要服务商审核或登记客户端，重试用户授权无法绕过。
 
-当市场描述声明 `grantSharing: "issuer"` 时，同一账号下相同 issuer、scope 和客户端鉴权方式的卡片共享一组 Grant。首次授权仍只启用用户点击的卡片；之后连接同组卡片会直接复用现有授权，不再重复打开 OAuth 页面。升级时会验证并自动归并旧版本留下的同 issuer 多份 Grant；Desktop 与 `dsh web` 并发时，插件使用跨进程锁串行轮换，并从每 Grant 独立原子日志读取最新 Token，避免 DSH 整文件 storage 的旧进程快照覆盖新凭据。网络、OAuth 元数据发现或服务端 5xx 等暂时故障只进入“自动重试中”；确认 journal 中也没有更新 Token，且明确收到 Refresh Token/客户端失效错误时，才进入“需重新授权”。
+当市场描述声明 `grantSharing: "issuer"` 时，同一账号下 issuer、scope 和客户端鉴权方式相同的卡片可复用覆盖目标资源的 OAuth 授权。首次授权只启用所选卡片。同组请求并发时，每个请求单独核对操作权限、连接目标和项目范围。若一张卡片包含“指定会话可用”的连接，请从面板管理该卡片的授权。重新授权其他卡片或启动时归并历史授权，都不会自动更改停用或限定会话的连接。
+
+Desktop 与 `dsh web` 并发时，插件使用跨进程锁串行轮换，并从每个 Grant 的独立原子日志读取最新 Token，避免 DSH 整文件 storage 的旧进程快照覆盖新凭据。网络、OAuth 元数据发现或服务端 5xx 等暂时故障只进入“自动重试中”。确认 journal 中也没有更新 Token，且明确收到 Refresh Token 或客户端失效错误时，才进入“需重新授权”。
 
 ## 5. 查看详情、Prompt 与工具
 
@@ -169,9 +171,13 @@ OAuth 一键连接要求服务商支持标准 OAuth 2.1/PKCE 和公开元数据�
 
 点击“＋ 添加连接”后有三种方式。
 
+**工具前缀与显示名可以不同。** DSH 要求 `serverName` 由 1 至 32 个英文字母、数字、下划线或连字符组成。手动配置与 JSON 导入会先归一化名称，再检查长度。若名称过长，可以保留原显示名，另填较短且唯一的 `serverName`，例如 `sales-reports`。连接器不会截断标识。旧配置中不兼容的连接会保留在原存储中，启动时跳过加载。请备份后核对原连接的范围、治理规则和会话名单，再使用合规的标识重新配置。
+
+**Tool prefix and display name.** DSH accepts a `serverName` of 1 to 32 ASCII letters, digits, underscores or hyphens. Manual setup and JSON import check the length after normalization. You can keep a long display name and specify a short, unique `serverName` such as `sales-reports`. The connector never truncates it. Older incompatible records stay in storage and are skipped at startup. Back up the original configuration and review its workspace scope, governance rules and session list before configuring a new identity.
+
 ### 6.1 导入 `mcpServers` JSON
 
-支持 Streamable HTTP、历史 `sse` 配置和 stdio。历史 `sse` 会自动归一为 Streamable HTTP。
+支持 Streamable HTTP、历史 `sse` 配置和 stdio。历史 `sse` 连接通过随包适配器接入，也遵循相同的 `serverName` 限制。
 
 ```json
 {
@@ -195,12 +201,14 @@ OAuth 一键连接要求服务商支持标准 OAuth 2.1/PKCE 和公开元数据�
 }
 ```
 
-导入前请把示例占位符替换为自己的值。凭据只应在本机导入，不要把含真实 Token、API Key、密码或 Cookie 的 JSON 提交到 Git、Issue 或聊天。导入私有 IP 的明文 HTTP 端点时，必须在对应 Server 条目中显式增加 `"allowInsecurePrivateNetwork": true`；该标记会跟随脱敏导出保留。
+导入前请把示例占位符替换为自己的值。凭据只应在本机导入，不要把含真实 Token、API Key、密码或 Cookie 的 JSON 提交到 Git、Issue 或聊天。导入私有 IP 或 CGNAT 共享地址的明文 HTTP 端点时，请先核实网络路径，再在对应 Server 条目中显式增加 `"allowInsecurePrivateNetwork": true`。脱敏导出会保留该标记。
 
 ### 6.2 手动配置
 
-- **HTTP/SSE**：填写名称、HTTPS MCP URL、可选 Header 和传输方式。旧版服务请选择 `SSE (HTTP + SSE)`，不要将其当作 Streamable HTTP。回环 HTTP 可直接使用；局域网私有 IP 明文 HTTP 需勾选风险确认。
+- **HTTP/SSE**：填写名称、HTTPS MCP URL、可选 Header 和传输方式。旧版服务请选择 `SSE (HTTP + SSE)`，不要将其当作 Streamable HTTP。回环 HTTP 可直接使用。私有 IP 或 CGNAT 共享地址使用明文 HTTP 需勾选风险确认。
 - **stdio**：填写本机命令、参数、环境变量和可选工作目录。
+
+**使用 Tailscale 时**，请先确认目标设备和实际路由。运营商也可能使用 `100.64.0.0/10`，仅凭 IP 无法判断流量是否经过 Tailscale。确认可信后，直接填写设备 IP、端口和 MCP 路径。若通过「编辑配置」修改已有连接，请在该条连接的 `url` 同级添加 `"allowInsecurePrivateNetwork": true`。使用 MagicDNS 域名时仍需 HTTPS。
 
 stdio 进程由 `@deepseek-ai/dsh-mcp-client` 管理，插件透传 `command`、`args`、`env`、`cwd`，并等待 Host 完成首次 MCP 初始化和工具同步。stdio 会以当前用户权限启动本机进程，只运行你信任的软件包和命令。手动 HTTP 配置也会在保存前执行 `initialize` 校验；验证失败时表单内容仍保留，且不会生成无效连接记录。
 
@@ -223,7 +231,7 @@ stdio 进程由 `@deepseek-ai/dsh-mcp-client` 管理，插件透传 `command`、
 - **检测企查查旧授权**可扫描并复制旧工商、法律插件的本机授权。已经迁移后遇到红色**连接异常**，直接点击市场卡片，或在“已安装”的对应连接点**查看处理步骤**。
 - 断开连接并删除该连接的本机配置。
 
-OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端点时仍会删除 DSH 本机授权记录。连接状态发生变化后，可点击“刷新连接器目录”重新检查。
+断开 OAuth 连接时，其他连接仍在使用的授权会保留。若有连接记录损坏，插件会保留无法确认引用情况的授权，迁移旧授权时也会跳过涉及损坏记录的整组连接。请先备份并修复存储，再重启检查。确认最后一个引用已移除后，插件会尽力撤销授权并删除本机副本。旧插件仍管理的授权由旧插件负责撤销。
 
 “重命名”只修改用户看到的连接显示名，不会改变 connection key、`serverName`、`mcp__<serverName>__*` 工具前缀、连接范围、凭据或启停状态，也不会重新挂载 MCP Server。市场连接器的名称继续由公共目录维护。
 
@@ -259,7 +267,9 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 
 “始终注入”是旧连接的兼容默认值。当某条连接工具较多、但只在少数会话使用时，可在“已安装”将它改为“按会话启用（实验）”。连接和 OAuth/API Key 生命周期保持不变，Host 只是在每个 Agent 中默认隐藏该连接的业务工具。
 
-在对话中，`mcp_connector_session_tools` 先使用 `search` 定位精确 `publicName`，再使用 `preview-activate` 获取 revision；只有用户明确指定后才可 `activate`。默认 TTL 为 30 分钟，可设为 1–30 分钟；激活从下一次模型推理边界生效。会话结束、过期、插件重启或 DSH 重启后均回到休眠状态。
+在对话中，`mcp_connector_session_tools` 先用 `status` 读取当前工作区的会话连接目录（`connectionKey`），再用 `search`（可只给 `connectionKey`）定位精确 `publicName`，然后使用 `preview-activate` 获取 revision；只有用户明确指定后才可 `activate`。默认 TTL 为 30 分钟，可设为 1–30 分钟；激活从下一次模型推理边界生效。会话结束、过期、插件重启或 DSH 重启后均回到休眠状态。
+
+只给 `connectionKey` 浏览时，可用 `limit` 和从 0 开始的 `offset` 分页；结果提供 `total` 和 `nextOffset`，后者为 `null` 时没有下一页。缓存可能变化，翻页不是快照。关键词搜索不使用此分页方式。系统提示只含固定发现引导，不含动态连接目录；`status` 按请求返回当前工作区目录，`search` 的结果、统计和会话摘要也受同一工作区范围限制。不可见和不存在的连接 key 返回相同错误。
 
 会话激活不能覆盖 project/global 范围、Connection/Server/Tool `deny`、连接停用或 Host 审批。插件不会保存会话正文、触发词或工具参数，当前版本也不根据关键词自动激活。完整流程与排障见[按会话启用说明](SESSION-TOOL-INJECTION.md)。
 
@@ -272,6 +282,8 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 
 只有精确的会话 ID 能匹配。改名不影响授权，同一工作区、同名会话、分叉、侧边会话和子代理均不自动获得权限。工作区、治理、停用和 Host 审批继续生效。若找不到某条会话，请在已登录的 Host 所有者界面重新打开选择器。无法核实会话清单时可以移除旧项，不能据此新增权限。
 
+保存配置、导入 JSON 或恢复快照后，若提示部分会话的工具可见性尚未同步，已撤权的会话可能暂时仍能看到工具，但调用会被拒绝。在 **已安装** 找到提示所指的连接，点击 **重试同步**。重试只刷新可见性，无需再次保存、导入或恢复。
+
 从脱敏配置导入后要重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的权限。[了解备份和恢复](CONFIG-BACKUP.md)
 
 #### Keep a connection available in selected sessions
@@ -282,6 +294,8 @@ OAuth 断开时，插件会尽力调用服务商的撤销端点；无撤销端�
 4. Open **Manage sessions** and use **Selected only** to review grants. Uncheck a session and save to revoke access. **An empty list blocks all sessions.** Switching to another mode clears the list and allows default access or temporary activation according to that mode.
 
 The Host matches exact session IDs. Renaming a session preserves access. Other sessions in the same workspace, forks, side sessions and subagents require their own selection. Workspace restrictions, governance, disabled connections and Host approval still apply. Use an authenticated Host owner account to manage access. If the session list is unavailable, remove existing entries or reopen the picker after the Host recovers.
+
+After saving, importing JSON or restoring a snapshot, you may see a warning that tool visibility is out of sync. A session that lost access may still see the tool. Calls from that session are blocked. Under **Installed**, choose **Retry sync** on the affected connection. This refreshes visibility without repeating the save, import or restore.
 
 Select sessions again after importing a redacted configuration. A local snapshot restores the original list and can grant access again. [Backup and restore](CONFIG-BACKUP.md)
 
@@ -323,7 +337,7 @@ Select sessions again after importing a redacted configuration. A local snapshot
 | 能力 | 当前支持 | 说明 |
 |---|---|---|
 | DSH 宿主 | Desktop / `web` profile | Node.js 20+；连接保存于当前 profile |
-| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。在 0.3 系列中，支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。 |
+| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列的版本预检范围为 `>=0.4.0-alpha.1 <0.5.0-0`。已实测 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3` 和 `0.4.0-rc.1`。范围内的其他版本仍需验证。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio | 厂商 `type: "sse"` 配置直接导入，由插件自动适配宿主 |
 | 鉴权 | 无鉴权、Bearer、API Key、OAuth 2.0 PKCE | OAuth 支持动态客户端注册和 Grant 共享 |
 | 配置交换 | JSON 导入、脱敏导出、本机快照 | 占位符需重填；恢复原子执行；OAuth 撤销后需重新授权 |
@@ -355,7 +369,7 @@ Select sessions again after importing a redacted configuration. A local snapshot
 - 凭据仅保存在 DSH storage domain，不进入市场目录、Git 仓库或对话历史。
 - stdio 目录只能声明凭据字段与 env 映射，不能给出真实值；Registry 探针不会执行目录中的本地命令。
 - OAuth 动态注册返回的 `client_secret` 不出现在目录、连接状态或日志中；断开连接时与 Refresh Token 一起尽力撤销并删除本机记录。
-- 外部地址默认必须使用 HTTPS，本机回环地址允许 HTTP。用户自建连接只有在显式确认风险后，才允许 RFC1918 IPv4（`10/8`、`172.16/12`、`192.168/16`）或 RFC4193 IPv6 ULA 字面量使用明文 HTTP。域名、公网 HTTP、链路本地与云元数据地址仍拒绝；开启后凭据和工具数据可能被同网段监听或篡改。
+- 外部地址默认必须使用 HTTPS，本机回环地址允许 HTTP。自建连接只有在显式确认风险后，才允许 RFC1918 IPv4（`10/8`、`172.16/12`、`192.168/16`）、IPv6 ULA 或 CGNAT（`100.64.0.0/10`）的 IP 字面量使用明文 HTTP。域名、公网 IP、链路本地、云元数据和 [Tailscale 保留服务地址](https://tailscale.com/docs/reference/reserved-ip-addresses)不适用此选项。明文传输的凭据和工具数据可能被监听或篡改。
 - Registry 健康探针不持有用户凭据，也绝不会执行目录里的 stdio 命令。
 - 连接器能看到的数据和能执行的操作取决于你授予的账户权限；优先使用最小权限 Token/API Key。
 - 生成、付费、写入、发布、删除、停止任务等有副作用的工具，应在执行前再次确认参数和影响。

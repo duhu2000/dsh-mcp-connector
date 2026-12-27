@@ -11,9 +11,10 @@
  *
  * 本机禁止 child_process.spawn（EPERM），所以全程使用假 Host ctx：
  * loader.create/update 只记录条目配置（等价于「一旦被 Host 加载就会启动」的证据），
- * 不真正拉起进程；installFromUrl 的 fetch 用 t.mock.method 接管。
+ * 不真正拉起进程；installFromUrl 的请求由 mockCardFetch 接管。
  */
 import { test } from 'node:test';
+import { mockCardFetch } from './mock-public-egress.mjs';
 import assert from 'node:assert/strict';
 import { apply, stdioLaunchFingerprint, describeLaunchEnv } from '../lib/index.js';
 
@@ -169,22 +170,6 @@ function stdioServer(serverKey, { command = 'node', args = ['server.js'], env, c
 
 function stdioCard(id, servers, extra = {}) {
   return { id, name: 'Card ' + id, auth: { mode: 'none' }, servers, ...extra };
-}
-
-/** 让 installFromUrl 拿到指定卡片：只接管 globalThis.fetch 的卡片下载。 */
-function mockCardFetch(t, cards) {
-  t.mock.method(globalThis, 'fetch', async (input) => {
-    const url = String(input?.url ?? input);
-    const card = cards[url];
-    if (!card) throw new Error('unexpected fetch: ' + url);
-    const response = new Response(JSON.stringify(card), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-    // installFromUrl 会用 response.url 再跑一次公网校验；构造的 Response 没有 url。
-    Object.defineProperty(response, 'url', { value: url, configurable: true });
-    return response;
-  });
 }
 
 async function withHost(fn, { shared } = {}) {

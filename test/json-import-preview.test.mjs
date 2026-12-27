@@ -12,7 +12,35 @@ const fixtures = {
   connections: (sample) => JSON.stringify({ connections: [{ name: 'demo', ...sample }, { name: 'valid', ...http }] }),
 };
 
+test('serverName errors identify the source field and leave other preview items selectable', () => {
+  const long = 's'.repeat(33);
+  const cases = [
+    [{ mcpServers: { [long]: http, valid: http } }, 'mcpServers.' + long],
+    [{ connections: [{ ...stdio, name: long }, { ...http, name: 'valid' }] }, 'connections[0].name'],
+    [{ mcpServers: { demo: { ...stdio, serverName: long }, valid: http } }, 'mcpServers.demo.serverName'],
+    [{ connections: [{ ...http, name: 'demo', serverName: long }, { ...http, name: 'valid' }] }, 'connections[0].serverName'],
+  ];
+  for (const [input, path] of cases) {
+    const [bad, good] = previewJsonEntries(JSON.stringify(input), options);
+    assert.equal(bad.record, undefined);
+    assert.equal(bad.issues[0].path, path);
+    assert.match(bad.issues[0].message, /serverName.*32/);
+    assert.doesNotMatch(bad.issues[0].message, new RegExp(long));
+    assert.equal(good.record.key, 'json-valid');
+  }
+});
+
 for (const [format, input] of Object.entries(fixtures)) {
+  test(`${format}: CGNAT HTTP requires explicit consent on the imported entry`, () => {
+    const url = 'http://100.96.1.2/mcp';
+    const [unconfirmed, valid] = previewJsonEntries(input({ url }), options);
+    assert.match(unconfirmed.issues[0].message, /allowInsecurePrivateNetwork=true/);
+    assert.ok(valid.record);
+    const [approved, other] = previewJsonEntries(input({ url, allowInsecurePrivateNetwork: true }), options);
+    assert.equal(approved.record.allowInsecurePrivateNetwork, true);
+    assert.equal(other.record.allowInsecurePrivateNetwork, undefined);
+  });
+
   test(`${format}: injection mode errors are localized to the entry, never echo the value`, () => {
     const [invalid, valid] = previewJsonEntries(input({ ...http, injectionMode: 'unrecognized-value' }), options);
     assert.equal(invalid.record, undefined);

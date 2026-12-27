@@ -37,8 +37,8 @@ function publicName(value) {
 
 function canonicalServerName(value) {
   const text = String(value ?? '');
-  if (!/^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?$/.test(text)) {
-    throw new TypeError(t("serverName 必须是已规范化的小写 ASCII 名称"));
+  if (!/^[a-z0-9](?:[a-z0-9_-]{0,30}[a-z0-9])?$/.test(text)) {
+    throw new TypeError(t("serverName 必须是 1 至 32 个字符的规范小写 ASCII 名称"));
   }
   return text;
 }
