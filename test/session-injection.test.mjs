@@ -889,3 +889,420 @@ test('status 的工作区范围同时约束激活、隐藏数量和连接目录�
   assert.equal(status.revision, 1, '切换工作区不得撤销或修改激活');
   controller.dispose();
 });
+
+test('A2：写入前校验/冲突错误不带 mutationCommitted 标记', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const failure = (fn) => {
+    try { fn(); } catch (error) { return error; }
+    assert.fail('应抛出错误');
+  };
+  const errors = [
+    failure(() => controller.activate(agent, {
+      connectionKey: 'acme', publicNames: [read], expectedRevision: 5, confirmed: true,
+    })),
+    failure(() => controller.activate(agent, {
+      connectionKey: 'acme', publicNames: [read], expectedRevision: 0,
+    })),
+    failure(() => controller.activate(agent, {
+      connectionKey: 'acme', publicNames: ['mcp__acme__missing'], expectedRevision: 0, confirmed: true,
+    })),
+    failure(() => controller.deactivate(agent, { expectedRevision: 5 })),
+  ];
+  assert.match(errors[0].message, /revision=0/);
+  assert.match(errors[1].message, /明确确认/);
+  assert.match(errors[2].message, /尚未观察到/);
+  assert.match(errors[3].message, /revision=0/);
+  for (const error of errors) {
+    assert.equal(Object.hasOwn(error, 'mutationCommitted'), false);
+    assert.equal(Object.hasOwn(error, 'revision'), false);
+  }
+  assert.equal(controller.status(agent).revision, 0);
+  assert.equal(controller.status(agent).activeCount, 0);
+});
+
+test('A2：activate/deactivate 写入后 refresh 抛错附带 mutationCommitted 与 revision', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const list = host.agentCtx.agents.list;
+  const failure = (fn) => {
+    try { fn(); } catch (error) { return error; }
+    assert.fail('应抛出错误');
+  };
+
+  // activationPlan 的 assertAvailable() 会先读一次 agents.list，写入后的
+  // refresh() 才注入失败，确保错误发生在 mutation 之后。
+  let listCalls = 0;
+  host.agentCtx.agents.list = () => {
+    listCalls += 1;
+    if (listCalls >= 2) throw new Error('refresh failed');
+    return list();
+  };
+  const activationError = failure(() => controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [read], expectedRevision: 0, confirmed: true,
+  }));
+  assert.equal(activationError.message, 'refresh failed');
+  assert.equal(activationError.mutationCommitted, true);
+  assert.equal(activationError.revision, 1);
+
+  host.agentCtx.agents.list = list;
+  let status = controller.status(agent);
+  assert.equal(status.revision, 1);
+  assert.equal(status.activeCount, 1);
+
+  host.agentCtx.agents.list = () => { throw new Error('refresh failed'); };
+  const deactivationError = failure(() => controller.deactivate(agent, { expectedRevision: 1 }));
+  assert.equal(deactivationError.message, 'refresh failed');
+  assert.equal(deactivationError.mutationCommitted, true);
+  assert.equal(deactivationError.revision, 2);
+
+  host.agentCtx.agents.list = list;
+  controller.refresh();
+  status = controller.status(agent);
+  assert.equal(status.revision, 2);
+  assert.equal(status.activeCount, 0);
+  assert.equal(status.maskSync, 'synced');
+});
+
+test('A2：activate/deactivate 写入后 status 抛错同样附带 mutationCommitted 与 revision', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const definitions = host.ctx.tools.definitions;
+  let reads = 0;
+  host.ctx.tools.definitions = () => {
+    reads += 1;
+    if (reads >= 2) throw new Error('registry unavailable');
+    return definitions();
+  };
+  const failure = (fn) => {
+    try { fn(); } catch (error) { return error; }
+    assert.fail('应抛出错误');
+  };
+
+  const activationError = failure(() => controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [read], expectedRevision: 0, confirmed: true,
+  }));
+  assert.match(activationError.message, /Host 工具名称读取失败/);
+  assert.equal(activationError.mutationCommitted, true);
+  assert.equal(activationError.revision, 1);
+
+  host.ctx.tools.definitions = definitions;
+  assert.equal(controller.status(agent).revision, 1);
+  assert.equal(controller.status(agent).activeCount, 1);
+
+  host.ctx.tools.definitions = () => { throw new Error('registry unavailable'); };
+  const deactivationError = failure(() => controller.deactivate(agent, { expectedRevision: 1 }));
+  assert.match(deactivationError.message, /Host 工具名称读取失败/);
+  assert.equal(deactivationError.mutationCommitted, true);
+  assert.equal(deactivationError.revision, 2);
+
+  host.ctx.tools.definitions = definitions;
+  controller.refresh();
+  const status = controller.status(agent);
+  assert.equal(status.revision, 2);
+  assert.equal(status.activeCount, 0);
+  assert.equal(status.maskSync, 'synced');
+});
+
+test('A3：maskSync 三态按目标 Agent 自身状态计算且不被其他 Agent 的失败污染', async (t) => {
+  const read = 'mcp__acme__read';
+  const write = 'mcp__acme__write';
+  const extra = 'mcp__acme__delete';
+  const host = sessionHost([read]);
+  const first = host.makeAgent('first');
+  const second = host.makeAgent('second');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+
+  // synced：已安装层与期望一致。
+  assert.equal(controller.status(first).maskSync, 'synced');
+  assert.equal(controller.status(second).maskSync, 'synced');
+
+  // pending：期望新增 denied 名，但合并窗口内尚未刷新限制层。
+  host.setNames([read, write]);
+  assert.equal(controller.status(first).maskSync, 'pending');
+  assert.equal(controller.status(second).maskSync, 'pending');
+  await sleep(120);
+  assert.equal(controller.status(first).maskSync, 'synced');
+  assert.equal(controller.status(second).maskSync, 'synced');
+
+  // failed：仅 second 的限制层安装失败，first 仍为 synced。
+  const restrictSecond = second.ctx.tools.restrict;
+  second.ctx.tools.restrict = () => { throw new Error('cannot install layer'); };
+  host.setNames([read, write, extra]);
+  controller.refresh();
+  assert.equal(controller.status(second).maskSync, 'failed');
+  assert.equal(controller.status(first).maskSync, 'synced');
+  assert.equal(controller.visibilityPending(record), true);
+
+  // 恢复后重刷：失败清理，双方回到 synced。
+  second.ctx.tools.restrict = restrictSecond;
+  controller.refresh();
+  assert.equal(controller.status(second).maskSync, 'synced');
+  assert.equal(controller.status(first).maskSync, 'synced');
+  assert.equal(controller.visibilityPending(record), false);
+});
+
+test('A3：注册突发的临时层待重刷期间 maskSync 为 pending，重刷后回到 synced', async (t) => {
+  const read = 'mcp__acme__read';
+  const write = 'mcp__acme__write';
+  const host = sessionHost([read]);
+  host.ctx.tools.names = () => ({ restrictable: new Set([read, write]) });
+  const agent = host.makeAgent('agent');
+  const record = {
+    key: 'acme', name: 'Acme', serverName: 'acme', enabled: true,
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: [] },
+  };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  assert.equal(controller.status(agent).maskSync, 'synced');
+
+  host.setNames([read, write]);
+  assert.equal(controller.status(agent).maskSync, 'pending');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.status(agent).maskSync, 'synced');
+});
+
+test('A3：期望为空且无限制层时 maskSync 为 synced', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'global', name: 'Global', serverName: 'global', enabled: true, injectionMode: 'always' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  assert.equal(host.denied(agent).size, 0);
+  const status = controller.status(agent);
+  assert.equal(status.hiddenCount, 0);
+  assert.equal(status.maskSync, 'synced');
+});
+
+test('P1#5：写入后抛字符串、普通对象或冻结 Error 时新建带 cause 与标记的 Error', (t) => {
+  const read = 'mcp__acme__read';
+  const controllers = [];
+  t.after(() => {
+    for (const controller of controllers) controller.dispose();
+  });
+  const activateAfterWrite = (thrown) => {
+    const host = sessionHost([read]);
+    const agent = host.makeAgent('agent');
+    const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+    const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+    controllers.push(controller);
+    controller.mountAgents(host.agentCtx);
+    const list = host.agentCtx.agents.list;
+    let listCalls = 0;
+    host.agentCtx.agents.list = () => {
+      listCalls += 1;
+      if (listCalls >= 2) throw thrown;
+      return list();
+    };
+    let caught;
+    try {
+      controller.activate(agent, {
+        connectionKey: 'acme', publicNames: [read], expectedRevision: 0, confirmed: true,
+      });
+    } catch (error) {
+      caught = error;
+    }
+    return caught;
+  };
+
+  const stringThrown = 'string failure';
+  const stringCaught = activateAfterWrite(stringThrown);
+  assert.ok(stringCaught instanceof Error);
+  assert.notEqual(stringCaught, stringThrown);
+  assert.equal(stringCaught.message, 'string failure');
+  assert.equal(stringCaught.cause, stringThrown);
+  assert.equal(stringCaught.mutationCommitted, true);
+  assert.equal(stringCaught.revision, 1);
+
+  const objectThrown = { toString: () => 'object failure' };
+  const objectCaught = activateAfterWrite(objectThrown);
+  assert.ok(objectCaught instanceof Error);
+  assert.notEqual(objectCaught, objectThrown);
+  assert.equal(objectCaught.message, 'object failure');
+  assert.equal(objectCaught.cause, objectThrown);
+  assert.equal(objectCaught.mutationCommitted, true);
+  assert.equal(objectCaught.revision, 1);
+
+  const frozenThrown = Object.freeze(new Error('frozen failure'));
+  const frozenCaught = activateAfterWrite(frozenThrown);
+  assert.ok(frozenCaught instanceof Error);
+  assert.notEqual(frozenCaught, frozenThrown);
+  assert.equal(frozenCaught.message, 'frozen failure');
+  assert.equal(frozenCaught.cause, frozenThrown);
+  assert.equal(frozenCaught.mutationCommitted, true);
+  assert.equal(frozenCaught.revision, 1);
+  assert.equal(Object.hasOwn(frozenThrown, 'mutationCommitted'), false);
+  assert.equal(Object.hasOwn(frozenThrown, 'revision'), false);
+});
+
+test('P1#5：复用同一 Error 实例时写后新建错误，写前原样抛出且原对象不被污染', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  const list = host.agentCtx.agents.list;
+  const shared = new Error('shared failure');
+
+  let listCalls = 0;
+  host.agentCtx.agents.list = () => {
+    listCalls += 1;
+    if (listCalls >= 2) throw shared;
+    return list();
+  };
+  let postWrite;
+  try {
+    controller.activate(agent, {
+      connectionKey: 'acme', publicNames: [read], expectedRevision: 0, confirmed: true,
+    });
+  } catch (error) {
+    postWrite = error;
+  }
+  assert.ok(postWrite instanceof Error, '写入后应抛出错误');
+  assert.notEqual(postWrite, shared);
+  assert.equal(postWrite.message, 'shared failure');
+  assert.equal(postWrite.cause, shared);
+  assert.equal(postWrite.mutationCommitted, true);
+  assert.equal(postWrite.revision, 1);
+  assert.equal(Object.hasOwn(shared, 'mutationCommitted'), false);
+  assert.equal(Object.hasOwn(shared, 'revision'), false);
+
+  // 写前失败复用同一 Error 实例：原样抛出，不携带任何已提交标记。
+  host.agentCtx.agents.list = () => {
+    throw shared;
+  };
+  let preWrite;
+  try {
+    controller.activate(agent, {
+      connectionKey: 'acme', publicNames: [read], expectedRevision: 1, confirmed: true,
+    });
+  } catch (error) {
+    preWrite = error;
+  }
+  assert.equal(preWrite, shared, '写前错误应原样抛出');
+  assert.equal(Object.hasOwn(preWrite, 'mutationCommitted'), false);
+  assert.equal(Object.hasOwn(preWrite, 'revision'), false);
+  host.agentCtx.agents.list = list;
+  assert.equal(controller.status(agent).revision, 1, '写前失败不应更改 revision');
+});
+
+test('P1#5：deactivate 未发生状态变更（changed=false）时原样抛错且不推进 revision', (t) => {
+  const read = 'mcp__acme__read';
+  const host = sessionHost([read]);
+  const agent = host.makeAgent('agent');
+  const record = { key: 'acme', name: 'Acme', serverName: 'acme', enabled: true, injectionMode: 'session' };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  controller.activate(agent, {
+    connectionKey: 'acme', publicNames: [read], expectedRevision: 0, confirmed: true,
+  });
+  const list = host.agentCtx.agents.list;
+  const failure = new Error('refresh after no-op');
+  host.agentCtx.agents.list = () => {
+    throw failure;
+  };
+  let caught;
+  try {
+    controller.deactivate(agent, { expectedRevision: 1, publicNames: ['mcp__acme__write'] });
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(caught, failure, '未发生状态变更时应原样抛出，不包装也不带标记');
+  assert.equal(Object.hasOwn(caught, 'mutationCommitted'), false);
+  assert.equal(Object.hasOwn(caught, 'revision'), false);
+  host.agentCtx.agents.list = list;
+  const status = controller.status(agent);
+  assert.equal(status.revision, 1, 'changed=false 不应推进 revision');
+  assert.equal(status.activeCount, 1, '既有激活应保持');
+});
+
+test('P1#6：maskSync 按全量安装集合比较，跨工作区未激活工具不导致永久 pending', (t) => {
+  const localRead = 'mcp__local__read';
+  const localWrite = 'mcp__local__write';
+  const remoteRead = 'mcp__remote__read';
+  const host = sessionHost([localRead, localWrite, remoteRead]);
+  const agent = host.makeAgent('agent', 'ws-a');
+  const records = [
+    { key: 'local', name: 'Local', serverName: 'local', enabled: true, injectionMode: 'session', workspace: 'ws-a' },
+    { key: 'remote', name: 'Remote', serverName: 'remote', enabled: true, injectionMode: 'session', workspace: 'ws-b' },
+  ];
+  const controller = createSessionToolInjectionController(host.ctx, {
+    getRecords: () => records,
+    workspaceIdForAgent: (value) => value.workspaceId,
+    isRecordVisible: (record, value) => !record.workspace || record.workspace === value.workspaceId,
+  });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+
+  // refresh 全量安装其他工作区记录的 denied 名；hiddenCount 仍只统计可见范围。
+  assert.deepEqual([...host.denied(agent)].sort(), [localRead, localWrite, remoteRead].sort());
+  let status = controller.status(agent);
+  assert.equal(status.hiddenCount, 2);
+  assert.equal(status.maskSync, 'synced', '跨工作区未激活工具不应使 maskSync 永久 pending');
+  assert.deepEqual(status.connections.map((item) => item.connectionKey), ['local']);
+
+  controller.refresh();
+  status = controller.status(agent);
+  assert.equal(status.maskSync, 'synced');
+  assert.equal(status.hiddenCount, 2);
+
+  // 激活本地工具只减少本地可见的 hiddenCount，全量安装集合仍对齐。
+  controller.activate(agent, {
+    connectionKey: 'local', publicNames: [localRead], expectedRevision: 0, confirmed: true,
+  });
+  status = controller.status(agent);
+  assert.equal(status.hiddenCount, 1);
+  assert.equal(status.maskSync, 'synced');
+  assert.deepEqual([...host.denied(agent)].sort(), [localWrite, remoteRead].sort());
+});
+
+test('P1#6：仅其他 Agent 存在临时层时当前 Agent 的 maskSync 不误报 pending', async (t) => {
+  const read = 'mcp__acme__read';
+  const write = 'mcp__acme__write';
+  const host = sessionHost([read]);
+  host.ctx.tools.names = () => ({ restrictable: new Set([read, write]) });
+  const allowed = host.makeAgent('allowed');
+  const disallowed = host.makeAgent('disallowed');
+  const record = {
+    key: 'acme', name: 'Acme', serverName: 'acme', enabled: true,
+    injectionMode: 'session-allowlist', sessionAllowlist: { sessionIds: ['allowed'] },
+  };
+  const controller = createSessionToolInjectionController(host.ctx, { getRecords: () => [record] });
+  t.after(() => controller.dispose());
+  controller.mountAgents(host.agentCtx);
+  assert.equal(controller.status(allowed).maskSync, 'synced');
+  assert.equal(controller.status(disallowed).maskSync, 'synced');
+
+  // 注册突发：仅 disallowed 自身安装临时 allow 层，allowed 不安装任何层。
+  host.setNames([read, write]);
+  assert.equal(controller.status(disallowed).maskSync, 'pending', '自身临时层待重刷');
+  assert.equal(controller.status(allowed).maskSync, 'synced', '不因其他 Agent 的临时层/burst 误报 pending');
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(controller.status(disallowed).maskSync, 'synced');
+  assert.equal(controller.status(allowed).maskSync, 'synced');
+});
