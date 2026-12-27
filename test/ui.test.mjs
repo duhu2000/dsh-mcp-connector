@@ -124,6 +124,8 @@ test('installed rows localize pending visibility and retry only the current conn
     assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false }), /retrySessionVisibility/);
     assert.match(rowHtml({ ...record, sessionVisibilityPending: false, sessionInjectionIssue: 'unsupported' }),
       /<option value="session"[^>]*disabled/);
+    assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false, sessionInjectionMissingCapabilities: [] }),
+      /<option value="session-allowlist"[^>]*disabled/);
     const control = {};
     await retrySessionVisibility(record.key, control);
     assert.equal(control.disabled, false, 'failed retries can be repeated');
@@ -136,12 +138,12 @@ test('installed rows localize pending visibility and retry only the current conn
   }
 });
 
-async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previous = 'session-allowlist') {
-  const helpers = ['esc', 'injectionModeName', 'showInjectionResult', 'editSessionAllowlist']
+async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previous = 'session-allowlist', sessionInjection, confirmations = []) {
+  const helpers = ['esc', 'injectionModeName', 'sessionExpiryText', 'showInjectionResult', 'editSessionAllowlist']
     .map(name => uiSource.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0]).join('\n');
   const change = uiSource.match(/^    async changeInjectionMode\([^]*?^    },/m)[0];
-  const panel = new Function('t', '$', 'call', 'showToast', 'closeModal', 'refresh', 'installedItems', helpers + `
-    const openModal = () => {}, confirmDialog = async () => true;
+  const panel = new Function('t', '$', 'call', 'showToast', 'closeModal', 'refresh', 'installedItems', 'sessionInjection', 'confirmations', helpers + `
+    const openModal = () => {}, confirmDialog = async ({ message }) => { confirmations.push(message); return true; };
     const requestSessionOptions = async () => ({ items: [{ id: 'first' }] });
     return { ${change} };`);
   const nodes = new Map();
@@ -159,7 +161,7 @@ async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previ
     saves.push(params);
     return result;
   }, (message, ok) => toasts.push({ message, ok }), () => { closed = true; }, () => refreshed++,
-    [{ key: 'reports', name: 'Reports', injectionMode: previous }]);
+    [{ key: 'reports', name: 'Reports', injectionMode: previous }], sessionInjection, confirmations);
   const select = { value: mode };
   await actions.changeInjectionMode('reports', mode, select);
   if (previous === 'session-allowlist') {
@@ -179,6 +181,26 @@ async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previ
   assert.equal(toasts.length, 1);
   return toasts[0];
 }
+
+test('both per-session confirmations explain the configured expiry in Chinese and English', async () => {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const en = createTranslator('en', { en: new Function('return ' + dictionary + '};')() });
+  for (const previous of ['always', 'session-allowlist']) {
+    for (const [t, fixed, idle] of [
+      [tZh, /最长 30 分钟/, /轮次结束后.*47 分钟.*到期前.*新轮次.*重新计时/],
+      [en, /up to 30 minutes/, /47-minute.*turn ends.*new turn.*before expiry.*restart/i],
+    ]) {
+      for (const policy of [{ maxTtlMinutes: 30 }, { expiryMode: 'turn-idle', idleMinutes: 47 }]) {
+        const messages = [];
+        await saveInjectionInPanel(t, { ok: true }, 'session', previous, policy, messages);
+        assert.equal(messages.length, 1);
+        assert.match(messages[0], policy.idleMinutes ? idle : fixed);
+        if (policy.idleMinutes) assert.doesNotMatch(messages[0], fixed);
+        if (t === en) assert.doesNotMatch(messages[0], /\p{Script=Han}/u);
+      }
+    }
+  }
+});
 
 test('session allowlist editor preserves write lock warnings when saving or leaving the allowlist', async () => {
   const message = '写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。';
@@ -552,7 +574,7 @@ test('已安装连接可选始终注入或按会话启用，并明确不会断�
   assert.match(uiSource, /\$\{t\('按会话启用（实验）'\)\}<\/option>/);
   assert.match(uiSource, /t\('按会话模式不会断开连接，只会默认隐藏业务工具 schema'\)/);
   assert.match(uiSource, /call\('setInjectionMode', \{ key, mode \}\)/);
-  assert.match(uiSource, /最长 30 分钟/);
+  assert.match(uiSource, /sessionInjection = r\.detail\?\.sessionInjection/);
 });
 
 test('参数摘要保留必填、嵌套与约束，转义所有远端文本并对复杂结构降级', () => {

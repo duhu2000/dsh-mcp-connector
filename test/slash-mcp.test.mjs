@@ -111,20 +111,36 @@ function createSlashHarness({
   };
 }
 
-test('/mcp add respects turn-idle expiry instead of forcing a fixed TTL', async (t) => {
-  const h = createSlashHarness({
-    records: [{ key: 'crm', name: 'CRM', serverName: 'crm', enabled: true, injectionMode: 'session' }],
-    toolNames: ['mcp__crm__read'], idleMinutes: 60,
-  });
-  t.after(() => h.dispose());
-  h.agent.session = { id: h.agent.id, seq: 0, firstLiveSeq: 0, isOwnSeq: () => false };
-  h.sessionInjection.mountAgents({ agents: {
-    list: () => [h.agent], get: () => h.agent,
-    turnBoundaryOf: () => ({ lastTurn: 0, openTurnStartSeq: null }),
-  }, on: () => () => {} });
-  assert.equal((await h.run('/mcp add crm')).kind, 'success');
-  assert.equal(h.sessionInjection.status(h.agent).active[0].phase, 'waiting-for-turn');
-});
+for (const command of ['/mcp add reports', '/mcp reports']) {
+  for (const idleMinutes of [undefined, 60]) {
+    test(`${command} uses the controller's ${idleMinutes ? 'turn-idle' : 'fixed TTL'} policy`, async (t) => {
+      const h = createSlashHarness({
+        records: [{ key: 'reports', name: 'Reports', serverName: 'reports', enabled: true, injectionMode: 'session' }],
+        toolNames: ['mcp__reports__read'], idleMinutes,
+      });
+      t.after(() => h.dispose());
+      if (idleMinutes) {
+        h.agent.session = { id: h.agent.id, seq: 0, firstLiveSeq: 0, isOwnSeq: () => false };
+        h.sessionInjection.mountAgents({ agents: {
+          list: () => [h.agent], get: () => h.agent,
+          turnBoundaryOf: () => ({ lastTurn: 0, openTurnStartSeq: null }),
+        }, on: () => () => {} });
+      }
+      const result = await h.run(command);
+      assert.equal(result.kind, 'success', result.text);
+      const { active } = h.sessionInjection.status(h.agent);
+      assert.deepEqual(active.map(item => item.publicName), ['mcp__reports__read']);
+      if (idleMinutes) {
+        assert.equal(active[0].expiryMode, 'turn-idle');
+        assert.equal(active[0].idleMinutes, idleMinutes);
+        assert.equal(active[0].phase, 'waiting-for-turn');
+        assert.equal(active[0].expiresAt, null);
+      } else {
+        assert.equal(active[0].expiresAt, active[0].activatedAt + 30 * 60_000);
+      }
+    });
+  }
+}
 
 /** 从 /mcp 输出里取出展示的 server 选择器（去重，保持展示顺序）。 */
 function displayedServerSelectors(text) {
