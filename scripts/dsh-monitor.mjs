@@ -65,9 +65,10 @@ export function hostSignal(snapshot) {
 
 // Only select checkpoints produced by this repository's own main workflow.
 // The artifact is downloaded by the read-only planner, never by an Issue writer.
-export async function findHistory({ github, repo, repositoryId, now = Date.now() }) {
+export async function findHistory({ github, repo, repositoryId, now = Date.now(),
+  workflowFile = monitor, artifactName = artifact }) {
   const actions = github.rest.actions;
-  const scope = { ...repo, workflow_id: monitor };
+  const scope = { ...repo, workflow_id: workflowFile };
   let timing = 'unknown';
   const candidates = [];
   try {
@@ -79,8 +80,8 @@ export async function findHistory({ github, repo, repositoryId, now = Date.now()
     } catch {
       // A missing schedule diagnostic must not discard a usable checkpoint.
     }
-    const artifacts = await github.paginate(actions.listArtifactsForRepo, { ...repo, name: artifact, per_page: 100 });
-    const matches = artifacts.filter(a => !a.expired && a.name === artifact &&
+    const artifacts = await github.paginate(actions.listArtifactsForRepo, { ...repo, name: artifactName, per_page: 100 });
+    const matches = artifacts.filter(a => !a.expired && a.name === artifactName &&
       a.workflow_run?.head_branch === 'main' && a.workflow_run.repository_id === repositoryId &&
       a.workflow_run.head_repository_id === repositoryId);
     // IDs identify downloads, not their order. Even consecutive uploads can

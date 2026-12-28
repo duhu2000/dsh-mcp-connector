@@ -1,0 +1,169 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import spawn from 'cross-spawn';
+import { connector, host, npmJson, validateConnector } from './check-dsh-hosts.mjs';
+import { planHosts, integrityOf } from './dsh-host-plan.mjs';
+import { planRun, summarize } from './dsh-regression.mjs';
+import { runRow } from './dsh-regression-runner.mjs';
+import { smartModeQaVersion } from './fixtures/smart-mode-package-version.mjs';
+
+const env = process.env;
+const read = file => JSON.parse(readFileSync(file, 'utf8'));
+const save = (file, data) => writeFileSync(file, JSON.stringify(data));
+const output = (key, value) => appendFileSync(env.GITHUB_OUTPUT, key + '=' + JSON.stringify(value) + '\n');
+const note = lines => appendFileSync(env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+const digest = file => 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64');
+
+export async function retry(fn, ms = 2000) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); }
+    catch (error) {
+      if (i === 2) throw error;
+      await delay(ms * (i + 1));
+    }
+  }
+}
+
+async function packages(mode) {
+  if (mode !== 'monitor') return {};
+  const entries = await Promise.all(['latest', 'next'].map(async label => {
+    try {
+      const pkg = await retry(() => npmJson(connector + '/' + label));
+      validateConnector(pkg);
+      integrityOf(pkg);
+      return [label, pkg];
+    } catch { return [label, null]; }
+  }));
+  return Object.fromEntries(entries);
+}
+
+function npm(args) {
+  const result = spawn.sync('npm', args, { stdio: 'inherit' });
+  if (result.status !== 0) throw new Error('npm ' + args[0] + ' failed');
+}
+
+function buildPr(candidate, directory) {
+  const version = smartModeQaVersion(candidate.version, { pullRequest: Number(env.PR_NUMBER),
+    buildNumber: Date.now(), commit: env.PR_HEAD_SHA });
+  const original = readFileSync('package.json');
+  try {
+    save('package.json', { ...candidate, version });
+    npm(['run', 'pack:reviewed', '--', directory, '--pr']);
+  } finally { writeFileSync('package.json', original); }
+  const archives = readdirSync(directory).filter(name => name.endsWith('.tgz'));
+  assert.equal(archives.length, 1);
+  return { kind: 'pr', version, file: archives[0], integrity: digest(join(directory, archives[0])) };
+}
+
+// Hash test contracts and their helpers, not unrelated checkout changes.
+function suiteId() {
+  const hash = createHash('sha256');
+  for (const file of ['scripts/dsh-host-plan.mjs', 'scripts/dsh-regression-runner.mjs', 'scripts/dsh-regression.mjs',
+    'scripts/run-dsh-regression.mjs', 'scripts/check-dsh-hosts.mjs', 'scripts/fixtures/session-storage-worker.mjs',
+    'fixtures/local-overrides-server.cjs', 'fixtures/nested-arguments.mjs', 'test/mock-public-egress.mjs',
+    'test/mock-oauth-server.mjs', 'test/plugin-compatibility-host.test.mjs', 'test/session-injection-host.test.mjs',
+    'test/local-overrides-host.test.mjs', 'test/tool-input-guard-host.test.mjs', 'test/live-workspace-host.test.mjs',
+    'test/plugin-flow.test.mjs', 'test/session-storage.test.mjs', 'test/web-dsh-host.test.mjs']) {
+    hash.update(file).update(readFileSync(file, 'utf8').replaceAll('\r\n', '\n'));
+  }
+  return hash.digest('hex');
+}
+
+function history(run) {
+  if (run.mode !== 'monitor') return null;
+  try {
+    const previous = read(join(env.RUNNER_TEMP, 'previous', 'state.json'));
+    if (previous.run.mode === 'monitor' && previous.run.id === env.PREVIOUS_RUN &&
+        previous.catalog && previous.slots && Number.isSafeInteger(previous.run.number)) return previous;
+  } catch { /* Missing or partial checkpoint: rediscover and recheck. */ }
+  note(['No usable parallel checkpoint. Rechecking all hosts.']);
+  return null;
+}
+
+async function prepare(directory, run) {
+  const previous = history(run);
+  const candidate = read('package.json');
+  const metadata = await retry(() => npmJson(encodeURIComponent(host)));
+  const scan = planHosts(metadata, candidate, previous?.catalog);
+  mkdirSync(directory, { recursive: true });
+  const pr = run.mode === 'pr' ? buildPr(candidate, directory) : undefined;
+  const plan = planRun({ scan, candidate, run, pr, previous, packages: await packages(run.mode), suite: suiteId() });
+  save(join(directory, 'plan.json'), plan);
+  note(['## Parallel DSH discovery', '', scan.hosts.length + ' modern versions, ' + plan.rows.length + ' jobs due.',
+    'Legacy suites remain in CI: ' + scan.legacy.map(h => h.version).join(', '), '',
+    ...scan.hosts.map(h => '- ' + h.version + ' (' + (h.channels.join(', ') || 'untagged') + ') · ' + h.groups.join(', ')),
+    ...scan.review.map(v => '- Review separately: ' + v), ...plan.errors.map(e => '- ' + e),
+    ...plan.rejected.map(r => '- Admission rejected: ' + r.key)]);
+  output('pending', plan.rows.length > 0);
+  output('matrix', { include: plan.rows.map(({ id, os, version, target }) => ({ id, os, version, kind: target.kind })) });
+}
+
+function execute(directory, plan) {
+  const row = plan.rows[Number(env.ROW_ID)];
+  assert.equal(row.suite, suiteId());
+  const fixture = mkdtempSync(join(env.RUNNER_TEMP, 'dsh-'));
+  // Let the host resolve its own peer graph first. Installing the connector
+  // alongside it can hoist a newer DSH and silently change the runtime.
+  const install = ['install', '--registry=https://registry.npmjs.org', '--save-exact',
+    '--ignore-scripts', '--no-audit', '--no-fund', '--fetch-retries=2'];
+  npm([...install, '--prefix', fixture, host + '@' + row.version]);
+  let archive;
+  if (row.target.kind === 'npm') archive = connector + '@' + row.target.version;
+  if (row.target.kind === 'pr') {
+    const file = join(directory, row.target.file);
+    assert.equal(digest(file), row.target.integrity);
+    archive = file;
+  }
+  if (archive) npm([...install, '--prefix', join(fixture, 'profile'), '--legacy-peer-deps', archive]);
+  const report = runRow(row, fixture);
+  save(join(env.RUNNER_TEMP, 'report.json'), report);
+  if (!report.results.every(r => r.ok)) process.exitCode = 1;
+}
+
+async function collect(plan) {
+  const dir = join(env.RUNNER_TEMP, 'reports');
+  const reports = (existsSync(dir) ? readdirSync(dir) : []).map(name => {
+    try {
+      const report = read(join(dir, name, 'report.json'));
+      if (name === 'dsh-regression-row-' + plan.run.attempt + '-' + report.row.id) return report;
+    } catch { /* An invalid artifact is missing evidence. */ }
+    return null;
+  });
+  const result = summarize(plan, reports, await packages(plan.run.mode), env.MATRIX_STATUS);
+  save(join(env.RUNNER_TEMP, 'state.json'), result);
+  note(['## Parallel DSH regression · ' + (result.ok ? 'passed' : 'incomplete or failed'),
+    '', 'Modern hosts only. Not release evidence.', '',
+    ...result.outcomes.map(({ id, status, groups }) => {
+      const r = plan.rows[id];
+      return '- ' + [r.labels.join('/'), r.target.version, r.version, r.os, status, (groups ?? r.groups).join(', ')].join(' · ');
+    }), ...result.errors.map(e => '- ' + e), ...result.faults.map(f => '- Open: ' + f.key + ' ' + f.groups.join(', '))]);
+  if (!result.ok) process.exitCode = 1;
+}
+
+async function main(command) {
+  const run = { mode: env.MODE, id: env.GITHUB_RUN_ID, number: Number(env.GITHUB_RUN_NUMBER),
+    attempt: env.GITHUB_RUN_ATTEMPT, sha: env.GITHUB_SHA };
+  assert.ok(Number.isSafeInteger(run.number) && run.number > 0);
+  assert.ok(['main', 'pr', 'monitor'].includes(run.mode));
+  assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), run.sha);
+  const directory = join(env.RUNNER_TEMP, 'dsh-plan');
+  if (command === 'plan') return prepare(directory, run);
+  const plan = read(join(directory, 'plan.json'));
+  assert.deepEqual(plan.run, run);
+  if (command === 'run') return execute(directory, plan);
+  if (command === 'summary') return collect(plan);
+  throw new Error('Expected plan, run or summary');
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main(process.argv[2]).catch(error => {
+    note(['Parallel DSH ' + process.argv[2] + ' incomplete. No passing result.']);
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
