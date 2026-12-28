@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import semver from 'semver';
+import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
 import { testedHosts } from '../scripts/check-dsh-hosts.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { planRun, summarize } from '../scripts/dsh-regression.mjs';
@@ -10,6 +12,10 @@ const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
 const pkg = { ...candidate, dist: { integrity } };
 const packages = { latest: pkg, next: pkg };
 const run = { id: '100', attempt: '1', sha: 'a'.repeat(40), mode: 'monitor' };
+const [nextRC, followingRC, finalRC] = upcomingRCs('0.4.0', 3);
+const [backfill] = upcomingRCs('0.3.0', 1);
+const platformPairs = testedHosts.length * 2;
+
 function scan(extra = []) {
   const name = '@deepseek-ai/dsh';
   const versions = [...testedHosts, ...extra, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
@@ -37,19 +43,26 @@ function reports(p) {
     results: row.groups.map(group => ({ group, names: cases[group], ok: true })) }));
 }
 
-test('coalesce identical packages, retain channel ownership and run only new hosts on the next poll', () => {
-  const first = plan();
-  assert.equal(first.rows.length, 40);
-  const previous = summarize(first, reports(first), packages);
-  assert.equal(previous.ok, true);
-  assert.equal(plan({ previous }).rows.length, 0);
-  const next = plan({ previous, scan: scan(['0.4.0-rc.2']) });
-  assert.equal(next.rows.length, 4);
-  assert.ok(next.rows.every(row => row.version === '0.4.0-rc.2'));
-  assert.equal(plan({ previous: summarize(next, reports(next), packages), scan: scan(['0.4.0-rc.2']) }).rows.length, 0);
-  assert.equal(plan({ previous, suite: 'b' }).rows.length, 40);
-  assert.equal(plan({ previous, run: { ...run, mode: 'main' } }).rows.length, 20);
-});
+for (const [extra, added] of [[[], nextRC], [[nextRC], followingRC]]) {
+  test(`coalesce identical packages and run only ${added} on the next poll`, () => {
+    const current = scan(extra);
+    const pairs = (testedHosts.length + extra.length) * 2;
+    const first = plan({ scan: current });
+    assert.equal(first.rows.length, pairs * 2);
+    const previous = summarize(first, reports(first), packages);
+    assert.equal(previous.ok, true);
+    assert.equal(plan({ previous, scan: current }).rows.length, 0);
+    const updated = scan([...extra, added]);
+    const next = plan({ previous, scan: updated });
+    assert.equal(next.rows.length, 4);
+    assert.ok(next.rows.every(row => row.version === added));
+    const complete = summarize(next, reports(next), packages);
+    assert.equal(complete.ok, true);
+    assert.equal(plan({ previous: complete, scan: updated }).rows.length, 0);
+    assert.equal(plan({ previous, scan: current, suite: 'b' }).rows.length, pairs * 2);
+    assert.equal(plan({ previous, scan: current, run: { ...run, mode: 'main' } }).rows.length, pairs);
+  });
+}
 
 test('full run checks one attempt, every platform, exact target, all groups and actual test cases', () => {
   const p = plan({ run: { ...run, mode: 'main' } });
@@ -71,10 +84,10 @@ test('full run checks one attempt, every platform, exact target, all groups and 
 });
 
 test('four untagged and tagged additions produce 28 distinct full checks and eight incremental checks per object', () => {
-  const extra = ['0.3.0-rc.6', '0.4.0-rc.2', '0.4.0-rc.3', '0.4.0-rc.4'];
+  const extra = [backfill, nextRC, followingRC, finalRC];
   const updated = scan(extra);
   const full = plan({ scan: updated, run: { ...run, mode: 'main' } });
-  assert.equal(full.rows.length, 28);
+  assert.equal(full.rows.length, platformPairs + 8);
   assert.equal(summarize(full, reports(full)).ok, true);
   const first = plan();
   const added = plan({ scan: updated, previous: summarize(first, reports(first), packages) });
@@ -86,34 +99,42 @@ test('four untagged and tagged additions produce 28 distinct full checks and eig
   assert.equal(plan({ scan: updated, previous: complete }).rows.length, 0);
 });
 
-test('incomplete retries retain faults, later package success only clears its own channel', () => {
-  const first = plan();
-  const list = reports(first);
-  const bad = list.find(r => r.row.target.kind === 'npm' && r.row.os === 'windows-latest');
-  bad.results[0].ok = false;
-  const previous = summarize(first, list, packages);
-  assert.equal(previous.faults.length, 2);
-  const retry = plan({ previous });
-  assert.equal(retry.rows.length, 1);
-  const missing = summarize(retry, [], packages);
-  assert.deepEqual(missing.faults, previous.faults);
-  const updated = { ...packages, latest: { ...pkg, version: '0.2.137' } };
-  const swapped = plan({ previous: missing, packages: updated });
-  assert.equal(swapped.rows.length, 21);
-  const fixed = summarize(swapped, reports(swapped).filter(r => r.row.labels.includes('latest')), updated);
-  assert.equal(fixed.faults.length, 1);
-  assert.match(fixed.faults[0].key, /^next\//);
-  const stale = summarize(retry, reports(retry), updated);
-  assert.equal(stale.ok, false);
-  assert.ok(stale.faults.some(f => f.key.startsWith('latest/')));
-  assert.equal(plan({ previous: null }).rows.length, 40);
-});
+for (const version of [candidate.version, semver.inc(candidate.version, 'patch')]) {
+  test(`incomplete retries retain faults when latest moves on from ${version}`, () => {
+    const original = { ...pkg, version };
+    const channels = { latest: original, next: original };
+    const first = plan({ packages: channels });
+    const list = reports(first);
+    const bad = list.find(r => r.row.target.kind === 'npm' && r.row.os === 'windows-latest');
+    bad.results[0].ok = false;
+    const previous = summarize(first, list, channels);
+    assert.equal(previous.faults.length, 2);
+    const retry = plan({ previous, packages: channels });
+    assert.equal(retry.rows.length, 1);
+    const missing = summarize(retry, [], channels);
+    assert.deepEqual(missing.faults, previous.faults);
+    const latest = { ...original, version: semver.inc(version, 'patch') };
+    const updated = { ...channels, latest };
+    const swapped = plan({ previous: missing, packages: updated });
+    const fresh = swapped.rows.filter(row => row.labels.includes('latest'));
+    assert.equal(fresh.length, platformPairs);
+    assert.ok(fresh.every(row => row.target.version === latest.version));
+    assert.equal(swapped.rows.length, platformPairs + 1);
+    const fixed = summarize(swapped, reports(swapped).filter(r => r.row.labels.includes('latest')), updated);
+    assert.equal(fixed.faults.length, 1);
+    assert.match(fixed.faults[0].key, /^next\//);
+    const stale = summarize(retry, reports(retry), updated);
+    assert.equal(stale.ok, false);
+    assert.ok(stale.faults.some(f => f.key.startsWith('latest/')));
+    assert.equal(plan({ previous: null, packages: channels }).rows.length, platformPairs * 2);
+  });
+}
 
 test('a declaration rejection is recorded before execution without blocking the other object', () => {
   const stale = { ...pkg, engines: { dsh: '0.3.0-alpha.1' } };
   const p = plan({ packages: { latest: pkg, next: stale } });
-  assert.equal(p.rejected.length, 18);
-  assert.equal(p.rows.filter(r => r.target.kind === 'main').length, 20);
+  assert.equal(p.rejected.length, platformPairs - 2);
+  assert.equal(p.rows.filter(r => r.target.kind === 'main').length, platformPairs);
   assert.equal(summarize(p, [], packages).ok, false);
 });
 
@@ -123,7 +144,7 @@ test('a late attempt, unavailable npm channel and unreported combinations requir
   const partial = plan({ previous, packages: { latest: pkg } });
   const state = summarize(partial, [], { latest: pkg }, 'skipped');
   assert.equal(state.ok, false);
-  assert.equal(plan({ previous: state }).rows.length, 20);
+  assert.equal(plan({ previous: state }).rows.length, platformPairs);
   const next = plan({ run: { ...run, attempt: '2' } });
   assert.equal(summarize(next, reports(p), packages).ok, false);
   assert.equal(summarize({ ...p, rows: p.rows.slice(1) }, reports(p).slice(1), packages).ok, false);
@@ -144,10 +165,10 @@ test('a push has full CI, while monitor keeps the actual source SHA for existing
   const initial = plan();
   const previous = summarize(initial, reports(initial), packages);
   const newRun = { ...run, id: '101', sha: 'b'.repeat(40) };
-  const poll = plan({ previous, run: newRun, scan: scan(['0.4.0-rc.2']) });
+  const poll = plan({ previous, run: newRun, scan: scan([nextRC]) });
   assert.equal(poll.rows.length, 4);
   assert.equal(poll.slots['main/0.4.0-rc.1/windows-latest'].source.sha, run.sha);
-  assert.equal(plan({ previous, run: { ...newRun, mode: 'main' } }).rows.length, 20);
+  assert.equal(plan({ previous, run: { ...newRun, mode: 'main' } }).rows.length, platformPairs);
 });
 
 test('a late rerun cannot replace a newer monitor checkpoint, and partial history is rechecked', () => {
