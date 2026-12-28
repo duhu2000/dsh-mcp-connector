@@ -9,7 +9,10 @@ import spawn from 'cross-spawn';
 import { connector, host, npmJson, validateConnector } from './check-dsh-hosts.mjs';
 import { planHosts, integrityOf } from './dsh-host-plan.mjs';
 import { planRun, summarize } from './dsh-regression.mjs';
-import { runRow } from './dsh-regression-runner.mjs';
+import { legacyResult } from './dsh-candidate.mjs';
+import { dependencies, reviewedFiles } from './dsh-evidence.mjs';
+import { discovery, hostSignal, recordMonitor } from './dsh-monitor.mjs';
+import { checkoutContent, runRow } from './dsh-regression-runner.mjs';
 import { smartModeQaVersion } from './fixtures/smart-mode-package-version.mjs';
 
 const env = process.env;
@@ -61,9 +64,10 @@ function buildPr(candidate, directory) {
 }
 
 // Hash test contracts and their helpers, not unrelated checkout changes.
-function suiteId() {
+export function suiteId() {
   const hash = createHash('sha256');
-  for (const file of ['scripts/dsh-host-plan.mjs', 'scripts/dsh-regression-runner.mjs', 'scripts/dsh-regression.mjs',
+  for (const file of ['.github/workflows/ci.yml', '.github/workflows/dsh-regression.yml',
+    'scripts/dsh-tap.mjs', 'scripts/dsh-legacy-result.mjs', 'scripts/dsh-host-plan.mjs', 'scripts/dsh-regression-runner.mjs', 'scripts/dsh-regression.mjs',
     'scripts/run-dsh-regression.mjs', 'scripts/check-dsh-hosts.mjs', 'scripts/fixtures/session-storage-worker.mjs',
     'fixtures/local-overrides-server.cjs', 'fixtures/nested-arguments.mjs', 'test/mock-public-egress.mjs',
     'test/mock-oauth-server.mjs', 'test/plugin-compatibility-host.test.mjs', 'test/session-injection-host.test.mjs',
@@ -76,16 +80,18 @@ function suiteId() {
 
 function history(run) {
   if (run.mode !== 'monitor') return null;
-  try {
-    const previous = read(join(env.RUNNER_TEMP, 'previous', 'state.json'));
-    if (previous.run.mode === 'monitor' && previous.run.id === env.PREVIOUS_RUN &&
-        previous.catalog && previous.slots && Number.isSafeInteger(previous.run.number)) return previous;
-  } catch { /* Missing or partial checkpoint: rediscover and recheck. */ }
-  note(['No usable parallel checkpoint. Rechecking all hosts.']);
+  const previous = read(join(env.RUNNER_TEMP, 'dsh-plan', 'previous.json'))?.regression;
+  if (previous?.run?.mode === 'monitor' && previous.catalog && previous.slots &&
+      Number.isSafeInteger(previous.run.number)) return previous;
+  note(['No usable checkpoint. Rechecking all hosts.']);
   return null;
 }
 
 async function prepare(directory, run) {
+  if (env.GITHUB_EVENT_NAME === 'workflow_dispatch' && run.mode === 'main') {
+    assert.equal(env.GITHUB_REF, 'refs/heads/main', 'Dispatch must use main');
+    assert.equal(env.REQUESTED_SHA, run.sha, 'Dispatched commit differs from candidate');
+  }
   const previous = history(run);
   const candidate = read('package.json');
   const metadata = await retry(() => npmJson(encodeURIComponent(host)));
@@ -93,8 +99,29 @@ async function prepare(directory, run) {
   mkdirSync(directory, { recursive: true });
   const pr = run.mode === 'pr' ? buildPr(candidate, directory) : undefined;
   const plan = planRun({ scan, candidate, run, pr, previous, packages: await packages(run.mode), suite: suiteId() });
+  if (run.mode !== 'monitor') {
+    plan.dependencies = dependencies();
+    plan.node = process.versions.node;
+    if (run.mode === 'main') plan.files = reviewedFiles(run.sha);
+    if (env.TAG_CHECK === 'true') {
+      const { checkTag } = await import('./dsh-release.mjs');
+      const reused = await checkTag({ scan, sha: run.sha, candidate, suite: plan.suite, files: plan.files,
+        dependencies: plan.dependencies, node: plan.node, content: checkoutContent(candidate) });
+      output('reuse', Boolean(reused));
+      if (reused) {
+        note(['Verified complete DSH report: ' + reused]);
+        return;
+      }
+    }
+    assert.ok(plan.rows.length, 'No DSH jobs planned');
+  }
   save(join(directory, 'plan.json'), plan);
-  note(['## Parallel DSH discovery', '', scan.hosts.length + ' modern versions, ' + plan.rows.length + ' jobs due.',
+  if (run.mode === 'monitor') {
+    output('market', scan.hosts.map(h => h.version));
+    const changed = hostSignal(discovery(plan)) !== env.PREVIOUS_SIGNAL;
+    output('market_due', changed || env.MARKET_DUE === 'true');
+  }
+  note(['## DSH discovery', '', scan.hosts.length + ' modern versions, ' + plan.rows.length + ' jobs due.',
     'Legacy suites remain in CI: ' + scan.legacy.map(h => h.version).join(', '), '',
     ...scan.hosts.map(h => '- ' + h.version + ' (' + (h.channels.join(', ') || 'untagged') + ') · ' + h.groups.join(', ')),
     ...scan.review.map(v => '- Review separately: ' + v), ...plan.errors.map(e => '- ' + e),
@@ -106,6 +133,10 @@ async function prepare(directory, run) {
 function execute(directory, plan) {
   const row = plan.rows[Number(env.ROW_ID)];
   assert.equal(row.suite, suiteId());
+  if (plan.dependencies) {
+    assert.equal(dependencies(), plan.dependencies, 'Different dependency resolution');
+    assert.equal(process.versions.node, plan.node, 'Different Node runtime');
+  }
   const fixture = mkdtempSync(join(env.RUNNER_TEMP, 'dsh-'));
   // Let the host resolve its own peer graph first. Installing the connector
   // alongside it can hoist a newer DSH and silently change the runtime.
@@ -135,14 +166,38 @@ async function collect(plan) {
     return null;
   });
   const result = summarize(plan, reports, await packages(plan.run.mode), env.MATRIX_STATUS);
-  save(join(env.RUNNER_TEMP, 'state.json'), result);
-  note(['## Parallel DSH regression · ' + (result.ok ? 'passed' : 'incomplete or failed'),
-    '', 'Modern hosts only. Not release evidence.', '',
+  if (plan.run.mode !== 'monitor') {
+    const legacyDir = join(env.RUNNER_TEMP, 'legacy');
+    const legacy = (existsSync(legacyDir) ? readdirSync(legacyDir) : []).map(name => {
+      try {
+        const r = read(join(legacyDir, name, 'legacy.json'));
+        if (name === 'dsh-legacy-' + plan.run.attempt + '-' + r.version + '-' + r.os) return r;
+      } catch { /* A missing receipt cannot be reconstructed from the aggregate job status. */ }
+      return null;
+    });
+    const status = legacyResult(plan, legacy);
+    if (status !== 'passed' || env.VISIBILITY_STATUS !== 'success' || env.SMART_STATUS !== 'success') {
+      result.errors.push('Legacy coverage ' + status);
+      result.ok = false;
+    }
+    if (plan.run.mode === 'main' && (reviewedFiles(plan.run.sha) !== plan.files ||
+        reports.some(r => r?.content !== checkoutContent(read('package.json'))) ||
+        dependencies() !== plan.dependencies || suiteId() !== plan.suite || process.versions.node !== plan.node)) {
+      result.errors.push('Candidate, test inputs or environment changed');
+      result.ok = false;
+    }
+    save(join(env.RUNNER_TEMP, 'candidate.json'), { run: plan.run, reports, legacy, node: plan.node,
+      status: result.ok ? 'success' : 'failure', files: plan.files, dependencies: plan.dependencies,
+      suite: plan.suite, hosts: plan.hosts, legacyHosts: plan.legacy });
+    note(['Legacy coverage: ' + status + ' (' + legacy.length + ' receipts).']);
+  }
+  note(['## DSH regression · ' + (result.ok ? 'passed' : 'incomplete or failed'),
+    '', plan.run.mode === 'main' ? 'Candidate ' + plan.run.sha : 'Not release evidence.', '',
     ...result.outcomes.map(({ id, status, groups }) => {
       const r = plan.rows[id];
       return '- ' + [r.labels.join('/'), r.target.version, r.version, r.os, status, (groups ?? r.groups).join(', ')].join(' · ');
     }), ...result.errors.map(e => '- ' + e), ...result.faults.map(f => '- Open: ' + f.key + ' ' + f.groups.join(', '))]);
-  if (!result.ok) process.exitCode = 1;
+  return result;
 }
 
 async function main(command) {
@@ -153,16 +208,31 @@ async function main(command) {
   assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), run.sha);
   const directory = join(env.RUNNER_TEMP, 'dsh-plan');
   if (command === 'plan') return prepare(directory, run);
+  if (command === 'record') {
+    const previous = read(join(directory, 'previous.json'));
+    const plan = env.DISCOVERED === 'success' ? read(join(directory, 'plan.json')) : null;
+    if (plan) assert.deepEqual(plan.run, run);
+    const regression = plan ? await collect(plan) : null;
+    const state = recordMonitor({ env, directory: join(env.RUNNER_TEMP, 'observations'), previous, plan, regression });
+    save(join(env.RUNNER_TEMP, 'state.json'), state);
+    for (const key of ['host', 'market', 'since']) output(key, state[key]);
+    output('incomplete', state.host.failed || state.market.failed || !regression?.ok);
+    return;
+  }
   const plan = read(join(directory, 'plan.json'));
   assert.deepEqual(plan.run, run);
   if (command === 'run') return execute(directory, plan);
-  if (command === 'summary') return collect(plan);
+  if (command === 'summary') {
+    const result = await collect(plan);
+    if (!result.ok) process.exitCode = 1;
+    return;
+  }
   throw new Error('Expected plan, run or summary');
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main(process.argv[2]).catch(error => {
-    note(['Parallel DSH ' + process.argv[2] + ' incomplete. No passing result.']);
+    note(['DSH ' + process.argv[2] + ' incomplete. No passing result.']);
     console.error(error);
     process.exitCode = 1;
   });

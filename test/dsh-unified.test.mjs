@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { observeMarket, alertLines, hostSignal, testedHosts, recordMonitor } from '../scripts/dsh-monitor.mjs';
+import * as monitor from '../scripts/dsh-monitor.mjs';
+import * as market from '../scripts/check-market-visibility.mjs';
+import { planHosts } from '../scripts/dsh-host-plan.mjs';
+import { cases } from '../fixtures/dsh-releases.mjs';
+import { componentsFor } from '../scripts/dsh-regression-runner.mjs';
+import { execFileSync } from 'node:child_process';
+import { planRun, summarize } from '../scripts/dsh-regression.mjs';
+import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
+
+const read = f => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
+const pkg = JSON.parse(read('package.json'));
+const [added] = upcomingRCs('0.4.0', 1);
+const hosts = [...testedHosts, added];
+const ok = { complete: true, codes: [] };
+const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
+const name = '@deepseek-ai/dsh';
+const run = { mode: 'monitor', id: '71', attempt: '1', number: 8, sha: 'a'.repeat(40) };
+const versions = [...hosts, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
+const scan = planHosts({ name, 'dist-tags': { latest: added },
+  versions: Object.fromEntries(versions.map(version => [version, { name, version, dist: { integrity } }])) }, pkg);
+const published = { ...pkg, dist: { integrity } };
+const plan = planRun({ scan, run, candidate: pkg, suite: 'a', packages: { latest: published, next: published } });
+test('a new host is searched in both regions, missing region preserves the last fault and clock', () => {
+  const reports = Object.fromEntries(hosts.map(host => [host, { host, at: 10, global: ok, china: ok }]));
+  reports[added].china = { complete: true, codes: ['hidden'] };
+  const first = observeMarket({ hosts, reports, now: 11, since: 1 });
+  assert.deepEqual(first.issues[added + '/china'], ['hidden']);
+  assert.match(alertLines('market', first, 1, 11).join(), /china.*隐藏/);
+  delete reports[added].china;
+  const retry = observeMarket({ hosts, reports, now: 12, since: 1, previous: first });
+  assert.equal(retry.failed, true);
+  assert.equal(retry.at, first.at);
+  assert.deepEqual(retry.issues, first.issues);
+  assert.throws(() => observeMarket({ reports, hosts: [] }));
+});
+
+test('market entry checks the actual installed host and digest against this attempt', () => {
+  assert.equal(market.verifyMarketHost(plan, run, added, added, integrity), added);
+  assert.throws(() => market.verifyMarketHost(plan, run, added, hosts[0], integrity));
+  assert.throws(() => market.verifyMarketHost(plan, run, added, added, 'wrong'));
+  assert.throws(() => market.verifyMarketHost(plan, { ...run, attempt: '2' }, added, added, integrity));
+});
+
+test('compare channels to the last observation, never trigger an extra search on the next quiet poll', () => {
+  const previous = { snapshot: { channels: { latest: hosts[0], next: null, alpha: null } } };
+  const state = { run, ok: true, faults: [], errors: [], outcomes: plan.rows.map(({ id }) => ({ id, status: 'passed' })) };
+  const a = monitor.regressionEntry(plan, state, previous, 12);
+  assert.equal(a.snapshot.changes.length, 1);
+  const b = monitor.regressionEntry(plan, state, a, 13);
+  assert.deepEqual(b.snapshot.changes, []);
+  assert.equal(hostSignal(a.snapshot), hostSignal(b.snapshot));
+  assert.equal(b.failed, false);
+});
+test('incomplete regression cannot silence a previous npm incident or clear an older observation', () => {
+  const fault = { key: 'next/' + added + '/windows-latest', target: { version: pkg.version }, groups: ['base'] };
+  const previous = { at: 10, failed: false, snapshot: { at: 10, changes: [], review: [], local: [], live: [],
+    connectorNext: { version: pkg.version, rejected: [] }, faults: [fault] } };
+  const incomplete = { run, ok: false, faults: [], errors: ['missing'], outcomes: [] };
+  const result = monitor.regressionEntry(plan, incomplete, previous, 12);
+  assert.equal(result.failed, true);
+  assert.equal(result.at, 10);
+  assert.match(alertLines('host', result, 1, 13).join(), /next.*windows-latest.*base/);
+  assert.throws(() => monitor.regressionEntry(plan, { ...incomplete, run: { ...run, id: '70' } }, previous, 12));
+});
+test('PR test package runs after failures and refuses any missing required job', () => {
+  const ci = read('.github/workflows/ci.yml').split('\n  pr-package:')[1];
+  assert.match(ci, /always\(\)/);
+  assert.match(ci, /needs:.*host-summary/);
+  assert.match(ci, /toJSON\(needs\)/);
+  assert.ok(ci.indexOf('toJSON(needs)') < ci.indexOf('pack:reviewed'));
+  const script = /node -e '([^']+)'/.exec(ci)[1];
+  const check = jobs => execFileSync(process.execPath, ['-e', script], {
+    env: { ...process.env, REQUIRED: JSON.stringify(jobs) }, stdio: 'ignore',
+  });
+  const jobs = Object.fromEntries(/needs: \[([^\]]+)\]/.exec(ci)[1].split(', ').map(k => [k, { result: 'success' }]));
+  check(jobs);
+  for (const result of ['failure', 'skipped', 'cancelled']) assert.throws(() => check({ ...jobs, 'host-03': { result } }));
+  delete jobs['host-summary'];
+  assert.throws(() => check(jobs));
+});
+
+function receipts(plan) {
+  return plan.rows.map(row => ({ row, node: '24.24.0', content: 'c'.repeat(64), components: componentsFor(row),
+    results: row.groups.map(group => ({ group, names: cases[group], ok: true })) }));
+}
+
+test('single monitor round preserves a fault across a failed job even when all files look green', () => {
+  const packages = { latest: published, next: published };
+  const reports = receipts(plan);
+  const row = reports.at(-1);
+  row.results[0].ok = false;
+  const before = summarize(plan, reports, packages, 'failure');
+  assert.equal(before.faults.length, 2);
+  const retry = planRun({ scan, run: { ...run, number: 9, id: '72' }, candidate: pkg, suite: 'a', packages, previous: before });
+  assert.equal(retry.rows.length, 1);
+  const broken = summarize(retry, receipts(retry), packages, 'failure');
+  const entry = monitor.regressionEntry(retry, broken, null, 42);
+  assert.ok(entry.failed);
+  assert.equal(broken.faults.length, 2);
+  assert.match(alertLines('host', entry, 1, 43).join(), /next.*base/);
+  const clean = summarize(retry, receipts(retry), packages);
+  assert.equal(clean.ok, true);
+  assert.equal(clean.faults.length, 0);
+});
+
+test('new host only, then no work, then one npm tag changes without another host release', () => {
+  const packages = { latest: published, next: published };
+  const opts = { scan, run, candidate: pkg, suite: 'a', packages };
+  const before = planRun({ ...opts, scan: { ...scan, hosts: scan.hosts.slice(0, -1),
+    matrix: scan.matrix.filter(h => h.version !== added) } });
+  const state = summarize(before, receipts(before), packages);
+  const next = planRun({ ...opts, previous: state });
+  assert.equal(next.rows.length, 4);
+  assert.ok(next.rows.every(r => r.version === added));
+  const fresh = summarize(next, receipts(next), packages);
+  assert.equal(planRun({ ...opts, previous: fresh }).rows.length, 0);
+  const changed = { ...packages, latest: { ...published, version: '0.2.999' } };
+  const refresh = planRun({ ...opts, previous: fresh, packages: changed });
+  assert.equal(refresh.rows.length, hosts.length * 2);
+  assert.ok(refresh.rows.every(row => row.labels.join() === 'latest'));
+  const previous = { host: { at: 100, snapshot: {} }, market: { at: 100 }, since: 1, regression: fresh };
+  const outage = recordMonitor({ env: { MODE: 'monitor', MARKET_RESULT: 'skipped' }, previous });
+  assert.ok(outage.host.failed);
+  assert.equal(outage.host.at, 100);
+  assert.equal(outage.regression, fresh);
+});
+
+test('local market probing also obtains a dynamic plan, while Actions must use this run’s plan', async () => {
+  const request = async () => ({ ok: true, json: async () => ({ name, 'dist-tags': { latest: added },
+    versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }) });
+  const input = await market.marketPlan({}, pkg, request);
+  assert.equal(market.verifyMarketHost(input.plan, input.run, added, added, integrity), added);
+  await assert.rejects(market.marketPlan({ GITHUB_ACTIONS: 'true' }, pkg, request));
+});
+
+test('a retained success must identify its actual run, attempt and SHA before it can suppress work', () => {
+  const packages = { latest: published, next: published };
+  for (const field of ['id', 'number', 'sha', 'attempt']) {
+    const previous = structuredClone(summarize(plan, receipts(plan), packages));
+    const key = 'next/' + added + '/windows-latest';
+    previous.slots[key].source = { ...run, [field]: undefined };
+    const retry = planRun({ scan, run, candidate: pkg, suite: 'a', packages, previous });
+    assert.equal(retry.rows.length, 1);
+    assert.deepEqual(retry.rows[0].labels, ['next']);
+  }
+});
+
+function incidents() {
+  const packages = { latest: published, next: published };
+  const results = receipts(plan);
+  results.at(-1).results[0].ok = false;
+  const regression = summarize(plan, results, packages, 'failure');
+  const host = monitor.regressionEntry(plan, regression, null, 10);
+  return { packages, regression, host };
+}
+
+test('a timeout cannot advance the monitor clock or replace a confirmed failure', async () => {
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const { packages, regression, host } = incidents();
+  const retry = planRun({ scan, run, candidate: pkg, suite: 'a', packages, previous: regression });
+  const results = receipts(retry);
+  results[0].results[0] = readResults({ signal: 'SIGTERM', error: { code: 'ETIMEDOUT' }, status: null }, 'base', added);
+  const state = summarize(retry, results, packages, 'failure');
+  const entry = monitor.regressionEntry(retry, state, host, 20);
+  assert.equal(entry.at, 10);
+  assert.equal(entry.failed, true);
+  assert.deepEqual(state.faults, regression.faults);
+});
+
+test('a fully recovered latest disappears from the alert even while next is incomplete', () => {
+  const { packages, regression, host } = incidents();
+  const changed = { ...packages, latest: { ...published, version: '0.2.998' } };
+  const retry = planRun({ scan, run, candidate: pkg, suite: 'a', packages: changed, previous: regression });
+  const state = summarize(retry, receipts(retry).filter(r => r.row.labels.includes('latest')), changed, 'failure');
+  const entry = monitor.regressionEntry(retry, state, host, 20);
+  assert.equal(entry.at, 10);
+  const lines = alertLines('host', entry, 1, 20).join();
+  assert.match(lines, /next .*windows-latest/);
+  assert.doesNotMatch(lines, /latest \d+\./);
+  const outage = recordMonitor({ env: { MODE: 'monitor', MARKET_RESULT: 'skipped' },
+    previous: { host: entry, market: { at: 10 }, since: 1, regression: state } });
+  assert.doesNotMatch(alertLines('host', outage.host, 1, 21).join(), /latest \d+\./);
+});
+
+test('a lost checkpoint and incomplete recheck cannot overwrite the open incident', async () => {
+  const { host } = incidents();
+  const marker = '<!-- dsh-connector-host-alert-v1 -->\n';
+  const original = marker + alertLines('host', host, 1, 10).join('\n');
+  const issue = { user: { login: 'github-actions[bot]' }, number: 363, state: 'open', body: original };
+  const writes = [];
+  const github = { paginate: async method => method === 'comments' ? writes : [issue], rest: { issues: {
+    listComments: 'comments', update: async patch => Object.assign(issue, patch),
+    createComment: async payload => writes.push({ ...payload, user: issue.user }),
+  } } };
+  const entry = { failed: true, at: 0, snapshot: null };
+  const args = { github, repo: { owner: 'example', repo: 'example' }, kind: 'host', since: 1, now: 20, runId: 5 };
+  await monitor.reconcileAlert({ ...args, entry });
+  assert.equal(issue.state, 'open');
+  assert.ok(issue.body.includes('next ' + pkg.version));
+  await monitor.reconcileAlert({ ...args, entry, runId: 6 });
+  assert.equal(writes.length, 1);
+  assert.match(writes[0].body, /保留原有故障/);
+});
+
+test('the rollback metadata-only entry cannot mark a real host incident recovered', async t => {
+  const { host, regression } = incidents();
+  const directory = mkdtempSync(join(tmpdir(), 'monitor-rollback-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  mkdirSync(join(directory, '0'));
+  const reports = Object.fromEntries(hosts.map(host => [host, { host, at: 10, global: ok, china: ok }]));
+  const market = observeMarket({ hosts, reports, now: 11, since: 1 });
+  const file = join(directory, '0', 'state.json');
+  writeFileSync(file, JSON.stringify({ schema: 2, since: 1, host, regression, market }));
+  const outputs = {};
+  const core = { info() {}, warning() {}, setOutput: (k, v) => { outputs[k] = v; } };
+  monitor.prepareMonitor({ core, directory, downloads: ['success'], event: 'schedule', now: 11,
+    history: { candidates: [{ id: 1, runId: Number(run.id), createdAt: 10 }] } });
+  const env = { PREVIOUS: outputs.previous, STARTED: outputs.started, HOST_RESULT: 'success', MARKET_RESULT: 'skipped',
+    HOST_SNAPSHOT: JSON.stringify({ at: 15, changes: [], review: [], live: [], local: [],
+      connectorNext: { version: pkg.version, rejected: [] } }) };
+  const state = recordMonitor({ env, now: 20 });
+  writeFileSync(file, JSON.stringify(state));
+  assert.deepEqual(monitor.readCheckpoint(file, 21).regression.faults, regression.faults);
+  for (const entry of [state.host, monitor.hostEntry(env, 20)]) {
+    assert.match(alertLines('host', entry, 1, 20).join(), /next .*windows-latest/);
+    assert.equal(entry.at, 10);
+  }
+  const original = '<!-- dsh-connector-host-alert-v1 -->\n' + alertLines('host', host, 1, 10).join('\n');
+  const issue = { user: { login: 'github-actions[bot]' }, number: 363, state: 'open', body: original };
+  const github = { paginate: async method => method === 'comments' ? [] : [issue], rest: { issues: {
+    listComments: 'comments', createComment: async () => {}, update: async patch => Object.assign(issue, patch),
+  } } };
+  for (const previous of [outputs.previous, '']) {
+    const entry = monitor.hostEntry({ ...env, PREVIOUS: previous }, 20);
+    await monitor.reconcileAlert({ github, repo: { owner: 'example', repo: 'example' }, kind: 'host',
+      entry, since: 1, now: 20, runId: 5 });
+    assert.equal(issue.state, 'open');
+    assert.equal(issue.body, original);
+  }
+});

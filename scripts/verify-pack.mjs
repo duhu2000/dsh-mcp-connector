@@ -106,6 +106,7 @@ function verify(temp, destination, prBuild) {
     if (!files.includes(required)) throw new Error('Missing required package file: ' + required);
   }
   const manifest = Object.create(null);
+  const canonical = [];
   for (const file of files) {
     if (!tracked.has(file)) throw new Error('Untracked package file: ' + file);
     if (!screenshots.includes(file) && !WHITELIST.some(rule => rule.test(file))) {
@@ -117,6 +118,11 @@ function verify(temp, destination, prBuild) {
       if (pattern.test(text)) throw new Error(`${file}: ${label}`);
     }
     manifest[file] = sha('sha256', bytes, 'hex');
+    // Preserve the exact per-file audit above. For cross-platform comparison only,
+    // normalize Git checkout line endings in round-trippable text files.
+    const canonicalBytes = !text.includes('\0') && Buffer.from(text).equals(bytes)
+      ? Buffer.from(text.replaceAll('\r\n', '\n')) : bytes;
+    canonical.push([file, sha('sha256', canonicalBytes, 'hex')]);
   }
   if (!/^PKG="dsh-mcp-connector"$/m.test(readFileSync('install.sh', 'utf8'))) throw new Error('Unexpected install target');
   console.log(`verify-pack: ${files.length} tracked, allowlisted files`);
@@ -133,6 +139,9 @@ function verify(temp, destination, prBuild) {
   const integrity = 'sha512-' + sha('sha512', bytes, 'base64');
   assert.equal(integrity, pack.integrity, 'npm pack integrity differs from tarball');
   copyFileSync(archive, join(destination, pack.filename), constants.COPYFILE_EXCL);
+  if (process.env.DSH_PACKAGE_PROOF === '1') {
+    console.log('DSH package contents ' + sha('sha256', JSON.stringify(canonical.sort()), 'hex'));
+  }
   console.log(`${pack.filename}: ${files.length} archived files verified, SHA-256 ${sha('sha256', bytes, 'hex')}`);
 }
 

@@ -3,8 +3,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
-// Real host coverage must match both the CI and the search matrices.
+// Minimum known releases for old checkpoint migration and withdrawal detection.
 export const testedHosts = ['0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-alpha.3', '0.4.0-rc.1'];
 const regions = ['global', 'china'];
 const hour = 3600_000;
@@ -45,12 +46,21 @@ function hostFacts(snapshot) {
   if (!Array.isArray(changes) || changes.length > 3) throw new Error('Invalid channels');
   const facts = changes.map(({ channel, from, to }) => {
     if (!['latest', 'next', 'alpha'].includes(channel)) throw new Error('Invalid channel');
-    return 'DSH ' + channel + ' 与已核对基线不同，' + version(from) + ' → ' + (to === null ? '已移除' : version(to));
+    return 'DSH ' + channel + ' 变更，' + (from === null ? '新增' : version(from)) + ' → ' + (to === null ? '已移除' : version(to));
   });
-  for (const [label, values] of [['待跑真实宿主回归', review], ['主分支拒绝加载', local], ['npm 正式包拒绝加载', live]]) {
+  for (const [label, values] of [['需独立复核的宿主', review], ['主分支拒绝加载', local], ['npm 正式包拒绝加载', live]]) {
     if (!Array.isArray(values)) throw new Error('Invalid versions');
     const items = values.map(version);
     if (items.length) facts.push(label + ' ' + items.slice(-12).join('、') + (items.length > 12 ? ' 等共 ' + items.length + ' 项' : ''));
+  }
+  for (const { key, target, groups } of snapshot.faults ?? []) {
+    const [label, host, os, ...extra] = key.split('/');
+    if (extra.length || !['main', 'latest', 'next'].includes(label) ||
+        !['windows-latest', 'ubuntu-latest'].includes(os) || !Array.isArray(groups) || !groups.length ||
+        groups.some(g => !['base', 'json', 'web', 'workspace', 'admission'].includes(g))) {
+      throw new Error('Invalid regression finding');
+    }
+    facts.push(label + ' ' + version(target.version) + ' · DSH ' + version(host) + ' · ' + os + ' · ' + groups.join(', '));
   }
   return facts.concat(connectorNextFacts(snapshot.connectorNext));
 }
@@ -59,6 +69,9 @@ function hostFacts(snapshot) {
 // A pending version should not force a new search on every poll.
 export function hostSignal(snapshot) {
   if (!snapshot) return '';
+  if (snapshot.channels) {
+    return createHash('sha256').update(JSON.stringify([snapshot.channels, snapshot.versions, snapshot.review])).digest('hex');
+  }
   hostFacts(snapshot);
   return createHash('sha256').update(JSON.stringify([snapshot.changes, snapshot.review])).digest('hex');
 }
@@ -116,7 +129,10 @@ function marketFaults(codes) {
   return faults;
 }
 
-const slots = testedHosts.flatMap(host => regions.map(region => host + '/' + region));
+function marketSlots(hosts) {
+  if (!Array.isArray(hosts) || !hosts.length || new Set(hosts).size !== hosts.length) throw new Error('Invalid market hosts');
+  return hosts.flatMap(host => regions.map(region => version(host) + '/' + region));
+}
 
 export function readCheckpoint(path, now = Date.now()) {
   const state = JSON.parse(readFileSync(path, 'utf8'));
@@ -139,9 +155,11 @@ export function readCheckpoint(path, now = Date.now()) {
   }
   // A previous matrix can lack both regions of a newly tested host. Keep
   // existing findings and timestamps, but require a complete market probe.
-  const { issues } = state.market;
+  if (state.host.pending) hostFacts(state.host.pending);
+  const { issues, hosts = testedHosts } = state.market;
+  const slots = marketSlots(hosts);
   if (!slots.some(key => Object.hasOwn(issues, key))) throw new Error('Missing market observations');
-  for (const host of testedHosts) {
+  for (const host of hosts) {
     const keys = regions.map(region => host + '/' + region);
     if (keys.every(key => !Object.hasOwn(issues, key))) {
       state.market.failed = true;
@@ -165,6 +183,10 @@ function restoreHistory({ core, history, directory, downloads, now }) {
       // GitHub timestamps have second precision. An upload cannot contain
       // an observation made after it was produced.
       const state = readCheckpoint(join(directory, String(index), 'state.json'), Math.min(now, createdAt + 999));
+      if (state.regression && (state.writer ?? state.regression.run?.id) !== String(runId)) {
+        state.regression.recheck = true;
+        core.warning('Regression checkpoint source mismatch. Rechecking all hosts.');
+      }
       readable.push({ state, index, createdAt, label });
       core.info('Checkpoint ' + label + ' host=' + state.host.at + ' market=' + state.market.at);
     } catch {
@@ -175,6 +197,7 @@ function restoreHistory({ core, history, directory, downloads, now }) {
   if (!latest) return {};
   const previous = { ...latest.state };
   const recheck = {};
+  if (previous.regression?.recheck) recheck.host = true;
   if (history.unavailable || latest.index !== 0 || latest.createdAt === readable[1]?.createdAt) {
     core.warning('Checkpoint order or latest state uncertain. Keeping known findings and checking both.');
     recheck.host = recheck.market = true;
@@ -194,8 +217,10 @@ function restoreHistory({ core, history, directory, downloads, now }) {
       // A later incomplete search may have recorded additional problems
       // even though it could not advance the last complete observation.
       if (kind === 'market' && current.failed) {
-        previous.market.issues = Object.fromEntries(slots.map(key =>
-          [key, [...new Set([...restored.issues[key], ...current.issues[key]])].sort()]));
+        const hosts = [...new Set([...(restored.hosts ?? testedHosts), ...(current.hosts ?? testedHosts)])];
+        if (restored.hosts || current.hosts) previous.market.hosts = hosts;
+        previous.market.issues = Object.fromEntries(marketSlots(hosts).map(key =>
+          [key, [...new Set([...(restored.issues[key] ?? []), ...(current.issues[key] ?? [])])].sort()]));
       }
       recheck[kind] = true;
       const reason = restored.at === current.at ? 'retry flag lost' :
@@ -205,6 +230,7 @@ function restoreHistory({ core, history, directory, downloads, now }) {
     core.info(kind + ' checkpoint ' + source.label + ' observed=' +
       (previous[kind].at ? new Date(previous[kind].at).toISOString() : 'none'));
   }
+  if (previous.regression && recheck.host) previous.regression.recheck = true;
   return { previous, recheck };
 }
 
@@ -225,12 +251,45 @@ export function planMonitor({ previous, event, upstream, now = Date.now(), reche
     // finished a few seconds after its scheduled minute.
     host: due('host', 1),
     market: due('market', 6),
-    signal: hostSignal(previous?.host.partial ?? previous?.host.snapshot),
+    signal: hostSignal(previous?.host.discovery ?? previous?.host.partial ?? previous?.host.snapshot),
   };
 }
 
 function validTime(at, since, now, previous) {
   return Number.isSafeInteger(at) && at >= since && at >= (previous?.at ?? 0) && at <= now;
+}
+
+export function discovery(plan) {
+  return { channels: plan.hostChannels, versions: plan.hosts.map(h => h.version), review: plan.review };
+}
+
+export function regressionEntry(plan, state, previous, now = Date.now()) {
+  if (!isDeepStrictEqual(state.run, plan.run) || state.run.mode !== 'monitor' || now < (previous?.at ?? 0)) {
+    throw new Error('Unexpected regression source');
+  }
+  const facts = discovery(plan);
+  const last = previous?.discovery ?? previous?.snapshot;
+  const changes = [];
+  if (last?.channels) for (const [channel, to] of Object.entries(facts.channels)) {
+    const from = last.channels[channel];
+    if (from !== to) changes.push({ channel, from, to });
+  }
+  const complete = state.outcomes.length === plan.rows.length &&
+    state.outcomes.every((o, i) => o.id === i && ['passed', 'failed'].includes(o.status)) &&
+    !state.errors.some(e => !['Matrix failure'].includes(e) && !e.startsWith('Unverified ')) &&
+    state.errors.filter(e => e.startsWith('Unverified ')).every(e => state.faults.some(f => e === 'Unverified ' + f.key));
+  const faults = state.faults.map(({ key, target, groups }) => ({ key, target: { version: target.version }, groups }));
+  const snapshot = { ...facts, changes, at: now, faults, local: [], live: [],
+    connectorNext: plan.channels.next ? { version: plan.channels.next.version, rejected: [] } : { error: 'unavailable' } };
+  hostFacts(snapshot);
+  if (complete) return { at: now, failed: false, snapshot };
+  // Keep the last complete time. Clear only findings whose exact slot passed.
+  let retained = previous?.snapshot ?? null;
+  if (retained?.faults) {
+    retained = { ...retained, faults: retained.faults.filter(({ key }) => !state.slots?.[key]?.pass) };
+  }
+  return { at: previous?.at ?? 0, failed: true, snapshot: retained,
+    discovery: facts, pending: snapshot, partial: previous?.partial };
 }
 
 export function observeHost({ previous, snapshot, result, since, now = Date.now() }) {
@@ -258,7 +317,8 @@ export function observeHost({ previous, snapshot, result, since, now = Date.now(
 
 // An observed negative result counts. Missing data never resets the clock
 // or resolves an outstanding finding in that host/region.
-export function observeMarket({ previous, reports, since, now = Date.now() }) {
+export function observeMarket({ previous, reports, since, now = Date.now(), hosts, run }) {
+  const slots = marketSlots(hosts ?? testedHosts);
   const issues = {};
   let failed = false;
   let at = now;
@@ -267,7 +327,7 @@ export function observeMarket({ previous, reports, since, now = Date.now() }) {
     const report = reports[host];
     try {
       const row = report[region];
-      if (report.host !== host || !validTime(report.at, since, now, previous) || typeof row.complete !== 'boolean') {
+      if ((run && !isDeepStrictEqual(run, report.run)) || report.host !== host || !validTime(report.at, since, now, previous) || typeof row.complete !== 'boolean') {
         throw new Error('Invalid report');
       }
       const faults = marketFaults(row.codes);
@@ -280,7 +340,7 @@ export function observeMarket({ previous, reports, since, now = Date.now() }) {
       issues[key] = previous?.issues[key] ?? [];
     }
   }
-  return { at: failed ? previous?.at ?? 0 : at, failed, issues };
+  return { at: failed ? previous?.at ?? 0 : at, failed, issues, ...(hosts ? { hosts } : {}) };
 }
 
 export function ageWarning(kind, entry, since, now = Date.now()) {
@@ -299,21 +359,23 @@ export function alertLines(kind, entry, since, now = Date.now()) {
   const stale = ageWarning(kind, entry, since, now);
   if (stale) lines.push(stale);
   if (host) {
+    if (entry.metadataOnly && entry.declarations) lines.push(...hostFacts(entry.declarations));
+    if (entry.pending) lines.push(...hostFacts(entry.pending));
     if (entry.partial) {
       lines.push(...hostFacts(entry.partial));
       for (const fact of connectorNextFacts(entry.snapshot?.connectorNext)) lines.push('上次有效检查显示，' + fact);
     } else if (entry.snapshot) lines.push(...hostFacts(entry.snapshot));
   } else {
-    for (const key of slots) {
+    for (const key of marketSlots(entry.hosts ?? testedHosts)) {
       const codes = marketFaults(entry.issues[key]);
       if (codes.length) lines.push('DSH ' + key + ' · ' + codes.map(code => messages[code]).join('、'));
     }
   }
-  return lines;
+  return [...new Set(lines)];
 }
 
 
-export function prepareMonitor({ core, history, directory, downloads, event, upstream, now = Date.now() }) {
+export function prepareMonitor({ core, savePrevious, history, directory, downloads, event, upstream, now = Date.now() }) {
   const { previous, recheck } = restoreHistory({ core, history, directory, downloads, now });
   if (!previous) core.warning('No usable checkpoint. Running both checks.');
   core.info('Native schedule delivery (3h diagnostic): ' + history.timing);
@@ -324,7 +386,9 @@ export function prepareMonitor({ core, history, directory, downloads, event, ups
   }
   const plan = planMonitor({ previous, event, upstream, now, recheck, log: message => core.info(message) });
   core.info(JSON.stringify({ host: plan.host, market: plan.market, lastHost: previous?.host.at, lastMarket: previous?.market.at }));
-  core.setOutput('previous', previous ? JSON.stringify(previous) : '');
+  // Keep the potentially large per-host checkpoint in a file, never in an environment variable.
+  if (!savePrevious) core.setOutput('previous', previous ? JSON.stringify(previous) : '');
+  else savePrevious(previous && (recheck.host || recheck.market) ? { ...previous, recheck } : previous ?? null);
   core.setOutput('started', String(now));
   for (const [key, value] of Object.entries(plan)) core.setOutput(key, String(value));
 }
@@ -332,26 +396,49 @@ export function prepareMonitor({ core, history, directory, downloads, event, ups
 export function hostEntry(env, now = Date.now()) {
   const previous = JSON.parse(env.PREVIOUS || 'null');
   if (env.HOST_RESULT === 'skipped') return previous?.host;
-  return observeHost({ previous: previous?.host, result: env.HOST_RESULT,
+  const result = observeHost({ previous: previous?.host, result: env.HOST_RESULT,
     snapshot: env.HOST_SNAPSHOT, since: Number(env.STARTED), now });
+  // The previous workflow calls this entry on rollback. Declaration checks
+  // have no evidence of recovery for real runtime failures.
+  const last = previous?.host;
+  if (last?.snapshot?.faults?.length || last?.pending?.faults?.length || previous?.regression?.faults?.length) {
+    return { ...last, failed: true, metadataOnly: true, declarations: result.snapshot };
+  }
+  return { ...result, metadataOnly: true };
 }
 
-export function recordMonitor({ env, directory, now = Date.now() }) {
-  const previous = JSON.parse(env.PREVIOUS || 'null');
+export function recordMonitor({ env, directory, now = Date.now(), plan, regression,
+  previous = JSON.parse(env.PREVIOUS || 'null') }) {
   const started = Number(env.STARTED);
-  const state = { schema: 2, since: previous?.since ?? started, host: hostEntry(env, now), market: previous?.market };
-  if (env.MARKET_RESULT !== 'skipped') {
+  const state = { schema: 2, since: previous?.since ?? started, host: previous?.host,
+    market: previous?.market, regression: previous?.regression };
+  if (env.MODE === 'monitor' && env.GITHUB_RUN_ID) state.writer = env.GITHUB_RUN_ID;
+  if (plan && regression) {
+    state.host = regressionEntry(plan, regression, previous?.host, now);
+    state.regression = regression;
+  } else if (env.MODE === 'monitor') {
+    state.host = { at: 0, snapshot: null, ...previous?.host, failed: true };
+  } else state.host = hostEntry(env, now);
+  if (env.MARKET_RESULT !== 'skipped' || !state.market || env.MARKET_DUE === 'true') {
     const reports = {};
-    for (const host of testedHosts) {
+    const hosts = plan?.hosts.map(h => h.version) ?? previous?.market?.hosts;
+    for (const host of hosts ?? testedHosts) {
       try {
-        reports[host] = JSON.parse(readFileSync(directory + '/dsh-market-' + host + '/observation.json', 'utf8'));
+        const prefix = plan ? 'dsh-market-' + plan.run.attempt + '-' : 'dsh-market-';
+        reports[host] = JSON.parse(readFileSync(join(directory, prefix + host, 'observation.json'), 'utf8'));
       } catch {
         // A failed install, timeout or missing artifact is an incomplete probe.
       }
     }
-    state.market = observeMarket({ previous: previous?.market, reports, since: started, now });
+    state.market = observeMarket({ previous: previous?.market, reports, since: started, now, hosts, run: plan?.run });
   }
   if (!state.host || !state.market) throw new Error('Missing initial probe');
+  for (const kind of ['host', 'market']) {
+    if (state[kind].failed && (previous?.recheck?.[kind] || previous?.[kind]?.historyGap)) {
+      state[kind] = { ...state[kind], historyGap: true };
+    }
+  }
+  if (!state.regression) delete state.regression;
   return state;
 }
 
@@ -370,6 +457,19 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
   const existing = list.find(i => !i.pull_request && i.user?.login === bot && i.body?.startsWith(marker + '\n'));
   const link = '[检查记录](https://github.com/' + repo.owner + '/' + repo.repo + '/actions/runs/' + runId + ')';
   const issue = { ...repo, issue_number: existing?.number };
+  // Leave the original incident untouched after losing history. Only send
+  // validated current observations and deduplicate the pending update.
+  const lacksEvidence = entry.failed && (!entry.at || entry.historyGap) ||
+    host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(existing?.body ?? '');
+  if (existing?.state === 'open' && lacksEvidence) {
+    const message = '<!-- dsh-monitor-pending -->\n暂未完成复核，保留原有故障。\n' +
+      lines.map(line => '- ' + line).join('\n') + '\n\n';
+    const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 });
+    const last = comments.findLast(c => c.user?.login === bot);
+    if (last?.body?.startsWith(message)) return 'quiet';
+    await issues.createComment({ ...issue, body: message + link });
+    return 'pending';
+  }
   if (!lines.length) {
     if (existing?.state !== 'open') return 'quiet';
     const recovery = host ? '宿主检查正常。原生定时记录单独诊断，补跑也计入有效检查。' : '市场默认搜索检查已恢复正常。';

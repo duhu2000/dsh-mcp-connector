@@ -79,6 +79,7 @@
     "registry:validate": "node scripts/probe-connector.mjs catalog/catalog.json --validate-only",
     "dev:ui": "node scripts/ui-harness.mjs",
     "market:check": "node scripts/check-market-registration.mjs",
+    "release:preflight": "node scripts/dsh-release.mjs",
     "host:check": "node scripts/check-dsh-hosts.mjs",
     "market:visibility": "node --experimental-transform-types scripts/check-market-visibility.mjs",
     "market:rank:live": "node scripts/check-market-search-rank.mjs --strict",

@@ -16,17 +16,15 @@ test('short npm outages are bounded, not successful observations', async () => {
   assert.equal(calls, 3);
 });
 
-test('parallel workflow is isolated from notifications, publishing and fixed checks', () => {
+test('shared read-only matrix has no schedule, publisher or second history writer', () => {
   const read = file => readFileSync(new URL('../.github/workflows/' + file + '.yml', import.meta.url), 'utf8');
-  const shadow = read('dsh-regression');
-  assert.doesNotMatch(shadow, /issues:|id-token:|: write|secrets\.|pull_request_target|npm publish|dsh-monitor-state-v2/);
-  assert.match(shadow, /fail-fast: false/);
-  assert.match(shadow, /fromJSON\(needs\.plan\.outputs\.matrix\)/);
-  assert.match(shadow, /always\(\)/);
-  assert.match(shadow, /dsh-regression-row-\${{ github.run_attempt }}-\${{ matrix.id }}/);
-  assert.match(shadow, /dsh-regression-state-v1/);
-  assert.match(shadow, /push:\s+branches: \[main\]/);
-  assert.doesNotMatch(shadow, /feat\/\*\*/);
-  for (const name of ['release', 'ci', 'dsh-monitor']) assert.doesNotMatch(read(name), /dsh-regression/);
-  assert.match(read('ci'), /needs: \[test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install\]/);
+  const matrix = read('dsh-regression');
+  assert.doesNotMatch(matrix, /issues:|id-token:|: write|secrets\.|pull_request_target|npm publish|dsh-monitor-state-v2/);
+  assert.match(matrix, /fail-fast: false/);
+  assert.match(matrix, /fromJSON\(inputs\.matrix\)/);
+  assert.match(matrix, /workflow_call:/);
+  assert.match(matrix, /dsh-regression-row-\${{ github.run_attempt }}-\${{ matrix.id }}/);
+  assert.doesNotMatch(matrix, /schedule:|push:|dsh-regression-state/);
+  for (const name of ['ci', 'dsh-monitor']) assert.match(read(name), /uses: .\/.github\/workflows\/dsh-regression.yml/);
+  assert.match(read('ci'), /needs: \[test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install, plan, host-summary\]/);
 });

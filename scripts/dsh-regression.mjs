@@ -9,6 +9,9 @@ const identity = (row) => ({ target: row.target, integrity: row.integrity, group
 
 function alreadyChecked(slot, row) {
   if (!slot?.pass || slot.fault || !slot.source || slot.source.mode !== 'monitor') return false;
+  const { id, attempt, number, sha } = slot.source;
+  if (!/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(attempt) || !/^[a-f0-9]{40}$/.test(sha) ||
+      !Number.isSafeInteger(number) || number <= 0 || number > row.run.number) return false;
   // A push runs full CI. For periodic discovery, keep the original main
   // observation (including its SHA); never attribute it to a later commit.
   if (row.target.kind === 'main' && slot.pass.target?.kind === 'main') {
@@ -23,7 +26,7 @@ function published(pkg) {
   return { kind: 'npm', version: pkg.version, integrity: integrityOf(pkg), requirements: requirements(pkg) };
 }
 
-// The checkpoint belongs only to the parallel monitor. Never treat it as
+// The checkpoint belongs only to the monitor. Never treat it as
 // evidence for a full run, even when the version numbers happen to match.
 export function planRun({ scan, candidate, run, packages = {}, previous, suite, pr }) {
   const monitor = run.mode === 'monitor';
@@ -33,6 +36,8 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
     throw new Error('Older monitor run cannot supersede the current checkpoint');
   }
   const slots = { ...prior?.slots };
+  // A partial or recovered checkpoint may retain faults but cannot grant passes.
+  if (prior?.recheck) for (const [key, slot] of Object.entries(slots)) slots[key] = { fault: slot.fault };
   const errors = [...scan.errors];
   const rows = [];
   const rejected = [];
@@ -66,7 +71,7 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
     if (needed.length) rows.push({ ...row, labels: needed, id: rows.length });
   }
   return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog,
-    hosts: scan.hosts, legacy: scan.legacy, review: scan.review, suite };
+    hostChannels: scan.channels, hosts: scan.hosts, legacy: scan.legacy, review: scan.review, suite };
 }
 
 function verify(row, report) {
@@ -74,8 +79,11 @@ function verify(row, report) {
       !/^[a-f0-9]{64}$/.test(report.content) || !report.node ||
       !same(componentsFor(row), report.components) ||
       !same(row.groups, report.results.map(item => item?.group))) return { status: 'incomplete' };
-  const failed = report.results.filter(r => r.ok !== true || !checkCases(r.group, row.version, r.names));
-  return failed.length ? { status: 'failed', groups: failed.map(r => r.group) } : { status: 'passed' };
+  const failed = report.results.filter(r => r.ok === false && !r.incomplete);
+  const incomplete = report.results.some(r => r.incomplete ||
+    r.ok !== false && (r.ok !== true || !checkCases(r.group, row.version, r.names)));
+  if (failed.length) return { status: 'failed', groups: failed.map(r => r.group), ...(incomplete && { incomplete }) };
+  return { status: incomplete ? 'incomplete' : 'passed' };
 }
 
 export function summarize(plan, reports, packages = {}, matrixStatus = 'success') {
@@ -104,6 +112,7 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
     const outcome = valid && matches.length === 1 && ['success', 'failure'].includes(matrixStatus)
       ? verify(row, matches[0]) : { status: 'incomplete' };
     outcomes.push({ id, ...outcome });
+    if (outcome.incomplete) errors.push('Incomplete row ' + id);
     for (const label of row.labels) {
       const key = keyOf(label, row);
       if (seen.has(key)) errors.push('Duplicate ' + key);
@@ -115,6 +124,15 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
       } else {
         slots[key] = { fault: { key, target: row.target, groups: outcome.groups } };
       }
+    }
+  }
+  // A failed matrix with no failed or missing row is not a complete observation.
+  // Keep previous incidents until the infrastructure failure is resolved.
+  if (monitor && matrixStatus === 'failure' && outcomes.every(o => o.status === 'passed')) {
+    for (const row of rows) for (const label of row.labels) {
+      const key = keyOf(label, row);
+      slots[key] = { fault: plan.slots[key]?.fault };
+      outcomes[row.id] = { id: row.id, status: 'incomplete' };
     }
   }
   // Even a zero-work poll must account for both platforms of every target.

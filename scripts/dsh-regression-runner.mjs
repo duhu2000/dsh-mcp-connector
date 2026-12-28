@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connector, host, requirements } from './check-dsh-hosts.mjs';
+import { readTap } from './dsh-tap.mjs';
 import { groupsFor } from './dsh-host-plan.mjs';
 
 const repo = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
@@ -64,9 +65,13 @@ export function checkTarget(directory, root, target) {
   for (const file of ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/session-injection.js']) {
     const path = join(root, file);
     assert.equal(realpathSync(path), path);
-    hash.update(readFileSync(path));
+    hash.update(readFileSync(path, 'utf8').replaceAll('\r\n', '\n'));
   }
   return hash.digest('hex');
+}
+
+export function checkoutContent(candidate) {
+  return checkTarget(null, repo, { kind: 'main', version: candidate.version });
 }
 
 export function componentsFor(row) {
@@ -103,12 +108,8 @@ function installTests(root, groups) {
 }
 
 export function readResults(result, group, version) {
-  const tap = result.stdout ?? '';
-  const names = [...tap.matchAll(/^\s*ok \d+ - (.+)$/gm)].map(match => match[1].trim());
-  const ok = result.status === 0 && !result.signal && !result.error &&
-    ['fail', 'cancelled', 'skipped', 'todo'].every(k => new RegExp('^# ' + k + ' 0\\r?$', 'm').test(tap)) &&
-    Number(/^# tests (\d+)/m.exec(tap)?.[1]) === names.length && checkCases(group, version, names);
-  return { group, names, ok };
+  const { names, ok } = readTap(result, names => checkCases(group, version, names));
+  return { group, names, ok: ok === true, ...(ok === null && { incomplete: true }) };
 }
 
 export function runRow(row, fixture) {

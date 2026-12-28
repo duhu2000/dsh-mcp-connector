@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import semver from 'semver';
-import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
+import { cases, upcomingRCs } from '../fixtures/dsh-releases.mjs';
 import { testedHosts } from '../scripts/check-dsh-hosts.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { planRun, summarize } from '../scripts/dsh-regression.mjs';
@@ -11,7 +11,7 @@ const candidate = JSON.parse(readFileSync(new URL('../package.json', import.meta
 const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
 const pkg = { ...candidate, dist: { integrity } };
 const packages = { latest: pkg, next: pkg };
-const run = { id: '100', attempt: '1', sha: 'a'.repeat(40), mode: 'monitor' };
+const run = { id: '100', number: 1, attempt: '1', sha: 'a'.repeat(40), mode: 'monitor' };
 const [nextRC, followingRC, finalRC] = upcomingRCs('0.4.0', 3);
 const [backfill] = upcomingRCs('0.3.0', 1);
 const platformPairs = testedHosts.length * 2;
@@ -23,18 +23,6 @@ function scan(extra = []) {
     versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }, candidate);
 }
 const plan = (options = {}) => planRun({ scan: scan(), candidate, run, packages, suite: 'a', ...options });
-const cases = {
-  base: ['DSH MCP client and connector agree', 'DSH composes the connector bundle without a version exemption',
-    'session tools are hidden', 'installed DSH bridge:', 'real Host → Streamable HTTP:'],
-  workspace: ['real DSH first tool declaration', 'real DSH updates project and activated tools on root changes and JSONL resume',
-    'real DSH never sends revoked declarations', 'real DSH keeps explicit ownership for nested and shared roots',
-    'resource removal, subdirectory access and project switch', ...Array.from({ length: 12 }, (_, i) => 'other ' + i)],
-  json: ['startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
-    'shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON',
-    'session write lock: concurrent Hosts recover after a writer exits (dsh)',
-    ...Array.from({ length: 142 }, (_, i) => 'session allowlist ' + i)],
-  web: ['DSH Connection admits signed browser sessions on the bind IP and configured hosts'],
-};
 function reports(p) {
   return p.rows.map(row => ({ row: structuredClone(row), node: '24.22.3', content: 'a'.repeat(64),
     components: ['app-boot', 'tools', 'scope', 'mcp-client', ...(row.groups.includes('workspace')

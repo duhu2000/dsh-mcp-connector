@@ -31,6 +31,7 @@ export function integrityOf(pkg) {
 
 export function planHosts(metadata, candidate, previous = {}) {
   const { tags } = readChannels(metadata);
+  const channels = Object.fromEntries(['latest', 'next', 'alpha'].map(k => [k, metadata['dist-tags'][k] ?? null]));
   validateConnector(candidate);
   const catalog = {};
   const hosts = [];
@@ -76,5 +77,5 @@ export function planHosts(metadata, candidate, previous = {}) {
   }
   const matrix = hosts.flatMap(({ version, integrity, groups }) =>
     platforms.map(os => ({ version, integrity, os, groups })));
-  return { catalog, hosts, legacy, review, changed, errors, matrix };
+  return { catalog, channels, hosts, legacy, review, changed, errors, matrix };
 }
