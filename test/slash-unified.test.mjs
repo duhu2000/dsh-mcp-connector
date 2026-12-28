@@ -51,11 +51,11 @@ test('all four actions distinguish empty public groups from unknown selectors wi
   assert.equal(catalog.groups[0].canActivate, false);
 });
 
-test('six stable groups round trip across locales, merge market and eligible legacy members, and hide inaccessible ones', async t => {
-  const ids = ['film', 'research', 'coding', 'crawler', 'media', 'knowledge'];
-  const zh = ['@影视', '@科研', '@编程', '@爬虫', '@媒体', '@知识'];
-  const english = ['@film', '@research', '@dev', '@crawl', '@media', '@knowledge'];
-  const records = ['tmdb', 'pubmed', 'repomix', 'scrapling', 'yt-dlp', 'qmd', 'film-studio', 'crawl4ai', 'rsshub'].map(n => record(n));
+test('stable domain groups round trip across locales, merge market and eligible legacy members, and hide inaccessible ones', async t => {
+  const ids = ['film', 'research', 'coding', 'crawler', 'media', 'knowledge', 'social'];
+  const zh = ['@影视', '@科研', '@编程', '@爬虫', '@媒体', '@知识', '@社媒'];
+  const english = ['@film', '@research', '@dev', '@crawl', '@media', '@knowledge', '@social'];
+  const records = ['tmdb', 'pubmed', 'repomix', 'scrapling', 'yt-dlp', 'qmd', 'trendradar', 'bilibili-mcp', 'youtube-intelligence', 'everything-down', 'film-studio', 'crawl4ai', 'rsshub'].map(n => record(n));
   records.push(record('market', { connectorId: 'm' }), record('dramaclaw', { hidden: true }), record('private', { connectorId: 'm', hidden: true }));
   for (const locale of ['zh-CN', 'en']) {
     const f = fixture(t, records, { translator: createTranslator(locale, { en: EN_DICTIONARY }), descriptors: [{ id: 'm', category: '影视' }] });
