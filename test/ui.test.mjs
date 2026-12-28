@@ -507,6 +507,10 @@ test('授权和本地启动错误不追加 API Key、JSON 或 URL 建议', () =>
   }
   assert.match(guide('fetch failed'), /检查网络/);
   assert.match(guide('JSON 格式错误'), /检查引号/);
+  const consent = guide('更新配置失败，已保留原连接和配置: insecure private-network HTTP requires explicit confirmation: http://100.96.1.2/mcp');
+  assert.match(consent, /勾选明文 HTTP 风险确认/);
+  assert.match(consent, /"allowInsecurePrivateNetwork": true/);
+  assert.match(guide('url protocol not allowed'), /请使用 HTTPS/);
 });
 
 test('连接说明明确区分 CLI 授权、运行位置与权限，不把 none 宣传为免授权', () => {
@@ -733,13 +737,14 @@ test('手动配置支持 stdio 并区分 URL 与本地进程字段', () => {
   assert.match(uiSource, /Host 已完成 stdio 初始化，但该 Server 当前没有可展示的工具/);
 });
 
-test('局域网明文 HTTP 需用户显式确认且告知限定范围', () => {
+test('内网和 CGNAT 明文 HTTP 需用户显式确认且告知限定范围', () => {
   assert.match(uiSource, /id="cfg-allow-insecure-lan" type="checkbox"/);
-  assert.match(uiSource, /接受 HTTP 传输可被同网段监听或篡改的风险/);
-  assert.match(uiSource, /10\/8、172\.16\/12、192\.168\/16 和 IPv6 ULA/);
+  assert.match(uiSource, /接受明文 HTTP 可能被监听或篡改的风险/);
+  assert.match(uiSource, /10\/8、172\.16\/12、192\.168\/16、IPv6 ULA 和 100\.64\.0\.0\/10/);
+  assert.match(uiSource, /仅凭 IP 无法确认流量经过 Tailscale/);
   assert.match(uiSource, /allowInsecurePrivateNetwork: transport !== 'stdio'/);
   assert.match(uiSource, /private-network HTTP requires explicit confirmation/);
-  assert.match(uiSource, /局域网 HTTP 风险已确认/);
+  assert.match(uiSource, /明文 HTTP 风险已确认/);
 });
 
 test('连接、健康检查与工具加载均有有限超时和可重试提示', () => {

@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyConnectionError, validateConnectionRecord } from '../lib/mcp-validation.js';
+import { failureAction } from '../lib/diagnostics.js';
 
 test('CLI 授权诊断优先于 Host 通用初始化错误，未知原因不猜测', () => {
   const wrapped = new Error('initial tool synchronization failed', {
@@ -159,6 +160,31 @@ test('连接错误将 DNS 解析失败转为可操作提示', () => {
   const result = classifyConnectionError(new TypeError('fetch failed', { cause }));
   assert.equal(result.kind, 'dns');
   assert.match(result.message, /域名解析失败/);
+});
+
+test('代理连接/认证失败归类为代理问题，不误报为目标服务故障', () => {
+  const auth = classifyConnectionError(new TypeError('fetch failed', {
+    cause: Object.assign(new Error('Proxy CONNECT failed with HTTP 407'), { code: 'ERR_PROXY_CONNECT', statusCode: 407 }),
+  }));
+  assert.equal(auth.kind, 'proxy-policy');
+  assert.equal(auth.code, 'ERR_PROXY_CONNECT');
+  assert.match(auth.message, /代理/);
+  assert.match(auth.message, /407/);
+
+  const refused = classifyConnectionError(new TypeError('fetch failed', {
+    cause: Object.assign(new Error('Proxy connection failed'), {
+      code: 'ERR_PROXY_CONNECT',
+      cause: Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:9'), { code: 'ECONNREFUSED' }),
+    }),
+  }));
+  assert.equal(refused.kind, 'proxy-policy');
+  assert.equal(refused.code, 'ERR_PROXY_CONNECT');
+  assert.match(refused.message, /代理/);
+  assert.doesNotMatch(refused.message, /目标服务拒绝连接/);
+
+  const t = (message) => message;
+  assert.match(failureAction(t, 'ERR_PROXY_CONNECT'), /代理/);
+  assert.notEqual(failureAction(t, 'ERR_PROXY_CONNECT'), failureAction(t, 'network'));
 });
 
 test('stdio 启动错误区分命令缺失、退出码与启动超时', () => {

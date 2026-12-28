@@ -179,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.134（2026-12-24）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.136（2026-12-27）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -202,13 +202,18 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 重复执行安装命令即可升级。安装或升级后需完全退出并重启 DeepSeek Harness Desktop；使用 `dsh web` 时需先停止原进程再启动，`EADDRINUSE 127.0.0.1:3080` 表示已有实例正在运行。
 
-### 升级到 0.2.134
+### 升级到 0.2.136
 
-在 DSH `0.4.0-alpha.1` 中，进入项目子目录后仍可使用当前项目的 MCP 工具。多个工作区共用目录时，工具权限取决于会话所属的工作区和当前目录。仅切换目录不会获得其他工作区的项目工具。
+如果 DSH `0.4.0-alpha.2`、`0.4.0-alpha.3` 或 `0.4.0-rc.1` 因 MCP 客户端版本不匹配而跳过连接器，请升级到 `0.2.136` 并重启 DSH。无需设置版本豁免。`0.4.0-alpha.1` 仍受支持。
+
+如果自建连接通过 Tailscale 设备 IP 使用明文 HTTP，请先核实目标设备和网络路径，再在手动配置中勾选风险确认，或在对应的 JSON 条目中设置 `"allowInsecurePrivateNetwork": true`。使用 MagicDNS 域名时仍需 HTTPS。
+
+首次连接 stdio 服务时，若 Host 尚未确认工具注册状态，界面会提示等待。自动刷新结束后仍未发现工具时，可继续等待，或查看 Host 日志后重新连接。
 
 - 先备份配置和本机存储。共用同一存储的 Desktop 和 Web 实例请统一升级、完全退出并重启。脱敏导出不含会话名单，导入后请重新选择会话。本机快照会恢复原名单，可能重新授予已撤销的访问权。
+- 在已实测的 DSH 0.4 预览版中，进入项目子目录后仍可使用当前项目的 MCP 工具。多个工作区共用目录时，工具权限取决于会话所属的工作区和当前目录。仅切换目录不会获得其他工作区的项目工具。
 - 核对 `serverName`。DSH 仅支持 1 至 32 个英文字母、数字、下划线或连字符。旧记录不合规时会保留，但启动时会跳过。可保留显示名，换用合规且唯一的标识重新配置，再核对工作区、治理规则和会话名单。
-- 远程目录下载仍支持代理。从 URL 安装定义以及远端连接的校验、工具发现、OAuth 和旧版 SSE 桥接会校验公网目标。代理路径无法验证最终地址时，请求会被拒绝，不会自动改为直连。仅在网络策略允许时，为相应域名设置 `NO_PROXY`。
+- 远程目录下载仍支持代理。从 URL 安装定义以及远端连接的校验、工具发现、OAuth 和旧版 SSE 桥接会校验公网目标。远端来源连接的受限出站默认拒绝命中环境代理的请求；只有本机用户或部署管理员在运行环境中显式设置 `DSH_MCP_CONNECTOR_TRUST_ENV_PROXY=1` 时，才信任运行环境选出的 HTTP(S) 代理：连接器先在本地解析并校验目标地址，再让代理通过 CONNECT 连接已校验的 IP，TLS 仍按原域名校验证书。校验通过的多个地址会依次尝试（网络错误或代理 502/503/504）；代理认证或策略拒绝（407/403）立即失败且不重试。开启期间的信任适用于运行环境为各次请求选出的所有适用代理，包括之后更换的代理及其上游节点；连接器无法核实代理最终连接的地址。SOCKS 等不支持的代理会被拒绝，且不会自动改为直连。仅在网络策略允许时，为相应域名设置 `NO_PROXY`。
 
 ## 使用
 
@@ -263,9 +268,9 @@ Bundle 默认配置位于 `cordis.patch.yml`：
 
 `catalogUrl` 默认通过 jsDelivr CDN 读取公共 [dsh-mcp-connector-registry](https://github.com/duhu2000/dsh-mcp-connector-registry)，支持 ETag/TTL 缓存；主源失败时自动尝试 GitHub raw 备用源，再回退到上次缓存或随包内置目录。jsDelivr 的分支 URL 可能存在缓存延迟，因此 Registry 合并后的新卡片不保证秒级出现。需要离线/私有模式时可将 `catalogUrl` 显式设为空字符串；显式配置其他目录 URL 时不会自动切换到公共备用源。
 
-远程目录请求（包括备用源）支持 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式；同时存在时小写变量优先，未设置 `HTTPS_PROXY` 时 HTTPS 请求使用 `HTTP_PROXY`。代理地址须为 HTTP(S) URL；需要直连的目标可加入 `NO_PROXY`（例如 `localhost,127.0.0.1`）。Node.js 20+ 无需添加 `--use-env-proxy`；此行为不会修改 Host 的全局 fetch dispatcher 或 MCP 传输配置。
+远程目录请求（包括备用源）支持 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式；同时存在时小写变量优先，未设置 `HTTPS_PROXY` 时 HTTPS 请求使用 `HTTP_PROXY`。代理地址须为 HTTP(S) URL；需要直连的目标可加入 `NO_PROXY`（例如 `localhost,127.0.0.1`）。远端来源连接的受限出站请求默认拒绝命中环境代理；只有本机运行环境显式设置 `DSH_MCP_CONNECTOR_TRUST_ENV_PROXY=1` 才启用经 HTTP(S) 代理的受限出站。该开关只从本机运行环境读取（旧版 SSE 桥接子进程亦同），远程定义不能开启；仅精确值 `1` 生效，未设置、设为 `0`/其他值或关闭后立即恢复默认拒绝且不回退直连。开启后连接器在本地解析并校验目标，通过 CONNECT 将代理连接到已校验的 IP，仍按原域名校验 TLS 证书；校验通过的多个地址按顺序尝试（网络错误或代理 502/503/504 才换下一个，407/403 等认证或策略拒绝立即失败），SOCKS 等不支持的代理会被拒绝。开启期间的信任适用于运行环境为各次请求选出的所有适用代理，包括之后更换的代理及其上游节点；连接器无法核实代理最终连接的地址，请只在你信任该代理会执行同等公网地址约束时开启。Node.js 20+ 无需添加 `--use-env-proxy`；此行为不会修改 Host 的全局 fetch dispatcher 或 MCP 传输配置。
 
-代理变量必须存在于正在运行的 DSH 进程中。修改后请完全退出并重启 DSH Desktop，或从已设置变量的终端启动 `dsh web`；修改 Windows 用户环境变量不会更新已有进程。连接器不会读取系统代理设置，也不会猜测本机代理地址。
+代理变量与 `DSH_MCP_CONNECTOR_TRUST_ENV_PROXY` 必须存在于正在运行的 DSH 进程中。修改或关闭后请完全退出并重启 DSH Desktop，或从已设置变量的终端启动 `dsh web`；修改 Windows 用户环境变量不会更新已有进程。连接器不会读取系统代理设置，也不会猜测本机代理地址。
 
 `entryLocation` 控制入口出现在哪里，取值为 `both`（默认：侧栏图标与设置页的快捷打开按钮都可用）、`sidebar`（只保留侧栏图标，设置页不提供打开按钮）、或 `settings`（隐藏侧栏图标，只从设置页进入）。三档都至少保留一处入口，避免面板变得无法打开。传给插件配置的非法值会被 schema 拒绝，而不是静默接受。
 
@@ -300,7 +305,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 项目 | 当前边界 |
 |---|---|
 | 宿主与运行时 | DSH Desktop / `web` profile，Node.js 20+ |
-| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列仅支持 `0.4.0-alpha.1`，已使用该版本的 npm 宿主包验证。 |
+| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列的版本预检范围为 `>=0.4.0-alpha.1 <0.5.0-0`。已实测 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3` 和 `0.4.0-rc.1`。范围内的其他版本仍需验证。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio；原生导入 `type: "sse"`，插件自动适配宿主 |
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
@@ -324,7 +329,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.134`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.134](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.134)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.136`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.136](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.136)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。
@@ -337,7 +342,7 @@ stdio 传输的架构、透传边界与安全约束见 [docs/STDIO-SUPPORT.md](d
 - 凭证只持久化在本机 DSH storage 边界：连接记录使用 storage domain，OAuth 轮换凭据同步保存到 `$DSH_HOME/storages/mcp_connector_grants_v1`。该目录为 0700、文件为 0600；凭证不进入市场目录、Git 仓库、页面、日志或对话历史。
 - 市场 Key/Token 校验失败时不写入 storage domain；鉴权、超时、DNS、TLS/网络错误会分类提示。
 - 未检查或 Host 状态不可见时显示“状态未知”，不会冒充健康；健康摘要与最近成功时间当前只保留在插件进程内。
-- 外部 URL 默认仅允许 HTTPS，HTTP 默认仅允许回环地址。用户自建连接可在明确风险确认后放行 RFC1918 IPv4 / RFC4193 IPv6 ULA 字面量；域名、公网 HTTP、链路本地与云元数据地址仍拒绝。
+- HTTP 默认仅允许回环地址。自建连接可逐条确认风险，允许私有 IP（RFC1918 IPv4、IPv6 ULA）或 CGNAT 共享地址（`100.64.0.0/10`，如 Tailscale 设备 IP）使用明文 HTTP。该选项不放行域名、公网 IP、链路本地、云元数据和 Tailscale 保留服务地址。详见[配置说明](docs/USER-GUIDE.md#62-手动配置)。
 - 远程目录/描述响应限制 2 MiB，Web API 请求限制 1 MiB；原始 JSON 在归一化前扫描凭据字段。
 - 完整覆盖 Streamable HTTP 与 stdio；旧 `sse` 配置在导入/恢复时归一为 Streamable HTTP。重启恢复 stdio 连接时使用透明的启动保护进程包装原命令，`env/cwd` 与持久化记录保持不变；工具注册和正式执行仍由 `@deepseek-ai/dsh-mcp-client` 负责。
 - 恢复连接的 `server/discover`、`initialize` 与首次 `tools/list`（含分页）按 `requestTimeoutMs` 限时，最长每次 15 秒；超时结束该连接的子进程，而不是让可选 MCP 卡住 Host 启动。连接保持启用，首次发现完成后的请求仍使用 Host 原有超时。
