@@ -2,6 +2,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { validateConnector, rejects, requirements } from './check-dsh-hosts.mjs';
 import { integrityOf, groupsFor, platforms } from './dsh-host-plan.mjs';
 import { checkCases, componentsFor } from './dsh-regression-runner.mjs';
+import { confirmedFailure } from './dsh-tap.mjs';
 
 const labels = ['latest', 'next'];
 const keyOf = (label, row) => [label, row.version, row.os].join('/');
@@ -79,7 +80,7 @@ function verify(row, report) {
       !/^[a-f0-9]{64}$/.test(report.content) || !report.node ||
       !same(componentsFor(row), report.components) ||
       !same(row.groups, report.results.map(item => item?.group))) return { status: 'incomplete' };
-  const failed = report.results.filter(r => r.ok === false && !r.incomplete);
+  const failed = report.results.filter(confirmedFailure);
   const incomplete = report.results.some(r => r.incomplete ||
     r.ok !== false && (r.ok !== true || !checkCases(r.group, row.version, r.names)));
   if (failed.length) return { status: 'failed', groups: failed.map(r => r.group), ...(incomplete && { incomplete }) };

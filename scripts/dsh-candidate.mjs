@@ -2,6 +2,7 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { planRun, summarize } from './dsh-regression.mjs';
 import { legacyEvidence } from './dsh-legacy-result.mjs';
 import { platforms } from './dsh-host-plan.mjs';
+import { confirmedFailure } from './dsh-tap.mjs';
 
 export const repository = 'duhu2000/dsh-mcp-connector';
 const identity = ({ version, integrity, groups }) => ({ version, integrity, groups });
@@ -52,7 +53,7 @@ export function withdrawn(input, data) {
 
 // Reconstruct all expected rows from fresh metadata. No fields from a different
 // report can fill gaps in this one. Moving dist-tags do not change the contract.
-export function decideReport(input, meta, data) {
+export function hostEvidence(input, meta, data) {
   try { validPlan(input); } catch { return 'stop'; }
   if (!trustedSource(input, meta) || !data || !Array.isArray(data.reports)) return 'retest';
   const run = { mode: 'main', sha: input.sha, id: String(meta.id), number: meta.run_number, attempt: String(meta.run_attempt) };
@@ -61,7 +62,7 @@ export function decideReport(input, meta, data) {
   if (data.files !== files || !files || !dependencies || !suite) return 'retest';
   // A confirmed failure for this commit is not a cache miss, even after a new host appears.
   const failed = data.reports.some(r => r && same(r.row?.run, run) && r.row.target?.sha === input.sha &&
-    Array.isArray(r.results) && r.results.some(t => t?.ok === false && !t.incomplete));
+    Array.isArray(r.results) && r.results.some(confirmedFailure));
   const plan = planRun({ scan, candidate, run, suite });
   const legacy = legacyResult(plan, data.legacy);
   if (failed || legacy === 'failed') return 'stop';
@@ -69,13 +70,18 @@ export function decideReport(input, meta, data) {
   if (data.suite !== suite || data.dependencies !== dependencies || legacy !== 'passed' ||
       !Array.isArray(data.hosts) || !Array.isArray(data.legacyHosts) ||
       !same([...data.hosts, ...data.legacyHosts].map(h => h && identity(h)), requirements(scan))) return 'retest';
-  const currentRelease = String(meta.id) === input.releaseRun && meta.status === 'in_progress';
-  if (!currentRelease && (meta.status !== 'completed' || meta.conclusion !== 'success')) return 'retest';
   const content = input.content ?? data.reports[0]?.content;
   if (!content || data.reports.some(r => r?.content !== content)) return 'retest';
   if (data.status !== 'success' || typeof data.node !== 'string' || !/^24\.\d+\.\d+$/.test(data.node) ||
       input.node && input.node !== data.node || data.reports.some(r => r?.node !== data.node)) return 'retest';
-  return summarize(plan, data.reports, {}, data.status).ok ? 'reuse' : 'retest';
+  return summarize(plan, data.reports, {}, data.status).ok ? 'passed' : 'retest';
+}
+
+export function decideReport(input, meta, data) {
+  const evidence = hostEvidence(input, meta, data);
+  if (evidence !== 'passed') return evidence;
+  const currentRelease = String(meta.id) === input.releaseRun && meta.status === 'in_progress';
+  return currentRelease || (meta.status === 'completed' && meta.conclusion === 'success') ? 'reuse' : 'retest';
 }
 
 export async function prepareCandidate({ inspect, lookup, dispatch, deadline = Date.now() + 60 * 60 * 1000 }) {
@@ -92,12 +98,12 @@ export async function prepareCandidate({ inspect, lookup, dispatch, deadline = D
     if (result.action === 'stop' || result.sha !== input.sha) {
       throw new Error('Candidate verification failed: ' + (result.reason || result.action));
     }
-    const final = await inspect();
+    const final = result.inspected ?? await inspect();
     validPlan(final);
     if (final.sha !== input.sha || final.files !== input.files) throw new Error('Candidate changed while waiting');
     const absent = withdrawn(final, input.scan);
     if (absent.length) throw new Error('Missing DSH ' + absent.join(', '));
-    if (!samePlan(input, final)) continue;
+    if (!samePlan(input, final) && !(result.inspected && result.action === 'reuse')) continue;
     if (result.action !== 'reuse' || !result.url) throw new Error('Incomplete candidate report');
     const verified = await lookup({ ...final, source: result.source });
     if (verified.action !== 'reuse' || verified.url !== result.url || verified.sha !== final.sha) {

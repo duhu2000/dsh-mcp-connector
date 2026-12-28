@@ -94,8 +94,9 @@ async function prepare(directory, run) {
   }
   const previous = history(run);
   const candidate = read('package.json');
-  const metadata = await retry(() => npmJson(encodeURIComponent(host)));
-  const scan = planHosts(metadata, candidate, previous?.catalog);
+  const trusted = run.mode === 'main' && (env.GITHUB_REF === 'refs/heads/main' || env.TAG_CHECK === 'true');
+  const scan = trusted ? await (await import('./dsh-release.mjs')).candidatePlan(run.sha, candidate)
+    : planHosts(await retry(() => npmJson(encodeURIComponent(host))), candidate, previous?.catalog);
   mkdirSync(directory, { recursive: true });
   const pr = run.mode === 'pr' ? buildPr(candidate, directory) : undefined;
   const plan = planRun({ scan, candidate, run, pr, previous, packages: await packages(run.mode), suite: suiteId() });

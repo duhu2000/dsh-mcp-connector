@@ -52,6 +52,21 @@ for (const [extra, added] of [[[], nextRC], [[nextRC], followingRC]]) {
   });
 }
 
+test('mixed cancellation and assertion retain the monitor fault without advancing observation time', async () => {
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const { regressionEntry } = await import('../scripts/dsh-monitor.mjs');
+  const p = plan();
+  const rows = reports(p);
+  rows[0].results[0] = readResults({ status: 1, stdout:
+    "not ok 1 - assertion\n  failureType: 'testCodeFailure'\n# fail 1\n# cancelled 1" }, 'base', testedHosts[0]);
+  const result = summarize(p, rows, packages, 'failure');
+  assert.equal(result.outcomes[0].status, 'failed');
+  assert.equal(result.outcomes[0].incomplete, true);
+  const entry = regressionEntry(p, result, { at: 10 }, 20);
+  assert.equal(entry.at, 10);
+  assert.deepEqual(entry.pending.faults[0].groups, ['base']);
+});
+
 test('full run checks one attempt, every platform, exact target, all groups and actual test cases', () => {
   const p = plan({ run: { ...run, mode: 'main' } });
   assert.equal(summarize(p, reports(p)).ok, true);

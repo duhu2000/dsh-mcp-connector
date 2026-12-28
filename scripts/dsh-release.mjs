@@ -4,10 +4,11 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { actionsClient } from './dsh-actions.mjs';
-import { decideReport, prepareCandidate, repository, trustedSource, validPlan, withdrawn } from './dsh-candidate.mjs';
+import { confirmedFailure } from './dsh-tap.mjs';
+import { decideReport, hostEvidence, prepareCandidate, repository, trustedSource, validPlan, withdrawn } from './dsh-candidate.mjs';
 import { dependencies, head, reviewedFiles } from './dsh-evidence.mjs';
 import { host, npmJson } from './check-dsh-hosts.mjs';
-import { planHosts } from './dsh-host-plan.mjs';
+import { groupsFor, planHosts } from './dsh-host-plan.mjs';
 import { checkoutContent } from './dsh-regression-runner.mjs';
 import { retry, suiteId } from './run-dsh-regression.mjs';
 
@@ -18,7 +19,7 @@ function decision(input, run, data) {
   if (action === 'stop') {
     const failures = [];
     for (const r of data?.reports ?? []) for (const g of r?.results ?? []) {
-      if (g?.ok === false && !g.incomplete) failures.push([r.row?.version, r.row?.os, g.group].join('/'));
+      if (confirmedFailure(g)) failures.push([r.row?.version, r.row?.os, g.group].join('/'));
     }
     for (const r of data?.legacy ?? []) if (r?.ok === false) failures.push(r.version + '/' + r.os);
     const absent = withdrawn(input, data);
@@ -26,6 +27,43 @@ function decision(input, run, data) {
       'Confirmed host failure ' + failures.join(', ')) + ' ' + result.url;
   }
   return result;
+}
+
+// Historical versions can veto a shrinking plan, never supply passing rows.
+export async function knownHosts(sha, api = actionsClient()) {
+  const known = {};
+  let seenCI = false, seenMonitor = false;
+  for await (const run of await api.mainRuns(sha)) {
+    if (run.head_branch !== 'main' || run.repository?.full_name !== repository || !run.repository.id ||
+        run.head_repository?.id !== run.repository.id) continue;
+    if (run.path === '.github/workflows/dsh-monitor.yml') {
+      if (seenMonitor || !['schedule', 'workflow_run', 'push', 'workflow_dispatch'].includes(run.event)) continue;
+      const state = await retry(() => api.report(run), 300);
+      if (state?.schema === 2 && state.writer === String(run.id) && state.regression?.run?.mode === 'monitor') {
+        for (const [version, integrity] of Object.entries(state.regression.catalog ?? {})) {
+          if (groupsFor(version).length) known[version] = integrity;
+        }
+      }
+      seenMonitor = true;
+      if (seenCI) break;
+      continue;
+    }
+    if (seenCI || run.head_sha === sha || !trustedSource({ sha: run.head_sha }, run)) continue;
+    const data = await retry(() => api.report(run), 300);
+    if (data?.run?.mode !== 'main' || data.run.id !== String(run.id) || data.run.sha !== run.head_sha ||
+        data.run.attempt !== String(run.run_attempt) || data.run.number !== run.run_number || !data.hosts?.length) continue;
+    for (const host of data.hosts) known[host.version] = host.integrity;
+    seenCI = true;
+    if (seenMonitor) break;
+  }
+  return known;
+}
+
+export async function candidatePlan(sha, candidate, api = actionsClient(),
+  read = () => npmJson(encodeURIComponent(host)), delayMs = 2000) {
+  const known = await knownHosts(sha, api);
+  // Retry the actual registry read, including recovery from a truncated index.
+  return retry(async () => planHosts(await read(), candidate, known), delayMs);
 }
 
 export async function findCandidate(input, api) {
@@ -41,9 +79,23 @@ export async function findCandidate(input, api) {
     const run = sources.sort(recent).shift();
     // The host artifact can already contain a failure while unrelated CI is
     // running. Only a completed CI may supply a pass. A reused tag has no rows.
-    const data = await api.report(run);
-    if (!data && String(run.id) === input.releaseRun && input.source !== run.id + '/' + run.run_attempt) continue;
+    const pinned = input.source && !resolved;
+    let data, unreadable = false;
+    try {
+      data = await retry(async () => {
+        const report = await api.report(run);
+        if (pinned && !report && run.conclusion === 'failure') throw new Error('Missing failed CI report');
+        return report;
+      }, 300);
+    } catch {
+      unreadable = true;
+    }
+    if (!data && !unreadable && String(run.id) === input.releaseRun && input.source !== run.id + '/' + run.run_attempt) continue;
     const result = decision(input, run, data);
+    // An unavailable newer failure is not evidence that the pinned pass is safe.
+    if (pinned && (unreadable || (run.conclusion === 'failure' && hostEvidence(input, run, data) === 'retest'))) {
+      return { ...result, action: 'stop', reason: 'Cannot verify newer CI evidence ' + result.url };
+    }
     // A newer pass resolves older failures, never a missing required version.
     // At upload, keep the original whole report even if another CI also passed.
     if (result.action === 'stop' && (!resolved || withdrawn(input, data).length)) return result;
@@ -62,7 +114,7 @@ export async function findCandidate(input, api) {
   return selected ?? { action: 'retest', reason: 'No complete trusted report' };
 }
 
-export async function dispatchCandidate(input, api, deadline, now = Date.now, sleep = delay) {
+export async function dispatchCandidate(input, api, deadline, { refresh, now = Date.now, sleep = delay }) {
   const id = await api.dispatch(input.sha, randomUUID());
   if (!Number.isSafeInteger(id) || id < 1) throw new Error('Missing workflow run ID');
   while (now() < deadline) {
@@ -72,7 +124,12 @@ export async function dispatchCandidate(input, api, deadline, now = Date.now, sl
     }
     if (run.status === 'completed') {
       if (run.conclusion !== 'success') throw new Error('Candidate CI ' + run.conclusion + ' ' + url(run));
-      return decision(input, run, await api.report(run));
+      const data = await retry(() => api.report(run), 300);
+      // The dispatched planner can already have seen a newer npm release.
+      const inspected = await refresh();
+      if (inspected.sha !== input.sha || inspected.files !== input.files) throw new Error('Candidate changed while waiting');
+      validPlan(inspected);
+      return { ...decision(inspected, run, data), inspected };
     }
     await sleep(15000);
   }
@@ -93,8 +150,8 @@ async function inspect(api, release = false) {
   const files = reviewedFiles(sha);
   if (release) await verifyTag(api, sha, candidate);
   else assert.equal(await api.main(), sha, 'Candidate must be the current main commit');
-  const metadata = await retry(() => npmJson(encodeURIComponent(host)));
-  return { scan: planHosts(metadata, candidate), candidate, sha, files, content: checkoutContent(candidate),
+  const scan = await candidatePlan(sha, candidate, api);
+  return { scan, candidate, sha, files, content: checkoutContent(candidate),
     dependencies: dependencies(), suite: suiteId(),
     ...(release && { node: process.versions.node, releaseRun: process.env.GITHUB_RUN_ID, source: process.env.DSH_SOURCE }) };
 }
@@ -130,7 +187,7 @@ export async function preflight(api = actionsClient(), inspectCandidate = inspec
   const result = await prepareCandidate({
     inspect: () => inspectCandidate(api),
     lookup: input => findCandidate(input, api),
-    dispatch: (input, deadline) => dispatchCandidate(input, api, deadline),
+    dispatch: (input, deadline) => dispatchCandidate(input, api, deadline, { refresh: () => inspectCandidate(api) }),
   });
   console.log(JSON.stringify(result, null, 2));
   return result;

@@ -108,8 +108,9 @@ function installTests(root, groups) {
 }
 
 export function readResults(result, group, version) {
-  const { names, ok } = readTap(result, names => checkCases(group, version, names));
-  return { group, names, ok: ok === true, ...(ok === null && { incomplete: true }) };
+  const { names, ok, incomplete } = readTap(result, names => checkCases(group, version, names));
+  return { group, names, ok: ok === true, ...(ok === null && { incomplete: true }),
+    ...(incomplete && { incomplete: true, failed: true }) };
 }
 
 export function runRow(row, fixture) {

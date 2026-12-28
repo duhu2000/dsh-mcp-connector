@@ -47,6 +47,32 @@ export function actionsClient(token = accessToken(), request = fetch) {
       }
     },
     run: id => call('actions/runs/' + id),
+    async *mainRuns(sha) {
+      // Look for retained plans, not the most recent commit (which may have no report).
+      let sawMonitor = false;
+      for (let page = 1; ; page++) {
+        const data = await call('actions/artifacts?per_page=100&page=' + page);
+        for (const a of data.artifacts) {
+          const ref = a.workflow_run;
+          if (a.expired || ref?.head_branch !== 'main' || !Number.isSafeInteger(ref.id) ||
+              ref.repository_id !== ref.head_repository_id) continue;
+          const monitor = a.name === 'dsh-monitor-state-v2';
+          if (monitor && sawMonitor) continue;
+          const match = /^dsh-candidate-(\d+)-([1-9]\d*)$/.exec(a.name);
+          if (!monitor && (ref.head_sha === sha || match?.[1] !== String(ref.id))) continue;
+          const attempt = monitor ? '' : '/attempts/' + match[2];
+          const run = await call('actions/runs/' + ref.id + attempt);
+          if (run.id !== ref.id || run.head_sha !== ref.head_sha || run.repository?.id !== ref.repository_id) continue;
+          if (monitor) {
+            if (run.path !== '.github/workflows/dsh-monitor.yml') continue;
+            sawMonitor = true;
+          } else if (run.path !== '.github/workflows/ci.yml' || String(run.run_attempt) !== match[2]) continue;
+          yield run;
+        }
+        if (page * 100 >= data.total_count) return;
+        if (!data.artifacts.length) throw new Error('Incomplete Actions artifact history');
+      }
+    },
     attempt: (id, number) => call('actions/runs/' + id + '/attempts/' + number),
     async dispatch(sha, id) {
       const result = await call('actions/workflows/ci.yml/dispatches', {
@@ -55,32 +81,36 @@ export function actionsClient(token = accessToken(), request = fetch) {
       return result.workflow_run_id;
     },
     async report(run) {
-      const name = 'dsh-candidate-' + run.id + '-' + run.run_attempt;
+      const monitor = run.path === '.github/workflows/dsh-monitor.yml';
+      const name = monitor ? 'dsh-monitor-state-v2' : 'dsh-candidate-' + run.id + '-' + run.run_attempt;
       const path = 'actions/runs/' + run.id + '/artifacts?name=' + name;
       const { artifacts } = await call(path);
       const matches = artifacts.filter(a => a.name === name && !a.expired &&
         a.workflow_run?.id === run.id && a.workflow_run.head_sha === run.head_sha &&
         a.workflow_run.repository_id === run.repository.id && a.workflow_run.head_repository_id === run.repository.id);
-      if (matches.length !== 1) return null;
+      if (!artifacts.some(a => a.name === name && !a.expired)) return null;
+      const unreadable = new Error('Unreadable DSH report ' + run.id + '/' + run.run_attempt);
+      if (matches.length !== 1) throw unreadable;
       const [artifact] = matches;
       try {
         const location = new URL(await call('actions/artifacts/' + artifact.id + '/zip'));
-        if (location.protocol !== 'https:' || !/\.(blob\.core\.windows\.net|githubusercontent\.com|actions\.githubusercontent\.com)$/.test(location.hostname)) return null;
+        if (location.protocol !== 'https:' || !/\.(blob\.core\.windows\.net|githubusercontent\.com|actions\.githubusercontent\.com)$/.test(location.hostname)) throw unreadable;
         // Never forward the GitHub token or print signed download locations.
         const response = await request(location, { redirect: 'error', signal: AbortSignal.timeout(45000) });
-        if (!response.ok) return null;
+        if (!response.ok) throw unreadable;
         const zip = Buffer.from(await response.arrayBuffer());
-        if ('sha256:' + createHash('sha256').update(zip).digest('hex') !== artifact.digest) return null;
+        if ('sha256:' + createHash('sha256').update(zip).digest('hex') !== artifact.digest) throw unreadable;
         const code = [
           'import io, sys, zipfile',
           'z = zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read()))',
-          'if z.namelist() != ["candidate.json"] or z.infolist()[0].file_size > 16*1024*1024: sys.exit(1)',
-          'sys.stdout.buffer.write(z.read("candidate.json"))',
+          'name = "' + (monitor ? 'state.json' : 'candidate.json') + '"',
+          'if z.namelist() != [name] or z.infolist()[0].file_size > 16*1024*1024: sys.exit(1)',
+          'sys.stdout.buffer.write(z.read(name))',
         ].join('\n');
         return JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
           input: zip, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30000, stdio: ['pipe', 'pipe', 'ignore'],
         }));
-      } catch { return null; }
+      } catch { throw unreadable; }
     },
   };
 }

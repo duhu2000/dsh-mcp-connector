@@ -120,7 +120,7 @@ jobs:
           REQUESTED_SHA: ${{ inputs.candidate }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: ${{ github.ref_type == 'tag' && github.token || '' }}
+          GH_TOKEN: ${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.token || '' }}
         run: node scripts/run-dsh-regression.mjs plan
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.plan.outputs.reuse != 'true'

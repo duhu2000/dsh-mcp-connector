@@ -116,7 +116,9 @@ test('dispatch is correlated to one main run and rejects cancellation, timeout, 
     }, run: async () => ({ ...source, event: 'workflow_dispatch',
       head_sha: outcome === 'wrong' ? 'wrong' : sha, status: outcome === 'timeout' ? 'queued' : 'completed',
       conclusion: outcome }), report: async () => report() };
-    const wait = () => dispatchCandidate(input, api, 30, () => clock, async () => { clock += 10; });
+    const wait = () => dispatchCandidate(input, api, 30, {
+      refresh: () => input, now: () => clock, sleep: async () => { clock += 10; },
+    });
     if (outcome === 'success') assert.equal((await wait()).action, 'reuse');
     else await assert.rejects(wait());
     assert.equal(sent, 1);
@@ -287,6 +289,95 @@ test('a later incomplete rerun cannot erase a confirmed failure on this same com
 });
 
 const newer = { ...source, id: 41, run_number: 7, run_started_at: '2026-01-05T00:00:00Z' };
+test('pinned evidence cannot bypass an unreadable newer failed run', async () => {
+  const { requireCandidate } = await import('../scripts/dsh-release.mjs');
+  const failed = { ...newer, conclusion: 'failure' };
+  const input = { ...current(), source: '10/1', releaseRun: '77' };
+  const api = { runs: async () => [source, failed], report: async r => r.id === 10 ? report() : null };
+  await assert.rejects(requireCandidate(input, api), /runs\/41\/attempts\/1/);
+  const tag = { ...newer, id: 77, path: '.github/workflows/release.yml', head_branch: 'v' + candidate.version,
+    status: 'in_progress', conclusion: null };
+  assert.equal((await requireCandidate(input, { ...api, runs: async () => [source, tag] })).source, '10/1');
+});
+
+test('an uploaded candidate that cannot be downloaded is distinct from no artifact', async () => {
+  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
+  const artifact = { id: 88, name: 'dsh-candidate-41-1', workflow_run: { id: 41, head_sha: sha,
+    repository_id: repo.id, head_repository_id: repo.id } };
+  let downloads = 0;
+  const api = actionsClient('', async url => {
+    if (String(url).endsWith('/zip')) return Response.redirect('https://example.blob.core.windows.net/test');
+    if (String(url).endsWith('/test')) { downloads++; throw Error('timeout'); }
+    return Response.json({ artifacts: [artifact] });
+  });
+  await assert.rejects(api.report(newer), /41\/1/);
+  assert.ok(downloads > 0);
+});
+
+test('a new host already included by dispatched CI is not a withdrawal from the original scan', async () => {
+  const { preflight } = await import('../scripts/dsh-release.mjs');
+  const requested = { ...newer, event: 'workflow_dispatch' };
+  const latest = current([rc]);
+  const full = report(latest, requested);
+  let reads = 0, sends = 0;
+  const api = {
+    dispatch: async () => { sends++; return requested.id; },
+    run: async () => requested,
+    runs: async () => sends ? [requested] : [],
+    report: async () => full,
+  };
+  const result = await preflight(api, async () => ++reads === 1 ? current() : latest);
+  assert.equal(full.reports.length, (testedHosts.length + 1) * 2);
+  assert.equal(sends, 1);
+  assert.ok(result.hosts.includes(rc));
+  assert.match(result.url, /runs\/41\/attempts\/1$/);
+});
+
+test('an assertion survives a timeout in the same TAP group and stops release', async () => {
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const { legacyTest } = await import('../scripts/dsh-legacy-result.mjs');
+  const mixed = { status: 1, stdout: [
+    'not ok 1 - assertion', "  failureType: 'testCodeFailure'", "  code: 'ERR_ASSERTION'",
+    'not ok 2 - timeout', "  failureType: 'testTimeoutFailure'", '# tests 2', '# fail 1', '# cancelled 1',
+  ].join('\n') };
+  const data = report();
+  data.reports[0].results[0] = readResults(mixed, 'base', testedHosts[0]);
+  assert.equal(await decide(current(), data), 'stop');
+  assert.equal(data.reports[0].results[0].incomplete, true);
+  assert.equal(legacyTest('visibility', mixed).ok, false);
+  const timeout = { status: 1, stdout: "not ok 1 - timeout\n  failureType: 'testTimeoutFailure'\n# fail 0\n# cancelled 1" };
+  assert.equal(legacyTest('visibility', timeout).ok, null);
+});
+
+test('a prior main commit can identify a missing host but cannot certify the new candidate', async () => {
+  const { candidatePlan, requireCandidate } = await import('../scripts/dsh-release.mjs');
+  const previous = { ...source, id: 9, head_sha: 'e'.repeat(40), run_number: 4 };
+  const prior = report(current([rc]), previous);
+  prior.run.sha = previous.head_sha;
+  const api = {
+    mainRuns: async () => [source, previous],
+    runs: async () => [source],
+    report: async run => run.id === 9 ? prior : report(),
+    metadata: async () => ({ name, 'dist-tags': { latest: testedHosts[0] },
+      versions: Object.fromEntries(Object.keys(current().scan.catalog).map(version =>
+        [version, { version, name, dist: { integrity } }])) }),
+  };
+  await assert.rejects(candidatePlan(sha, candidate, api, api.metadata, 0), /Missing DSH/);
+  let reads = 0;
+  const recovered = await candidatePlan(sha, candidate, api, async () => {
+    const metadata = await api.metadata();
+    if (++reads > 1) metadata.versions[rc] = { name, version: rc, dist: { integrity } };
+    return metadata;
+  }, 0);
+  assert.equal(reads, 2);
+  assert.equal(recovered.matrix.length, (testedHosts.length + 1) * 2);
+  await assert.rejects(requireCandidate({ ...current(), scan: recovered, source: '10/1' }, api));
+  await assert.rejects(requireCandidate(current([rc]), { ...api, runs: async () => [] }));
+  const untrusted = { ...previous, event: 'pull_request' };
+  const scan = await candidatePlan(sha, candidate, { ...api, mainRuns: async () => [untrusted] }, api.metadata, 0);
+  assert.equal((await requireCandidate({ ...current(), scan }, api)).source, '10/1');
+});
+
 test('a newer green run must not invalidate the complete report selected at tag time', async () => {
   const { requireCandidate } = await import('../scripts/dsh-release.mjs');
   const input = { ...current(), source: '10/1' };
@@ -296,6 +387,79 @@ test('a newer green run must not invalidate the complete report selected at tag 
   const failed = report(input, newer);
   failed.reports[0].results[0].ok = false;
   await assert.rejects(requireCandidate(input, { ...api, report: async r => r.id === 41 ? failed : report() }), /failure/i);
+});
+
+test('the previous main plan cannot mask a host seen by the latest monitor', async () => {
+  const { knownHosts } = await import('../scripts/dsh-release.mjs');
+  const prior = { ...source, head_sha: 'e'.repeat(40), id: 8 };
+  const ci = report(current(), prior);
+  ci.run.sha = prior.head_sha;
+  const monitor = { ...source, id: 12, path: '.github/workflows/dsh-monitor.yml', event: 'schedule' };
+  const state = { schema: 2, writer: '12', regression: { run: { mode: 'monitor' },
+    catalog: { ...current([rc]).scan.catalog, '0.5.0-alpha.1': integrity } } };
+  const api = { mainRuns: async () => [prior, monitor], report: async run => run === prior ? ci : state };
+  assert.equal((await knownHosts(sha, api))[rc], integrity);
+  assert.equal((await knownHosts(sha, api))['0.5.0-alpha.1'], undefined);
+  state.writer = '13';
+  assert.equal((await knownHosts(sha, api))[rc], undefined);
+});
+
+test('a cancelled main retry cannot hide a retained plan from the prior attempt', async () => {
+  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
+  const { knownHosts } = await import('../scripts/dsh-release.mjs');
+  const previous = { ...source, id: 8, head_sha: 'f'.repeat(40) };
+  const artifact = { name: 'dsh-candidate-8-1', workflow_run: { id: 8, head_sha: previous.head_sha,
+    head_branch: 'main', repository_id: repo.id, head_repository_id: repo.id } };
+  const api = actionsClient('', async url => {
+    if (url.includes('/artifacts?')) return Response.json({ artifacts: [artifact], total_count: 1 });
+    if (url.endsWith('/attempts/1')) return Response.json(previous);
+    return Response.json({ ...previous, run_attempt: 2, conclusion: 'cancelled' });
+  });
+  api.report = async run => {
+    assert.equal(run.run_attempt, 1);
+    const prior = report(current([rc]), run);
+    prior.run.sha = run.head_sha;
+    return prior;
+  };
+  assert.equal((await knownHosts(sha, api))[rc], integrity);
+});
+
+test('a newer unreadable artifact retries, a validated unrelated CI failure does not veto the host pass', async () => {
+  const { requireCandidate } = await import('../scripts/dsh-release.mjs');
+  const input = { ...current(), source: '10/1' };
+  const failed = { ...newer, conclusion: 'failure' };
+  let reads = 0;
+  const api = { runs: async () => [failed, source], report: async run => {
+    if (run === failed && ++reads === 1) throw Error('storage unavailable');
+    return report(input, run);
+  } };
+  assert.equal((await requireCandidate(input, api)).source, '10/1');
+  assert.equal(reads, 2);
+  api.report = async run => run === failed ? { status: 'success' } : report();
+  await assert.rejects(requireCandidate(input, api), /runs\/41\/attempts\/1/);
+});
+
+test('a completed dispatch covering the old plan starts a whole second run when npm grows', async () => {
+  const { preflight } = await import('../scripts/dsh-release.mjs');
+  const latest = current([rc]);
+  const jobs = [], runs = [];
+  let reads = 0;
+  const result = await preflight({
+    dispatch: async () => {
+      const id = 50 + runs.length;
+      runs.unshift({ ...newer, id, event: 'workflow_dispatch' });
+      return id;
+    },
+    run: async () => runs[0],
+    runs: async () => runs,
+    report: async run => {
+      const data = report(run.id === 50 ? current() : latest, run);
+      jobs[run.id - 50] = data.reports.length;
+      return data;
+    },
+  }, async () => ++reads === 1 ? current() : latest);
+  assert.deepEqual(jobs, [testedHosts.length * 2, (testedHosts.length + 1) * 2]);
+  assert.match(result.url, /runs\/51\/attempts\/1$/);
 });
 
 test('an already uploaded failure blocks even while other jobs are running, green is not final', async () => {
