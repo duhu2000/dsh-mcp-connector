@@ -133,6 +133,38 @@ for (const version of [candidate.version, semver.inc(candidate.version, 'patch')
   });
 }
 
+function windowsIncident() {
+  const p = plan({ scan: scan([nextRC]) });
+  const list = reports(p);
+  list.find(r => r.row.version === nextRC && r.row.target.kind === 'npm' &&
+    r.row.os === 'windows-latest').results[0].ok = false;
+  return summarize(p, list, packages, 'failure');
+}
+
+test('a transiently rejected label cannot replace a previous base failure', () => {
+  const previous = windowsIncident();
+  const latest = { ...pkg, version: semver.inc(pkg.version, 'patch'), engines: { dsh: '<' + nextRC } };
+  const changed = { ...packages, latest };
+  const p = plan({ previous, packages: changed, scan: scan([nextRC]) });
+  const stable = summarize(p, reports(p), changed);
+  assert.ok(stable.faults.some(f => f.groups.includes('admission')));
+  const reverted = summarize(p, reports(p), packages);
+  assert.deepEqual(reverted.faults, previous.faults.filter(f => f.key.startsWith('latest/')));
+  assert.ok(plan({ previous: reverted, scan: scan([nextRC]) }).rows.every(r => r.labels.join() === 'latest'));
+});
+
+test('a failed matrix with green receipts cannot clear the last two channel incidents', () => {
+  const previous = windowsIncident();
+  const retry = plan({ previous, scan: scan([nextRC]) });
+  assert.equal(retry.rows.length, 1);
+  const failed = summarize(retry, reports(retry), packages, 'failure');
+  assert.equal(failed.ok, false);
+  assert.deepEqual(failed.faults, previous.faults);
+  const again = plan({ previous: failed, scan: scan([nextRC]) });
+  assert.equal(again.rows.length, 1);
+  assert.equal(summarize(again, reports(again), packages).ok, true);
+});
+
 test('a declaration rejection is recorded before execution without blocking the other object', () => {
   const stale = { ...pkg, engines: { dsh: '0.3.0-alpha.1' } };
   const p = plan({ packages: { latest: pkg, next: stale } });

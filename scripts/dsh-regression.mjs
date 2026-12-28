@@ -66,7 +66,6 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
       const slot = slots[key];
       if (rejects(manifest, host.version).length) {
         rejected.push({ key, target });
-        slots[key] = { fault: { key, target, groups: ['admission'] } };
       } else if (!alreadyChecked(slot, row)) needed.push(label);
     }
     if (needed.length) rows.push({ ...row, labels: needed, id: rows.length });
@@ -99,6 +98,10 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
       outdated.add(label);
       errors.push('Recheck npm ' + label);
     }
+  }
+  // Only replace the previous incident after rechecking the channel identity.
+  for (const { key, target } of plan.rejected) {
+    if (!outdated.has(key.split('/')[0])) slots[key] = { fault: { key, target, groups: ['admission'] } };
   }
   if (matrixStatus !== 'success' && !(matrixStatus === 'skipped' && !rows.length && monitor)) {
     errors.push('Matrix ' + matrixStatus);
