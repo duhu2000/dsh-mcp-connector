@@ -60,7 +60,6 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
       const slot = slots[key];
       if (rejects(manifest, host.version).length) {
         rejected.push({ key, target });
-        slots[key] = { fault: { key, target, groups: ['admission'] } };
       } else if (!alreadyChecked(slot, row)) needed.push(label);
     }
     if (needed.length) rows.push({ ...row, labels: needed, id: rows.length });
@@ -91,6 +90,10 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
       errors.push('Recheck npm ' + label);
     }
   }
+  // Only replace the previous incident after rechecking the channel identity.
+  for (const { key, target } of plan.rejected) {
+    if (!outdated.has(key.split('/')[0])) slots[key] = { fault: { key, target, groups: ['admission'] } };
+  }
   if (matrixStatus !== 'success' && !(matrixStatus === 'skipped' && !rows.length && monitor)) {
     errors.push('Matrix ' + matrixStatus);
   }
@@ -115,6 +118,15 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
       } else {
         slots[key] = { fault: { key, target: row.target, groups: outcome.groups } };
       }
+    }
+  }
+  // A failed matrix with no failed or missing row is not a complete observation.
+  // Keep previous incidents until the infrastructure failure is resolved.
+  if (monitor && matrixStatus === 'failure' && outcomes.every(o => o.status === 'passed')) {
+    for (const row of rows) for (const label of row.labels) {
+      const key = keyOf(label, row);
+      slots[key] = { fault: plan.slots[key]?.fault };
+      outcomes[row.id] = { id: row.id, status: 'incomplete' };
     }
   }
   // Even a zero-work poll must account for both platforms of every target.
