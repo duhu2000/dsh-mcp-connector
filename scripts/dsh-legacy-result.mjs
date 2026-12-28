@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual as same } from 'node:util';
 import { readTap } from './dsh-tap.mjs';
 
 const visibility = ['native', 'microtask', 'immediate'].map(x => 'installed Host visibility lifecycle: ' + x + ' tools/change');
@@ -50,8 +51,16 @@ export function lifecycleResult({ passed, results }) {
   return passed === true && results.length === phases.length ? true : null;
 }
 
-export function legacyEvidence({ version, groups: [group], os, integrity }, result) {
+export function legacyParts(group, version) {
+  if (group === 'smart') return { 'dsh-client-connection': '0.1.5-rc.3', 'dsh-credentials': '0.1.5-rc.3', cordis: '4.0.2' };
+  const injection = group === 'injection';
+  return { 'dsh-tools': version, 'dsh-scope': version, 'dsh-llm': version,
+    [injection ? 'dsh-error' : 'dsh-sandbox']: version, cordis: injection ? '4.2.0-alpha.2' : '4.0.5' };
+}
+
+export function legacyEvidence({ version, groups: [group], os, integrity, componentDigests }, result) {
   return result.installed === version && (group !== 'smart' || result.integrity === integrity) &&
+    componentDigests && same(componentDigests, result.installedComponents) &&
     ids(group, os).every(id => complete(id, result.checks?.[id]));
 }
 
@@ -63,34 +72,37 @@ const env = process.env;
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const receipt = id => join(env.RUNNER_TEMP, 'legacy-' + id + '.json');
 
-function installed(anchor, parts, expected) {
+function installed(anchor, parts) {
   const dir = dirname(realpathSync(anchor));
   const lock = json(join(dir, 'package-lock.json')).packages;
-  let integrity;
-  for (const part of parts) {
+  const digests = {};
+  for (const [part, expected] of Object.entries(parts)) {
     const name = '@deepseek-ai/' + part;
     const path = join(dir, 'node_modules', name);
     assert.equal(realpathSync(path), path);
     const pkg = json(join(path, 'package.json'));
     const entry = lock['node_modules/' + name];
     assert.equal(pkg.name, name);
-    expected ??= pkg.version;
     assert.equal(pkg.version, expected);
     assert.equal(entry.version, expected);
     assert.ok(entry.integrity);
-    if (part === 'dsh') integrity = entry.integrity;
+    digests[name + '@' + expected] = entry.integrity;
   }
-  return { installed: expected, integrity };
+  return digests;
 }
 
 function run(id) {
   const suite = suites[id];
   const anchor = env[suite.anchor ?? 'DSH_HOST_INTEGRATION_ANCHOR'] ??
     (id === 'offline' ? resolve('.smart-host-runtime/package.json') : undefined);
-  const parts = ['visibility', 'injection'].includes(id)
-    ? ['dsh-tools', 'dsh-scope', 'dsh-llm', id === 'injection' ? 'dsh-error' : 'dsh-sandbox'] : ['dsh'];
-  const runtime = installed(anchor, parts);
-  if (id === 'web') installed(env.DSH_WEB_LEGACY_TEST_ANCHOR, ['dsh-client-connection', 'dsh-credentials'], '0.1.5-rc.3');
+  const version = env.LEGACY_HOST;
+  const runtime = { installed: version };
+  if (['visibility', 'injection'].includes(id)) {
+    runtime.installedComponents = installed(anchor, legacyParts(id, version));
+  } else {
+    runtime.integrity = installed(anchor, { dsh: version })['@deepseek-ai/dsh@' + version];
+    if (id === 'web') runtime.installedComponents = installed(env.DSH_WEB_LEGACY_TEST_ANCHOR, legacyParts('smart'));
+  }
   const args = id === 'offline' ? ['scripts/run-smart-mode-qa.mjs', 'check', '--anchor', anchor]
     : ['--test', '--test-reporter=tap', ...suite.files.map(file => 'test/' + file + '.test.mjs')];
   const result = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
@@ -125,12 +137,13 @@ function collect() {
     } else {
       if (check.installed !== version || result.integrity && check.integrity !== result.integrity) continue;
       result.installed = check.installed;
+      if (check.installedComponents) result.installedComponents = check.installedComponents;
       result.integrity = check.integrity;
       if (check.ok === false) failed = true;
       if (check.ok === true && steps[id]?.outcome === 'success') result.checks[id] = check.names;
     }
   }
-  result.ok = failed ? false : legacyEvidence(result, result) ? true : null;
+  result.ok = failed ? false : legacyEvidence({ ...result, componentDigests: result.installedComponents }, result) ? true : null;
   writeFileSync(join(env.RUNNER_TEMP, 'legacy.json'), JSON.stringify(result));
   if (!result.ok) process.exitCode = 1;
 }

@@ -281,15 +281,23 @@ export function regressionEntry(plan, state, previous, now = Date.now()) {
   const faults = state.faults.map(({ key, target, groups }) => ({ key, target: { version: target.version }, groups }));
   const snapshot = { ...facts, changes, at: now, faults, local: [], live: [],
     connectorNext: plan.channels.next ? { version: plan.channels.next.version, rejected: [] } : { error: 'unavailable' } };
+  if (!complete) for (const fault of previous?.pending?.faults ?? []) {
+    if (state.slots?.[fault.key]?.pass) continue;
+    const current = faults.find(f => f.key === fault.key && f.target.version === fault.target.version);
+    if (!current) faults.push(fault);
+    else current.groups = [...new Set([...fault.groups, ...current.groups])];
+  }
   hostFacts(snapshot);
-  if (complete) return { at: now, failed: false, snapshot };
+  const coverage = Object.fromEntries(Object.entries(state.slots ?? {}).flatMap(([key, slot]) =>
+    slot.pass && !slot.fault ? [[key, slot.pass.groups]] : []));
+  if (complete) return { at: now, failed: false, snapshot, coverage };
   // Keep the last complete time. Clear only findings whose exact slot passed.
   let retained = previous?.snapshot ?? null;
   if (retained?.faults) {
     retained = { ...retained, faults: retained.faults.filter(({ key }) => !state.slots?.[key]?.pass) };
   }
   return { at: previous?.at ?? 0, failed: true, snapshot: retained,
-    discovery: facts, pending: snapshot, partial: previous?.partial };
+    discovery: facts, pending: snapshot, partial: previous?.partial, coverage };
 }
 
 export function observeHost({ previous, snapshot, result, since, now = Date.now() }) {
@@ -444,6 +452,58 @@ export function recordMonitor({ env, directory, now = Date.now(), plan, regressi
 
 // Separate bot-owned issues. Keep the original host marker so existing
 // subscribers see the transition without a duplicate issue.
+// Old bot findings can veto recovery after checkpoint loss. Never copy
+// arbitrary Issue text into a new notification or treat it as a pass.
+function missingCoverage(host, entry, body) {
+  if (host) {
+    const pattern = /^(?:- )?(main|latest|next) \S+ · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)/gm;
+    const faults = [...entry.snapshot?.faults ?? [], ...entry.pending?.faults ?? []];
+    for (const [, label, version, os, groups] of body.matchAll(pattern)) {
+      const key = [label, version, os].join('/');
+      const checked = entry.coverage?.[key];
+      for (const group of groups.split(', ')) {
+        if (checked?.includes(group) || group === 'admission' && checked?.includes('base')) continue;
+        if (!faults.some(f => f.key === key && f.groups.includes(group))) return true;
+      }
+    }
+  } else for (const [, version, region] of body.matchAll(/^(?:- )?DSH ([^\s/]+)\/(china|global) · /gm)) {
+    if (!(entry.hosts ?? testedHosts).includes(version) || !Object.hasOwn(entry.issues, version + '/' + region)) return true;
+  }
+  return false;
+}
+
+async function currentPackage(label) {
+  const response = await fetch('https://registry.npmjs.org/dsh-mcp-connector/' + label,
+    { redirect: 'error', signal: AbortSignal.timeout(15000) });
+  if (!response.ok) throw new Error('Cannot confirm npm channel');
+  return response.json();
+}
+
+// Only add confirmed refusals. Final reconciliation owns recovery.
+export async function notifyAdmission({ github, repo, rejected, runId, read = currentPackage }) {
+  const faults = [];
+  const checked = new Map();
+  for (const { key, target } of rejected) {
+    const label = key.split('/')[0];
+    if (label !== 'main') {
+      if (!['latest', 'next'].includes(label)) throw new Error('Invalid npm channel');
+      if (!checked.has(label)) checked.set(label, await read(label).catch(() => null));
+      const pkg = checked.get(label);
+      if (pkg?.name !== 'dsh-mcp-connector' || pkg.version !== target.version ||
+          !target.integrity || pkg.dist?.integrity !== target.integrity) continue;
+      const requirements = Object.hasOwn(pkg.engines ?? {}, 'dsh') ? { 'engines.dsh': pkg.engines.dsh } :
+        Object.fromEntries(Object.entries(pkg.peerDependencies ?? {}).filter(([k]) => /^@deepseek-ai\/dsh(?:-|$)/.test(k)));
+      if (!isDeepStrictEqual(target.requirements, requirements)) continue;
+    }
+    faults.push({ key, target: { version: target.version }, groups: ['admission'] });
+  }
+  if (!faults.length) return 'quiet';
+  const snapshot = { changes: [], review: [], local: [], live: [], faults };
+  const now = Date.now();
+  return reconcileAlert({ github, repo, kind: 'host', runId, since: now, now,
+    entry: { admissionOnly: true, snapshot, at: now, failed: false } });
+}
+
 export async function reconcileAlert({ github, repo, kind, entry, since, runId, now = Date.now() }) {
   if (!/^\d+$/.test(String(runId)) || !['host', 'market'].includes(kind)) throw new Error('Invalid alert');
   const host = kind === 'host';
@@ -459,7 +519,10 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
   const issue = { ...repo, issue_number: existing?.number };
   // Leave the original incident untouched after losing history. Only send
   // validated current observations and deduplicate the pending update.
-  const lacksEvidence = entry.failed && (!entry.at || entry.historyGap) ||
+  if (entry.admissionOnly && existing?.state === 'open' &&
+      lines.every(line => existing.body.split('\n').includes('- ' + line))) return 'quiet';
+  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, existing?.body ?? '') ||
+    entry.failed && (!entry.at || entry.historyGap) ||
     host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(existing?.body ?? '');
   if (existing?.state === 'open' && lacksEvidence) {
     const message = '<!-- dsh-monitor-pending -->\n暂未完成复核，保留原有故障。\n' +
@@ -486,7 +549,21 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
     await issues.create({ ...repo, title, body });
     return 'created';
   }
+  // Do not announce the same addition twice when the final observation only
+  // confirms what the early notification already told subscribers.
+  let announced = false;
+  if (host && existing.state === 'open' && lines.some(line => line.endsWith(' · admission'))) {
+    const previous = existing.body.split('\n').filter(line => line.startsWith('- '));
+    const current = lines.map(line => '- ' + line);
+    const added = current.filter(line => !previous.includes(line));
+    if (added.length && previous.every(line => current.includes(line)) && added.every(line => line.endsWith(' · admission'))) {
+      const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 });
+      const last = comments.findLast(c => c.user?.login === bot)?.body;
+      announced = last?.startsWith('<!-- dsh-monitor-pending -->\n') && added.every(line => last.split('\n').includes(line));
+    }
+  }
   await issues.update({ ...issue, state: 'open', body });
+  if (announced) return 'updated';
   await issues.createComment({ ...issue, body: '检查结果有变化。\n\n' + body.slice(marker.length + 1) });
   return 'updated';
 }

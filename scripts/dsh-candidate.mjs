@@ -5,7 +5,7 @@ import { platforms } from './dsh-host-plan.mjs';
 import { confirmedFailure } from './dsh-tap.mjs';
 
 export const repository = 'duhu2000/dsh-mcp-connector';
-const identity = ({ version, integrity, groups }) => ({ version, integrity, groups });
+const identity = ({ version, integrity, groups, componentDigests }) => ({ version, integrity, groups, componentDigests });
 const requirements = scan => [...scan.hosts, ...scan.legacy].map(identity);
 
 export function validPlan({ scan }) {
@@ -33,7 +33,7 @@ export function trustedSource(input, meta) {
 
 export function legacyResult(plan, receipts) {
   const expected = plan.legacy.flatMap(h => platforms.map(os => ({
-    version: h.version, integrity: h.integrity, groups: h.groups, os, run: plan.run,
+    ...identity(h), os, run: plan.run,
   })));
   if (expected.length !== 8 || !Array.isArray(receipts)) return 'incomplete';
   let missing = receipts.length !== expected.length;

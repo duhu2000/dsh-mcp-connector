@@ -17,6 +17,7 @@ function accessToken() {
 }
 
 export function actionsClient(token = accessToken(), request = fetch) {
+  const times = new WeakMap();
   async function call(path, body) {
     if (body && !token) throw new Error('Set GH_TOKEN with permission to run CI');
     const response = await request('https://api.github.com/repos/' + repository + '/' + path, {
@@ -80,6 +81,25 @@ export function actionsClient(token = accessToken(), request = fetch) {
       });
       return result.workflow_run_id;
     },
+    async receipts(run) {
+      const reports = [], legacy = [];
+      const row = 'dsh-regression-row-' + run.run_attempt + '-';
+      const old = 'dsh-legacy-' + run.run_attempt + '-';
+      for (let page = 1; ; page++) {
+        const list = await call('actions/runs/' + run.id + '/artifacts?per_page=100&page=' + page);
+        for (const item of list.artifacts) {
+          if (item.expired || !(item.name.startsWith(row) || item.name.startsWith(old))) continue;
+          const modern = item.name.startsWith(row);
+          const receipt = await download(run, item, modern ? 'report.json' : 'legacy.json');
+          const expected = modern ? row + receipt.row.id : old + receipt.version + '-' + receipt.os;
+          if (item.name !== expected) throw new Error('Mismatched host receipt');
+          (modern ? reports : legacy).push(receipt);
+        }
+        if (page * 100 >= list.total_count) return { reports, legacy };
+        if (!list.artifacts.length) throw new Error('Incomplete host receipt listing');
+      }
+    },
+    reportTime: data => times.get(data),
     async report(run) {
       const monitor = run.path === '.github/workflows/dsh-monitor.yml';
       const name = monitor ? 'dsh-monitor-state-v2' : 'dsh-candidate-' + run.id + '-' + run.run_attempt;
@@ -91,26 +111,35 @@ export function actionsClient(token = accessToken(), request = fetch) {
       if (!artifacts.some(a => a.name === name && !a.expired)) return null;
       const unreadable = new Error('Unreadable DSH report ' + run.id + '/' + run.run_attempt);
       if (matches.length !== 1) throw unreadable;
-      const [artifact] = matches;
-      try {
-        const location = new URL(await call('actions/artifacts/' + artifact.id + '/zip'));
-        if (location.protocol !== 'https:' || !/\.(blob\.core\.windows\.net|githubusercontent\.com|actions\.githubusercontent\.com)$/.test(location.hostname)) throw unreadable;
-        // Never forward the GitHub token or print signed download locations.
-        const response = await request(location, { redirect: 'error', signal: AbortSignal.timeout(45000) });
-        if (!response.ok) throw unreadable;
-        const zip = Buffer.from(await response.arrayBuffer());
-        if ('sha256:' + createHash('sha256').update(zip).digest('hex') !== artifact.digest) throw unreadable;
-        const code = [
-          'import io, sys, zipfile',
-          'z = zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read()))',
-          'name = "' + (monitor ? 'state.json' : 'candidate.json') + '"',
-          'if z.namelist() != [name] or z.infolist()[0].file_size > 16*1024*1024: sys.exit(1)',
-          'sys.stdout.buffer.write(z.read(name))',
-        ].join('\n');
-        return JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
-          input: zip, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30000, stdio: ['pipe', 'pipe', 'ignore'],
-        }));
-      } catch { throw unreadable; }
+      const data = await download(run, matches[0], monitor ? 'state.json' : 'candidate.json');
+      times.set(data, matches[0].created_at);
+      return data;
     },
   };
+
+  async function download(run, artifact, file) {
+    const unreadable = new Error('Unreadable DSH report ' + run.id + '/' + run.run_attempt);
+    const ref = artifact.workflow_run;
+    if (ref?.id !== run.id || ref.head_sha !== run.head_sha || ref.repository_id !== run.repository.id ||
+        ref.head_repository_id !== run.repository.id) throw unreadable;
+    try {
+      const location = new URL(await call('actions/artifacts/' + artifact.id + '/zip'));
+      if (location.protocol !== 'https:' || !/\.(blob\.core\.windows\.net|githubusercontent\.com|actions\.githubusercontent\.com)$/.test(location.hostname)) throw unreadable;
+      // Never forward the GitHub token or print signed download locations.
+      const response = await request(location, { redirect: 'error', signal: AbortSignal.timeout(45000) });
+      if (!response.ok) throw unreadable;
+      const zip = Buffer.from(await response.arrayBuffer());
+      if ('sha256:' + createHash('sha256').update(zip).digest('hex') !== artifact.digest) throw unreadable;
+      const code = [
+        'import io, sys, zipfile',
+        'z = zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read()))',
+        'name = "' + file + '"',
+        'if z.namelist() != [name] or z.infolist()[0].file_size > 16*1024*1024: sys.exit(1)',
+        'sys.stdout.buffer.write(z.read(name))',
+      ].join('\n');
+      return JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
+        input: zip, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30000, stdio: ['pipe', 'pipe', 'ignore'],
+      }));
+    } catch { throw unreadable; }
+  }
 }

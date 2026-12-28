@@ -6,13 +6,13 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import spawn from 'cross-spawn';
-import { connector, host, npmJson, validateConnector } from './check-dsh-hosts.mjs';
+import { connector, host, npmJson, rejects, validateConnector } from './check-dsh-hosts.mjs';
 import { planHosts, integrityOf } from './dsh-host-plan.mjs';
-import { planRun, summarize } from './dsh-regression.mjs';
+import { planRun, published, summarize } from './dsh-regression.mjs';
 import { legacyResult } from './dsh-candidate.mjs';
 import { dependencies, reviewedFiles } from './dsh-evidence.mjs';
 import { discovery, hostSignal, recordMonitor } from './dsh-monitor.mjs';
-import { checkoutContent, runRow } from './dsh-regression-runner.mjs';
+import { checkoutContent, componentPlan, runRow } from './dsh-regression-runner.mjs';
 import { smartModeQaVersion } from './fixtures/smart-mode-package-version.mjs';
 
 const env = process.env;
@@ -30,6 +30,10 @@ export async function retry(fn, ms = 2000) {
       await delay(ms * (i + 1));
     }
   }
+}
+
+export function resolveComponents(scan, monitor = false) {
+  return retry(() => componentPlan(scan, name => npmJson(encodeURIComponent(name)), monitor));
 }
 
 async function packages(mode) {
@@ -95,11 +99,25 @@ async function prepare(directory, run) {
   const previous = history(run);
   const candidate = read('package.json');
   const trusted = run.mode === 'main' && (env.GITHUB_REF === 'refs/heads/main' || env.TAG_CHECK === 'true');
-  const scan = trusted ? await (await import('./dsh-release.mjs')).candidatePlan(run.sha, candidate)
+  const discovered = trusted ? await (await import('./dsh-release.mjs')).candidatePlan(run.sha, candidate)
     : planHosts(await retry(() => npmJson(encodeURIComponent(host))), candidate, previous?.catalog);
+  const channels = await packages(run.mode);
+  if (run.mode === 'monitor') {
+    // A transient component outage must not hide a confirmed declaration fault.
+    const admission = [];
+    for (const [label, manifest] of Object.entries({ main: candidate, ...channels })) {
+      if (!manifest) continue;
+      const target = label === 'main' ? { version: candidate.version } : published(manifest);
+      for (const { version, os } of discovered.matrix) if (rejects(manifest, version).length) {
+        admission.push({ key: [label, version, os].join('/'), target });
+      }
+    }
+    if (admission.length) output('admission', admission);
+  }
+  const scan = await resolveComponents(discovered, run.mode === 'monitor');
   mkdirSync(directory, { recursive: true });
   const pr = run.mode === 'pr' ? buildPr(candidate, directory) : undefined;
-  const plan = planRun({ scan, candidate, run, pr, previous, packages: await packages(run.mode), suite: suiteId() });
+  const plan = planRun({ scan, candidate, run, pr, previous, packages: channels, suite: suiteId() });
   if (run.mode !== 'monitor') {
     plan.dependencies = dependencies();
     plan.node = process.versions.node;

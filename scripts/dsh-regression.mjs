@@ -6,7 +6,8 @@ import { confirmedFailure } from './dsh-tap.mjs';
 
 const labels = ['latest', 'next'];
 const keyOf = (label, row) => [label, row.version, row.os].join('/');
-const identity = (row) => ({ target: row.target, integrity: row.integrity, groups: row.groups, suite: row.suite });
+const identity = ({ target, integrity, groups, suite, componentDigests }) =>
+  ({ target, integrity, groups, suite, componentDigests });
 
 function alreadyChecked(slot, row) {
   if (!slot?.pass || slot.fault || !slot.source || slot.source.mode !== 'monitor') return false;
@@ -21,7 +22,7 @@ function alreadyChecked(slot, row) {
   return same(slot.pass, identity(row));
 }
 
-function published(pkg) {
+export function published(pkg) {
   if (!pkg) return null;
   validateConnector(pkg);
   return { kind: 'npm', version: pkg.version, integrity: integrityOf(pkg), requirements: requirements(pkg) };
@@ -60,6 +61,10 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
   for (const host of scan.matrix) for (const item of targets) {
     const { target, manifest } = item;
     const row = { ...host, target, suite, run, groups: target.kind === 'npm' ? ['base'] : host.groups };
+    if (target.kind === 'npm') {
+      const keys = componentsFor(row).map(part => '@deepseek-ai/dsh-' + part + '@' + row.version);
+      row.componentDigests = Object.fromEntries(keys.map(key => [key, host.componentDigests[key]]));
+    }
     const needed = [];
     for (const label of item.labels) {
       const key = keyOf(label, row);
@@ -78,6 +83,7 @@ function verify(row, report) {
   if (!same(row, report?.row) || !Array.isArray(report.results) ||
       !/^[a-f0-9]{64}$/.test(report.content) || !report.node ||
       !same(componentsFor(row), report.components) ||
+      !row.componentDigests || !same(row.componentDigests, report.installedComponents) ||
       !same(row.groups, report.results.map(item => item?.group))) return { status: 'incomplete' };
   const failed = report.results.filter(confirmedFailure);
   const incomplete = report.results.some(r => r.incomplete ||
@@ -126,7 +132,9 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
       } else if (outcome.status === 'passed') {
         slots[key] = { pass: identity(row), source: run };
       } else {
-        slots[key] = { fault: { key, target: row.target, groups: outcome.groups } };
+        const prior = slots[key]?.fault;
+        const keep = outcome.incomplete && same(prior?.target, row.target) ? prior.groups : [];
+        slots[key] = { fault: { key, target: row.target, groups: [...new Set([...keep, ...outcome.groups])] } };
       }
     }
   }

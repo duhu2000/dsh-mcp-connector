@@ -135,6 +135,8 @@ jobs:
     if: needs.plan.outputs.reuse != 'true'
     name: Host visibility (${{ matrix.os }}, ${{ matrix.host }})
     runs-on: ${{ matrix.os }}
+    env:
+      LEGACY_HOST: ${{ matrix.host }}
     strategy:
       fail-fast: false
       matrix:
@@ -181,7 +183,6 @@ jobs:
       - name: Record required legacy checks
         if: "!cancelled()"
         env:
-          LEGACY_HOST: ${{ matrix.host }}
           LEGACY_STEPS: ${{ toJSON(steps) }}
         run: node scripts/dsh-legacy-result.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -208,6 +209,7 @@ jobs:
     # Pin the published predecessor so release PRs can pass before their version is published.
     env:
       DSH_SMART_PACKAGE_BASELINE_VERSION: 0.2.111
+      LEGACY_HOST: 0.2.2-rc.1
     strategy:
       fail-fast: false
       matrix:
@@ -269,7 +271,6 @@ jobs:
       - name: Record required legacy checks
         if: "!cancelled()"
         env:
-          LEGACY_HOST: 0.2.2-rc.1
           LEGACY_STEPS: ${{ toJSON(steps) }}
         run: node scripts/dsh-legacy-result.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -8,7 +8,7 @@ import * as monitor from '../scripts/dsh-monitor.mjs';
 import * as market from '../scripts/check-market-visibility.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { cases } from '../fixtures/dsh-releases.mjs';
-import { componentsFor } from '../scripts/dsh-regression-runner.mjs';
+import { bindComponents, componentsFor } from '../scripts/dsh-regression-runner.mjs';
 import { execFileSync } from 'node:child_process';
 import { planRun, summarize } from '../scripts/dsh-regression.mjs';
 import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
@@ -22,8 +22,9 @@ const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
 const name = '@deepseek-ai/dsh';
 const run = { mode: 'monitor', id: '71', attempt: '1', number: 8, sha: 'a'.repeat(40) };
 const versions = [...hosts, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
-const scan = planHosts({ name, 'dist-tags': { latest: added },
-  versions: Object.fromEntries(versions.map(version => [version, { name, version, dist: { integrity } }])) }, pkg);
+const scan = bindComponents(planHosts({ name, 'dist-tags': { latest: added },
+  versions: Object.fromEntries(versions.map(version => [version, { name, version, dist: { integrity } }])) }, pkg),
+(name, version) => ({ name, version, dist: { integrity } }));
 const published = { ...pkg, dist: { integrity } };
 const plan = planRun({ scan, run, candidate: pkg, suite: 'a', packages: { latest: published, next: published } });
 test('a new host is searched in both regions, missing region preserves the last fault and clock', () => {
@@ -87,6 +88,7 @@ test('PR test package runs after failures and refuses any missing required job',
 
 function receipts(plan) {
   return plan.rows.map(row => ({ row, node: '24.24.0', content: 'c'.repeat(64), components: componentsFor(row),
+    installedComponents: row.componentDigests,
     results: row.groups.map(group => ({ group, names: cases[group], ok: true })) }));
 }
 
@@ -207,6 +209,121 @@ test('a lost checkpoint and incomplete recheck cannot overwrite the open inciden
   assert.equal(writes.length, 1);
   assert.match(writes[0].body, /保留原有故障/);
 });
+
+test('consecutive incomplete rows retain both group incidents until a verified recovery', () => {
+  const packages = { latest: published, next: published };
+  const list = receipts(plan);
+  const row = list.find(r => r.row.version === added && r.row.labels.includes('main'));
+  row.results[0].ok = false;
+  const first = summarize(plan, list.filter(r => r !== list.at(-1)), packages, 'failure');
+  const original = monitor.regressionEntry(plan, first, null, 10);
+  assert.equal(original.failed, true);
+  const retry = planRun({ scan, run, candidate: pkg, suite: 'a', packages, previous: first });
+  const second = receipts(retry);
+  const changed = second.find(r => r.row.labels.includes('main'));
+  changed.results[0] = { group: 'base', ok: false, incomplete: true, names: [] };
+  changed.results[1].ok = false;
+  const partial = summarize(retry, second, packages, 'failure');
+  const entry = monitor.regressionEntry(retry, partial, original, 20);
+  assert.equal(entry.at, 0);
+  for (const group of ['base', 'workspace']) {
+    assert.ok(alertLines('host', entry, 1, 20).some(line => line.includes(added) && line.includes(group)));
+    assert.ok(partial.faults.some(f => f.groups.includes(group)));
+  }
+  const good = summarize(retry, receipts(retry), packages);
+  assert.deepEqual(alertLines('host', monitor.regressionEntry(retry, good, entry, 30), 1, 30), []);
+});
+
+test('after history loss a shorter green plan cannot close an unobserved host or region', async () => {
+  for (const kind of ['host', 'market']) {
+    const { host, packages } = incidents();
+    const reports = Object.fromEntries(hosts.map(host => [host, { host, at: 10, global: ok, china: ok }]));
+    reports[added].china = { complete: true, codes: ['hidden'] };
+    const previous = kind === 'host' ? host : observeMarket({ hosts, reports, now: 11, since: 1 });
+    const marker = '<!-- dsh-connector-' + kind + '-alert-v1 -->\n';
+    const issue = { user: { login: 'github-actions[bot]' }, number: 1, state: 'open',
+      body: marker + alertLines(kind, previous, 1, 11).map(line => '- ' + line).join('\n') };
+    const comments = [];
+    const github = { paginate: async method => method === 'comments' ? comments : [issue], rest: { issues: {
+      listComments: 'comments', update: async patch => Object.assign(issue, patch),
+      createComment: async patch => comments.push({ ...patch, user: issue.user }),
+    } } };
+    reports[added].china = ok;
+    const check = async versions => {
+      const fresh = planRun({ scan: { ...scan, hosts: scan.hosts.filter(h => versions.includes(h.version)),
+        matrix: scan.matrix.filter(h => versions.includes(h.version)) }, run, candidate: pkg, suite: 'a', packages });
+      const entry = kind === 'host' ? monitor.regressionEntry(fresh, summarize(fresh, receipts(fresh), packages), null, 20)
+        : observeMarket({ hosts: versions, reports, now: 20, since: 1 });
+      return monitor.reconcileAlert({ github, repo: {}, kind, entry, since: 1, now: 20, runId: 5 });
+    };
+    assert.equal(await check(testedHosts), 'pending');
+    assert.equal(await check(testedHosts), 'quiet');
+    assert.equal(issue.state, 'open');
+    assert.equal(await check(hosts), 'closed');
+  }
+});
+
+test('only a current admission may raise an early alert, never close or duplicate an incident', async () => {
+  const latest = { ...published, version: '0.2.998', engines: { dsh: '<' + added } };
+  const packages = { latest, next: published };
+  const rejected = planRun({ scan, run, candidate: pkg, suite: 'a', packages });
+  const issue = { number: 1, user: { login: 'github-actions[bot]' }, state: 'open',
+    body: '<!-- dsh-connector-host-alert-v1 -->\n- next ' + pkg.version + ' · DSH ' + added + ' · windows-latest · base' };
+  const writes = [];
+  const github = { paginate: async method => method === 'comments' ? writes : [issue], rest: { issues: {
+    listComments: 'comments', createComment: async patch => writes.push({ ...patch, user: issue.user }),
+  } } };
+  const alert = async current => monitor.notifyAdmission({ github, repo: {}, rejected: rejected.rejected, runId: 5,
+    read: async label => current[label] });
+  assert.equal(await alert({ latest: published, next: published }), 'quiet');
+  assert.equal(await alert(packages), 'pending');
+  assert.equal(await alert(packages), 'quiet');
+  assert.equal(writes.length, 1);
+  assert.match(writes[0].body, /latest .*admission/);
+  assert.match(issue.body, /next .*base/);
+  github.rest.issues.update = async patch => Object.assign(issue, patch);
+  const rows = receipts(rejected);
+  rows.find(r => r.row.version === added && r.row.os === 'windows-latest' &&
+    r.row.labels.includes('next')).results[0].ok = false;
+  const state = summarize(rejected, rows, packages, 'failure');
+  const entry = monitor.regressionEntry(rejected, state, null, 20);
+  await monitor.reconcileAlert({ github, repo: {}, kind: 'host', entry, since: 1, now: 20, runId: 5 });
+  assert.match(issue.body, /latest .*admission/);
+  assert.equal(writes.length, 1);
+  assert.equal(await alert(packages), 'quiet');
+  const workflow = read('.github/workflows/dsh-monitor.yml');
+  assert.match(workflow, /notify-admission:\s+needs: plan/);
+  assert.match(workflow, /needs: \[record, notify-admission\]/);
+  assert.ok(read('scripts/run-dsh-regression.mjs').includes("output('admission'"));
+  const writer = read('.github/workflows/dsh-host-alert.yml');
+  assert.doesNotMatch(writer, /npm install|download-artifact|actions: write|id-token/);
+  assert.equal(workflow.split('uses: ./.github/workflows/dsh-host-alert.yml').length, 3);
+});
+
+test('an overdue market alert reaches the writer even when discovery skips visibility', () => {
+  const state = recordMonitor({ env: { MODE: 'monitor', MARKET_RESULT: 'skipped', MARKET_DUE: 'true', STARTED: '10' },
+    previous: { since: 1, market: { at: 2, failed: false, issues: {} } }, now: 26 * 3600_000 });
+  assert.equal(state.market.failed, true);
+  assert.match(alertLines('market', state.market, 1, 26 * 3600_000).join(), /24 小时/);
+  const writer = read('.github/workflows/dsh-monitor.yml').split('\n  notify-market:')[1];
+  assert.match(writer, /needs\.plan\.outputs\.market == 'true'/);
+});
+
+test('a host name without proof of the original group and platform cannot clear a bot finding', async () => {
+  const issue = { number: 1, user: { login: 'github-actions[bot]' }, state: 'open',
+    body: '<!-- dsh-connector-host-alert-v1 -->\n- main ' + pkg.version + ' · DSH ' + added + ' · windows-latest · workspace' };
+  const github = { paginate: async method => method === 'comments' ? [] : [issue], rest: { issues: {
+    listComments: 'comments', createComment: async () => {}, update: async patch => Object.assign(issue, patch),
+  } } };
+  const entry = monitor.regressionEntry(plan, summarize(plan, receipts(plan), { latest: published, next: published }), null, 30);
+  const check = () => monitor.reconcileAlert({ github, repo: {}, kind: 'host', entry, since: 1, now: 30, runId: 5 });
+  const original = entry.coverage;
+  entry.coverage = { ['main/' + added + '/windows-latest']: ['base'] };
+  assert.equal(await check(), 'pending');
+  entry.coverage = original;
+  assert.equal(await check(), 'closed');
+});
+
 
 test('the rollback metadata-only entry cannot mark a real host incident recovered', async t => {
   const { host, regression } = incidents();

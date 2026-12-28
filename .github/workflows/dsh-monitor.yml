@@ -53,6 +53,7 @@ jobs:
       matrix: ${{ steps.discover.outputs.matrix }}
       pending: ${{ steps.discover.outputs.pending }}
       discovered: ${{ steps.discover.outcome }}
+      admission: ${{ steps.discover.outputs.admission }}
       market_due: ${{ steps.discover.outputs.market_due }}
       versions: ${{ steps.discover.outputs.market }}
       started: ${{ steps.plan.outputs.started }}
@@ -249,37 +250,37 @@ jobs:
         if: steps.record.outputs.incomplete == 'true'
         run: exit 1
 
-  # Only validated facts from the single collector reach the two independent writers.
+  # Use the same serialized host writer for both phases. Only the final
+  # observation can replace or close an outstanding incident.
   notify:
-    needs: record
+    needs: [record, notify-admission]
     if: >-
       always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
       github.ref == 'refs/heads/main' && needs.record.outputs.host != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
+    permissions: &host-permissions
       contents: read
       issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          HOST: ${{ needs.record.outputs.host }}
-          SINCE: ${{ needs.record.outputs.since }}
-        with:
-          script: |
-            const { pathToFileURL } = require('node:url')
-            const { reconcileAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            core.info(await reconcileAlert({ github, repo: context.repo, kind: 'host',
-              entry: JSON.parse(process.env.HOST), since: Number(process.env.SINCE), runId: context.runId }))
+    uses: ./.github/workflows/dsh-host-alert.yml
+    with:
+      host: ${{ needs.record.outputs.host }}
+      since: ${{ needs.record.outputs.since }}
 
-  notify-market:
-    needs: [record, visibility]
+  notify-admission:
+    needs: plan
     if: >-
       always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
-      github.ref == 'refs/heads/main' && needs.visibility.result != 'skipped' && needs.record.outputs.market != ''
+      github.ref == 'refs/heads/main' && needs.plan.outputs.admission != ''
+    permissions: *host-permissions
+    uses: ./.github/workflows/dsh-host-alert.yml
+    with:
+      admission: ${{ needs.plan.outputs.admission }}
+
+  notify-market:
+    needs: [plan, record, visibility]
+    if: >-
+      always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
+      github.ref == 'refs/heads/main' && needs.record.outputs.market != '' &&
+      (needs.visibility.result != 'skipped' || needs.plan.outputs.market == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

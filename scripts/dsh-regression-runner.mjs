@@ -7,7 +7,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connector, host, requirements } from './check-dsh-hosts.mjs';
 import { readTap } from './dsh-tap.mjs';
-import { groupsFor } from './dsh-host-plan.mjs';
+import { groupsFor, integrityOf } from './dsh-host-plan.mjs';
+import { legacyParts } from './dsh-legacy-result.mjs';
 
 const repo = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -81,17 +82,51 @@ export function componentsFor(row) {
   return names;
 }
 
+function requiredParts(item) {
+  if (['smart', 'injection', 'visibility'].includes(item.groups[0])) return legacyParts(item.groups[0], item.version);
+  return Object.fromEntries(componentsFor(item).map(part => ['dsh-' + part, item.version]));
+}
+
+export function bindComponents(scan, lookup, monitor = false) {
+  const add = item => {
+    const componentDigests = {};
+    for (const [part, version] of Object.entries(requiredParts(item))) {
+      const name = '@deepseek-ai/' + part;
+      const pkg = lookup(name, version);
+      if (pkg?.name !== name || pkg.version !== version) throw new Error('Missing component ' + name + '@' + version);
+      componentDigests[name + '@' + version] = integrityOf(pkg);
+    }
+    return { ...item, componentDigests };
+  };
+  return { ...scan, hosts: scan.hosts.map(add), matrix: scan.matrix.map(add),
+    legacy: monitor ? scan.legacy : scan.legacy.map(add) };
+}
+
+// Resolve each package once for all versions and both platforms.
+export async function componentPlan(scan, read, monitor = false) {
+  const items = monitor ? scan.hosts : [...scan.hosts, ...scan.legacy];
+  const parts = new Set(items.flatMap(item => Object.keys(requiredParts(item))));
+  const indexes = new Map();
+  await Promise.all([...parts].map(async part => {
+    const name = '@deepseek-ai/' + part;
+    indexes.set(name, (await read(name)).versions);
+  }));
+  return bindComponents(scan, (name, version) => indexes.get(name)?.[version], monitor);
+}
+
 function checkHost(directory, row) {
   checkInstall(directory, host, row.version, row.integrity);
   const require = createRequire(join(directory, 'package.json'));
-  const names = componentsFor(row);
-  for (const part of names) {
+  const installed = {};
+  for (const part of componentsFor(row)) {
     const name = host + '-' + part;
     const file = require.resolve(name + '/package.json');
     assert.equal(realpathSync(file), join(directory, 'node_modules', name, 'package.json'));
-    assert.equal(json(file).version, row.version, name);
+    const key = name + '@' + row.version;
+    checkInstall(directory, name, row.version, row.componentDigests[key]);
+    installed[key] = row.componentDigests[key];
   }
-  return names;
+  return installed;
 }
 
 function installTests(root, groups) {
@@ -118,7 +153,7 @@ export function runRow(row, fixture) {
   const { target, version } = row;
   assert.equal(row.os, ({ linux: 'ubuntu-latest', win32: 'windows-latest' })[process.platform]);
   assert.deepEqual(row.groups, target.kind === 'npm' ? ['base'] : groupsFor(version));
-  const components = checkHost(directory, row);
+  const installedComponents = checkHost(directory, row);
   const profile = join(directory, 'profile');
   const root = target.kind === 'main' ? repo : join(profile, 'node_modules', connector);
   const content = checkTarget(profile, root, target);
@@ -138,5 +173,5 @@ export function runRow(row, fixture) {
     return result;
   });
   assert.equal(checkTarget(profile, root, target), content);
-  return { row, node: process.versions.node, components, content, results };
+  return { row, node: process.versions.node, components: componentsFor(row), installedComponents, content, results };
 }

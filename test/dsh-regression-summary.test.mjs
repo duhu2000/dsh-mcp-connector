@@ -6,6 +6,7 @@ import { cases, upcomingRCs } from '../fixtures/dsh-releases.mjs';
 import { testedHosts } from '../scripts/check-dsh-hosts.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { planRun, summarize } from '../scripts/dsh-regression.mjs';
+import { bindComponents } from '../scripts/dsh-regression-runner.mjs';
 
 const candidate = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
 const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
@@ -19,12 +20,14 @@ const platformPairs = testedHosts.length * 2;
 function scan(extra = []) {
   const name = '@deepseek-ai/dsh';
   const versions = [...testedHosts, ...extra, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
-  return planHosts({ name, 'dist-tags': { latest: testedHosts.at(-1) },
-    versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }, candidate);
+  return bindComponents(planHosts({ name, 'dist-tags': { latest: testedHosts.at(-1) },
+    versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }, candidate),
+  (name, version) => ({ name, version, dist: { integrity } }));
 }
 const plan = (options = {}) => planRun({ scan: scan(), candidate, run, packages, suite: 'a', ...options });
 function reports(p) {
   return p.rows.map(row => ({ row: structuredClone(row), node: '24.22.3', content: 'a'.repeat(64),
+    installedComponents: row.componentDigests,
     components: ['app-boot', 'tools', 'scope', 'mcp-client', ...(row.groups.includes('workspace')
       ? ['workspace', 'agent-loop', 'storage-domain', 'storage-json'] : []),
     ...(row.groups.includes('web') ? ['client-connection'] : [])],
@@ -132,6 +135,24 @@ for (const version of [candidate.version, semver.inc(candidate.version, 'patch')
     assert.equal(plan({ previous: null, packages: channels }).rows.length, platformPairs * 2);
   });
 }
+
+test('complete assertion diagnostics survive outer timeouts without accepting truncated TAP', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const child = spawnSync(process.execPath, ['--test-reporter=tap', '-e',
+    "const t=require('node:test');t('failed',()=>require('node:assert/strict').equal(1,2));" +
+    "t('slow',()=>new Promise(r=>setTimeout(r,30000)))"], { encoding: 'utf8', timeout: 2500,
+    env: { NODE_DISABLE_COMPILE_CACHE: '1', SystemRoot: process.env.SystemRoot } });
+  assert.equal(child.error?.code, 'ETIMEDOUT');
+  assert.match(child.stdout, /ERR_ASSERTION/);
+  const read = stdout => readResults({ ...child, stdout }, 'base', nextRC);
+  assert.equal(read(child.stdout).failed, true);
+  for (const text of ['', 'not ok 1 - missing', child.stdout.split('ERR_ASSERTION')[0],
+    child.stdout.replace(' - failed', ' - failed # TODO'), child.stdout.replace(' - failed', ' - failed # SKIP')]) {
+    assert.equal(read(text).incomplete, true);
+    assert.ok(!read(text).failed);
+  }
+});
 
 function windowsIncident() {
   const p = plan({ scan: scan([nextRC]) });

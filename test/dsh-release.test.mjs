@@ -7,7 +7,7 @@ import * as regression from '../scripts/dsh-regression.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { testedHosts } from '../scripts/dsh-monitor.mjs';
 import { cases, upcomingRCs } from '../fixtures/dsh-releases.mjs';
-import { componentsFor } from '../scripts/dsh-regression-runner.mjs';
+import { bindComponents, componentsFor } from '../scripts/dsh-regression-runner.mjs';
 
 const sha = 'a'.repeat(40);
 const suite = 'b'.repeat(64);
@@ -19,11 +19,12 @@ const [rc] = upcomingRCs('0.4.0', 1);
 const source = { path: '.github/workflows/ci.yml', id: 10, run_number: 5, run_attempt: 1,
   event: 'push', head_branch: 'main', head_sha: sha, repository: repo, head_repository: repo,
   status: 'completed', conclusion: 'success', run_started_at: '2026-01-01T00:00:00Z' };
+const fixtureComponent = (name, version) => ({ name, version, dist: { integrity } });
 function current(extra = [], latest = testedHosts[0]) {
   const versions = [...testedHosts, ...extra, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
   const scan = planHosts({ name, 'dist-tags': { latest }, versions: Object.fromEntries(versions.map(version =>
     [version, { version, name, dist: { integrity } }])) }, candidate);
-  return { scan, sha, suite, candidate, files: 'c'.repeat(64), dependencies: 'd'.repeat(64) };
+  return { scan: bindComponents(scan, fixtureComponent), sha, suite, candidate, files: 'c'.repeat(64), dependencies: 'd'.repeat(64) };
 }
 function legacyChecks(group) {
   const visibility = ['native', 'microtask', 'immediate'].map(x => 'installed Host visibility lifecycle: ' + x + ' tools/change');
@@ -41,9 +42,11 @@ function report(input = current(), meta = source) {
   const run = { id: String(meta.id), attempt: String(meta.run_attempt), sha, mode: 'main', number: meta.run_number };
   const plan = regression.planRun({ ...input, run });
   const reports = plan.rows.map(row => ({ row, content: 'b'.repeat(64), node: '24.24.0', components: componentsFor(row),
+    installedComponents: row.componentDigests,
     results: row.groups.map(group => ({ group, ok: true, names: cases[group] })) }));
   const legacy = plan.legacy.flatMap(h => ['ubuntu-latest','windows-latest'].map(os => ({
     run, os, version: h.version, installed: h.version, integrity: h.integrity, groups: h.groups,
+    installedComponents: h.componentDigests,
     checks: legacyChecks(h.groups[0]), ok: true })));
   return { run, node: '24.24.0', files: input.files, dependencies: input.dependencies, suite: input.suite, hosts: plan.hosts,
     legacyHosts: plan.legacy, reports, legacy, status: 'success' };
@@ -241,7 +244,7 @@ test('preparation, tag and final check share one complete report, or require a f
   const selected = () => readFileSync(output, 'utf8').trim().split('\n').at(-1).split('=')[1];
   assert.equal(selected(), '10/1');
   process.env.DSH_SOURCE = selected();
-  assert.equal(await finalCheck(api, inspect), 0);
+  assert.equal(await finalCheck(api, inspect, async () => input.scan), 0);
   input = current([rc]);
   await assert.rejects(finalCheck(api, inspect), /mismatch|failed/i);
   assert.equal(await checkTag(input, api), null);
@@ -249,7 +252,7 @@ test('preparation, tag and final check share one complete report, or require a f
   process.env.DSH_SOURCE = selected();
   await assert.rejects(finalCheck(api, inspect));
   api.runs = async () => [source, tag];
-  assert.equal(await finalCheck(api, inspect), 0);
+  assert.equal(await finalCheck(api, inspect, async () => input.scan), 0);
   await assert.rejects(finalCheck(api, async () => { throw Error('No npm metadata'); }), /metadata/);
   process.env.GITHUB_RUN_ATTEMPT = '2';
   await assert.rejects(checkTag(input, api));
@@ -289,6 +292,150 @@ test('a later incomplete rerun cannot erase a confirmed failure on this same com
 });
 
 const newer = { ...source, id: 41, run_number: 7, run_started_at: '2026-01-05T00:00:00Z' };
+test('same-attempt modern or legacy failures veto a pass before the candidate is uploaded', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  for (const status of ['in_progress', 'completed']) for (const legacy of [false, true]) {
+    const active = { ...newer, status, conclusion: status === 'completed' ? 'cancelled' : null };
+    const data = report(current(), active);
+    if (legacy) data.legacy[0].ok = false;
+    else data.reports[0].results[0].ok = false;
+    const api = { runs: async () => [active, source], report: async r => r === source ? report() : null,
+      receipts: async r => { assert.equal(r, active); return { reports: data.reports.slice(0, 1), legacy: data.legacy.slice(0, 1) }; } };
+    for (const input of [current(), { ...current(), source: '10/1' }]) {
+      const result = await findCandidate(input, api);
+      assert.equal(result.action, 'stop');
+      assert.match(result.reason, /ubuntu-latest/);
+    }
+    api.receipts = async () => ({ reports: report().reports, legacy: [] });
+    assert.equal((await findCandidate(current(), api)).action, 'retest');
+  }
+});
+
+test('only a successful run started after a confirmed failure can supersede it', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  const bad = { ...source, conclusion: 'failure', updated_at: '2026-01-05T01:00:00Z' };
+  const failed = report();
+  failed.reports[0].results[0].ok = false;
+  const api = { runs: async () => [newer, bad], report: async r => r === bad ? failed : report(current(), r) };
+  for (const input of [current(), { ...current(), source: '41/1' }]) {
+    assert.equal((await findCandidate(input, api)).action, 'stop');
+  }
+  bad.updated_at = '2026-01-04T23:59:59Z';
+  assert.equal((await findCandidate(current(), api)).action, 'reuse');
+});
+
+test('final verification reads the registry again after the last artifact', async t => {
+  const original = process.env;
+  t.after(() => { process.env = original; });
+  process.env = { ...original, GITHUB_ACTIONS: 'false' };
+  const { finalCheck } = await import('../scripts/dsh-release.mjs');
+  let read = false;
+  const api = { runs: async () => [source], report: async () => { read = true; return report(); } };
+  const inspect = async () => current();
+  await assert.rejects(finalCheck(api, inspect, async () => {
+    assert.ok(read);
+    return current([rc]).scan;
+  }), /plan|DSH/i);
+  await assert.rejects(finalCheck(api, inspect, async () => { throw Error('Registry unavailable'); }), /Registry/);
+  assert.equal(await finalCheck(api, inspect, async () => current([], testedHosts.at(-1)).scan), 0);
+});
+
+test('conflicting retained digests do not depend on enumeration order', async () => {
+  const { knownHosts } = await import('../scripts/dsh-release.mjs');
+  const prior = { ...source, head_sha: 'e'.repeat(40), id: 8 };
+  const ci = report(current(), prior);
+  ci.run.sha = prior.head_sha;
+  const monitor = { ...source, id: 12, path: '.github/workflows/dsh-monitor.yml', event: 'schedule' };
+  const state = { schema: 2, writer: '12', regression: { run: { mode: 'monitor' },
+    catalog: { [testedHosts[0]]: 'sha512-' + Buffer.alloc(64, 3).toString('base64') } } };
+  for (const order of [[prior, monitor], [monitor, prior]]) {
+    await assert.rejects(knownHosts(sha, { mainRuns: async () => order, report: async r => r === prior ? ci : state }),
+      /conflicting.*integrity/i);
+  }
+});
+
+test('a successful dispatch with different dependencies gives actionable guidance once', async () => {
+  const { preflight } = await import('../scripts/dsh-release.mjs');
+  let count = 0;
+  const run = { ...newer, event: 'workflow_dispatch' };
+  const api = { runs: async () => [], dispatch: async () => { count++; return run.id; }, run: async () => run,
+    report: async () => report({ ...current(), dependencies: 'e'.repeat(64) }, run) };
+  await assert.rejects(preflight(api, async () => current()), /dependenc.*install/i);
+  assert.equal(count, 1);
+});
+
+test('a fully verified host pass in unrelated failed CI does not displace an eligible green run', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  const failed = { ...newer, conclusion: 'failure' };
+  const api = { runs: async () => [failed, source], report: async r => report(current(), r) };
+  const result = await findCandidate(current(), api);
+  assert.equal(result.action, 'reuse');
+  assert.equal(result.source, '10/1');
+  assert.equal((await findCandidate(current(), { ...api, runs: async () => [failed] })).action, 'retest');
+});
+
+test('missing or substituted installed component digests invalidate modern and all legacy receipts', async () => {
+  const input = current();
+  for (const row of ['base', 'visibility', 'injection', 'smart']) {
+    const data = report(input);
+    const item = row === 'base' ? data.reports[0] : data.legacy.find(r => r.groups[0] === row);
+    item.installedComponents = { ...item.installedComponents, ['@deepseek-ai/dsh-tools@' + (item.version ?? item.row.version)]: 'changed' };
+    assert.equal(await decide(input, data), 'retest', row);
+    delete item.installedComponents;
+    assert.equal(await decide(input, data), 'retest', row);
+  }
+});
+
+test('registry component identity is checked again even when the DSH root digest is unchanged', async () => {
+  const old = current(), fresh = current();
+  fresh.scan.hosts[0].componentDigests = { unexpected: 'changed' };
+  const { samePlan } = await import('../scripts/dsh-candidate.mjs');
+  assert.equal(samePlan(old, fresh), false);
+  assert.equal(await decide(fresh, report(old)), 'retest');
+});
+
+test('a later complete monitor recheck resolves the exact digest conflict, never a partial pass', async () => {
+  const { knownHosts } = await import('../scripts/dsh-release.mjs');
+  const prior = { ...source, head_sha: 'e'.repeat(40), id: 8, updated_at: '2026-01-02T00:00:00Z' };
+  const ci = report(current(), prior);
+  ci.run.sha = prior.head_sha;
+  ci.hosts[0].integrity = 'sha512-' + Buffer.alloc(64, 7).toString('base64');
+  const monitor = { ...newer, path: '.github/workflows/dsh-monitor.yml', event: 'schedule' };
+  const run = { id: '41', mode: 'monitor', attempt: '1', number: 7, sha };
+  const pkg = { ...candidate, dist: { integrity } };
+  const packages = { latest: pkg, next: pkg };
+  const plan = regression.planRun({ ...current(), run, packages });
+  const rows = plan.rows.map(row => ({ row, node: '24.24.0', content: 'b'.repeat(64), components: componentsFor(row),
+    installedComponents: row.componentDigests, results: row.groups.map(group => ({ group, ok: true, names: cases[group] })) }));
+  const state = { schema: 2, writer: '41', regression: regression.summarize(plan, rows, packages) };
+  const api = { mainRuns: async () => [monitor, prior], report: async r => r === prior ? ci : state };
+  assert.equal((await knownHosts(sha, api))[testedHosts[0]], integrity);
+  const quiet = { ...monitor, id: 42, run_number: 8 };
+  const copied = { ...state, writer: '42', regression: { ...state.regression, run: { ...run, id: '42', number: 8 } } };
+  const poll = { mainRuns: async () => [prior, quiet], report: async r => r === prior ? ci : copied,
+    attempt: async () => monitor };
+  assert.equal((await knownHosts(sha, poll))[testedHosts[0]], integrity);
+  await assert.rejects(knownHosts(sha, { ...poll, attempt: async () => prior }), /conflicting/i);
+  delete state.regression.slots['main/' + testedHosts[0] + '/windows-latest'];
+  await assert.rejects(knownHosts(sha, api), /conflicting/i);
+});
+
+test('an unfinished summary cannot conceal an uploaded assertion, or override its timestamp', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  const active = { ...newer, status: 'in_progress', conclusion: null };
+  const failed = report(current(), active);
+  failed.reports[0].results[0].ok = false;
+  const api = { runs: async () => [active, source], report: async r => r === source ? report() : { run: failed.run },
+    receipts: async () => ({ reports: failed.reports, legacy: [] }) };
+  assert.equal((await findCandidate({ ...current(), source: '10/1' }, api)).action, 'stop');
+  const slow = { ...source, updated_at: '2026-01-06T00:00:00Z', conclusion: 'failure' };
+  const early = report();
+  early.reports[0].results[0].ok = false;
+  const later = { runs: async () => [slow, newer], report: async r => r === slow ? early : report(current(), r),
+    reportTime: data => data === early ? '2026-01-02T00:00:00Z' : undefined };
+  assert.equal((await findCandidate(current(), later)).action, 'reuse');
+});
+
 test('pinned evidence cannot bypass an unreadable newer failed run', async () => {
   const { requireCandidate } = await import('../scripts/dsh-release.mjs');
   const failed = { ...newer, conclusion: 'failure' };
@@ -375,7 +522,7 @@ test('a prior main commit can identify a missing host but cannot certify the new
   await assert.rejects(requireCandidate(current([rc]), { ...api, runs: async () => [] }));
   const untrusted = { ...previous, event: 'pull_request' };
   const scan = await candidatePlan(sha, candidate, { ...api, mainRuns: async () => [untrusted] }, api.metadata, 0);
-  assert.equal((await requireCandidate({ ...current(), scan }, api)).source, '10/1');
+  assert.equal((await requireCandidate({ ...current(), scan: bindComponents(scan, fixtureComponent) }, api)).source, '10/1');
 });
 
 test('a newer green run must not invalidate the complete report selected at tag time', async () => {
@@ -494,7 +641,8 @@ test('newer shorter green reports cannot hide a previously required release', as
   assert.ok(result.reason.includes(rc));
   const oldFailure = report();
   oldFailure.reports[0].results[0].ok = false;
-  assert.equal((await findCandidate(current(), { ...api, report: async r =>
+  const completed = { ...source, updated_at: '2026-01-02T00:00:00Z' };
+  assert.equal((await findCandidate(current(), { runs: async () => [newer, completed], report: async r =>
     r.id === 10 ? oldFailure : report(current(), r) })).action, 'reuse');
 });
 
