@@ -201,3 +201,59 @@ test('leaves already-mounted connections to legacy path (handled=false)', async 
   assert.equal(res.handled, false);
   assert.equal(fx.wakeCalls(), 0);
 });
+
+test('rejects whitespace-padded or non-string tool names before preview or wake', async () => {
+  const fx = makeFixture();
+  for (const badNames of [
+    ['mcp__repomix__file_system_read_directory', ' mcp__repomix__extra '],
+    ['mcp__repomix__file_system_read_directory', 123],
+    ['   '],
+  ]) {
+    await assert.rejects(() => runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'preview-activate',
+      input: { connectionKey: 'json-repomix', publicNames: badNames },
+    }));
+    await assert.rejects(() => runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'activate',
+      input: { connectionKey: 'json-repomix', publicNames: badNames, expectedRevision: 0, confirmed: true },
+    }));
+  }
+  assert.equal(fx.wakeCalls(), 0);
+  assert.equal(fx.activateCalls(), 0);
+});
+
+test('refuses preview and wake when Host session capability is unavailable', async () => {
+  const fx = makeFixture();
+  fx.deps.sessionInjection.status = () => ({
+    revision: 0,
+    capabilities: { unavailableReason: '缺少 Agent 会话服务' },
+  });
+  await assert.rejects(
+    () => runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'preview-activate',
+      input: {
+        connectionKey: 'json-repomix',
+        publicNames: ['mcp__repomix__file_system_read_directory'],
+      },
+    }),
+    /缺少 Agent 会话服务/,
+  );
+  await assert.rejects(
+    () => runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'activate',
+      input: {
+        connectionKey: 'json-repomix',
+        publicNames: ['mcp__repomix__file_system_read_directory'],
+        expectedRevision: 0,
+        confirmed: true,
+      },
+    }),
+    /缺少 Agent 会话服务/,
+  );
+  assert.equal(fx.wakeCalls(), 0);
+  assert.equal(fx.activateCalls(), 0);
+});
