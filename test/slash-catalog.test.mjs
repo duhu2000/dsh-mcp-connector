@@ -98,7 +98,7 @@ function makeFixture({
       if (typeof activateImpl === 'function') return activateImpl(targetAgent, opts, active);
       for (const publicName of opts.publicNames) {
         if (!active.some((entry) => entry.publicName === publicName)) {
-          active.push({ connectionKey: opts.connectionKey, publicName, expiresAt: Date.now() + opts.ttlMinutes * 60_000 });
+          active.push({ connectionKey: opts.connectionKey, publicName, expiresAt: Date.now() + (opts.ttlMinutes ?? 30) * 60_000 });
         }
       }
       revision += 1;
@@ -341,7 +341,7 @@ test('session-tool-grant: rejects always, session-allowlist, deny, cross-workspa
   }
 });
 
-test('session-tool-grant: wakes dormant connection before activating with ttlMinutes=30; handles wake & unobserved failures', async () => {
+test('session-tool-grant: wakes dormant connection and delegates expiry policy without hardcoded ttlMinutes; handles wake & unobserved failures', async () => {
   const rec = { key: 'k-qmd', serverName: 'qmd', name: 'QMD', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
 
   // Success path (even when stale active flag is true while dormant)
@@ -356,7 +356,7 @@ test('session-tool-grant: wakes dormant connection before activating with ttlMin
     assert.equal(res.ok, true);
     assert.equal(calls.wake.length, 1);
     assert.equal(calls.activate.length, 1);
-    assert.equal(calls.activate[0].opts.ttlMinutes, 30);
+    assert.equal('ttlMinutes' in calls.activate[0].opts, false);
     assert.deepEqual(calls.activate[0].opts.publicNames, ['mcp__qmd__search']);
     assert.equal(calls.activate[0].opts.confirmed, true);
   }

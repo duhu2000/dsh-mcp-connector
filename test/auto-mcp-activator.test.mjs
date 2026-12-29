@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { registerAutoMcpActivator } from '../lib/auto-mcp-activator.js';
-import { DEFAULT_SESSION_TOOL_TTL_MINUTES } from '../lib/session-injection.js';
 
 const claimEvent = 'agent/inbox/claimed';
 const preStepEvent = 'agent/pre-step';
@@ -74,7 +73,7 @@ function fixture(t, overrides = {}) {
 
 function expectActivation(params, key, publicNames, revision = 0) {
   assert.deepEqual(params, {
-    connectionKey: key, publicNames, ttlMinutes: DEFAULT_SESSION_TOOL_TTL_MINUTES,
+    connectionKey: key, publicNames,
     expectedRevision: revision, confirmed: true,
   });
 }

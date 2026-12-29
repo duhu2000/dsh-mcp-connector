@@ -257,3 +257,41 @@ test('refuses preview and wake when Host session capability is unavailable', asy
   assert.equal(fx.wakeCalls(), 0);
   assert.equal(fx.activateCalls(), 0);
 });
+
+
+test('turn-idle mode previews idleMinutes and rejects explicit ttlMinutes before waking', async () => {
+  const fx = makeFixture();
+  const preview = await runModelLazyWakeAction({
+    ...fx.deps,
+    action: 'preview-activate',
+    idleMinutes: 45,
+    input: {
+      connectionKey: 'json-repomix',
+      publicNames: ['mcp__repomix__file_system_read_directory'],
+    },
+  });
+  assert.equal(preview.handled, true);
+  assert.equal(preview.detail.expiryMode, 'turn-idle');
+  assert.equal(preview.detail.idleMinutes, 45);
+  assert.equal(preview.detail.expiresAt, null);
+  assert.equal('ttlMinutes' in preview.detail, false);
+  assert.equal(preview.detail.willWake, true);
+
+  await assert.rejects(
+    () => runModelLazyWakeAction({
+      ...fx.deps,
+      action: 'activate',
+      idleMinutes: 45,
+      input: {
+        connectionKey: 'json-repomix',
+        publicNames: ['mcp__repomix__file_system_read_directory'],
+        ttlMinutes: 30,
+        expectedRevision: 0,
+        confirmed: true,
+      },
+    }),
+    /轮末空闲模式/,
+  );
+  assert.equal(fx.wakeCalls(), 0);
+  assert.equal(fx.activateCalls(), 0);
+});
