@@ -1014,3 +1014,10 @@ test('validatePositiveReceipt catches throwing ok getter', () => {
   const res = validatePositiveReceipt(receipt, { txId: 'tx-1' });
   assert.deepEqual(res, { ok: false, code: 'sync-unverified', reason: 'receipt-unreadable' });
 });
+
+test('validatePositiveReceipt rejects inherited ok: true', () => {
+  const receipt = Object.create({ ok: true });
+  receipt.txId = 'tx-1';
+  const res = validatePositiveReceipt(receipt, { txId: 'tx-1' });
+  assert.deepEqual(res, { ok: false, code: 'sync-unverified', reason: 'receipt-not-positive' });
+});
