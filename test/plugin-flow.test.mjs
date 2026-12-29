@@ -5748,6 +5748,54 @@ test('session allowlist reconnect counts only the selected stdio tools', async t
   assert.equal(panel.detail.registeredTools, 2);
 });
 
+test('overlapping reconnects across the panel and tool rebuild once, then allow retry', async t => {
+  const updates = [];
+  const host = makePluginContext({ withWeb: true, loaderHooks: {
+    onUpdate({ patch }) { updates.push(patch.disabled); },
+  } });
+  t.after(() => host.disposers.forEach(dispose => dispose()));
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig());
+  const configured = await host.webCall('configure', {
+    name: 'Overlap', serverName: 'overlap', transport: 'stdio', command: 'node', args: ['server.js'],
+  });
+  assert.equal(configured.ok, true, configured.message);
+  const { key } = configured.detail;
+  host.tools.register({ name: 'mcp__overlap__lookup', parameters: {} });
+  const reconnect = () => host.tools.defs.get('mcp_connector_reconnect').execute({ key });
+  const [first, second] = await Promise.all([reconnect(), host.webCall('reconnect', { key })]);
+  assert.equal(first.ok, true, first.message);
+  assert.equal(second.ok, false);
+  assert.equal(second.detail.reason, 'transition-in-progress');
+  assert.deepEqual(updates, [true, false]);
+  assert.equal((await reconnect()).ok, true);
+  assert.deepEqual(updates, [true, false, true, false]);
+});
+
+for (const failMount of [false, true]) {
+  test(`reconnect rejects a stale ${failMount ? 'failure' : 'mount'} if plugin disposal supersedes its epoch`, async t => {
+    let unload = false;
+    const host = makePluginContext({ loaderHooks: { onUpdate({ patch }) {
+      if (!unload || patch.disabled !== false) return;
+      host.disposers.splice(0).forEach(dispose => dispose());
+      if (failMount) throw new Error('stale mount failure');
+    } } });
+    t.after(() => host.disposers.forEach(dispose => dispose()));
+    const { apply } = await import('../lib/index.js');
+    await apply(host.ctx, baseConfig());
+    const configured = await host.tools.defs.get('mcp_connector_configure').execute({
+      name: 'Unload', serverName: 'unload', transport: 'stdio', command: 'node', args: ['server.js'],
+    });
+    assert.equal(configured.ok, true, configured.message);
+    host.tools.register({ name: 'mcp__unload__lookup', parameters: {} });
+    const reconnect = host.tools.defs.get('mcp_connector_reconnect');
+    unload = true;
+    const result = await reconnect.execute({ key: configured.detail.key });
+    assert.equal(result.ok, false);
+    assert.equal(result.detail.reason, 'superseded-by-transition');
+  });
+}
+
 test('重连保留记录，串行处理停用，并安全报告 provision 失败', async () => {
   let failReconnect = false;
   const updates = [];
@@ -5787,6 +5835,11 @@ test('重连保留记录，串行处理停用，并安全报告 provision 失败
     assert.match(failure.message, /Host 条目可能仍停用/);
     assert.equal(loader.entries.get('mcp-' + key).disabled, true);
     assert.equal((await tables.get('connections').get(key)).enabled, true);
+    const lifecycle = async () => (await tools.defs.get('mcp_connector_status').execute({})).detail.items.find(item => item.key === key).lifecycleState;
+    assert.equal(await lifecycle(), 'failed');
+    failReconnect = false;
+    assert.equal((await reconnect.execute({ key })).ok, true);
+    assert.equal(await lifecycle(), 'mounted');
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 

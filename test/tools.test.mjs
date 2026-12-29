@@ -397,6 +397,7 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(text, /等待明确确认/);
   const done = tool.output.render({ action: 'activate' }, { ok: true, message: 'done', detail: { activated: ['mcp__demo__read'], revision: 8 } })[0].text;
   assert.match(done, /不要再次 search/);
+  assert.match(done, /桥接.*下一次 DSH 推理/);
   assert.match(done, /revision=8/);
 });
 

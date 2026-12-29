@@ -366,3 +366,103 @@ test('only explicit grant can retry an unverified unload after the Host registry
   assert.equal((await f.run('add @影视')).kind, 'success');
   assert.equal(lazy.getStatusView(r).state, 'mounted');
 });
+
+test('noteProvisionOutcome preserves name-only collision baseline for reconnect/mode-switch while staying fail-closed without it', async t => {
+  const r = record('tmdb');
+  const names = [input.publicName];
+  let tools = [];
+  let supported = true;
+  const lazy = lifecycle.createLazySpawnController({
+    getLatestRecord: () => r,
+    getAllRecords: () => [r],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    allowNameOnlyRegistration: true,
+    readRegisteredTools: () => ({ supported, tools }),
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: () => {},
+  });
+  t.after(lazy.dispose);
+
+  // 1) Deferred -> noteProvisionOutcome without snapshot remains fail-closed.
+  lazy.markDeferred(r, 'on-demand');
+  tools = [{ name: 'read' }];
+  lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect' });
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'owner-unverified');
+
+  // 2) Clean pre-provision snapshot allows name-only activation after reconnect.
+  tools = [];
+  const cleanPre = lazy.capturePreExistingNames(r);
+  assert.deepEqual([...cleanPre], []);
+  tools = [{ name: 'read' }];
+  const genBefore = lazy.statusOf(r.key).generation;
+  const tx1 = lazy.beginTransition(r.key);
+  assert.equal(tx1.ok, true);
+  // Stale epoch must be rejected without mutating generation/state.
+  assert.deepEqual(
+    lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', expectedEpoch: tx1.epoch - 1, freshMount: true, preExistingNames: new Set() }),
+    { ok: false, reason: 'superseded-by-transition' },
+  );
+  assert.equal(lazy.statusOf(r.key).generation, genBefore);
+  const committed = lazy.noteProvisionOutcome(r, {
+    status: 'mounted',
+    reason: 'reconnect',
+    expectedEpoch: tx1.epoch,
+    freshMount: true,
+    preExistingNames: cleanPre,
+  });
+  // Mutating the caller's Set after commit must not poison the stored baseline.
+  cleanPre.add(input.publicName);
+  assert.equal(committed.state, 'mounted');
+  assert.ok(lazy.statusOf(r.key).generation > genBefore, 'fresh snapshot must bump generation');
+  assert.equal(lazy.endTransition(r.key, tx1.token), true);
+  assert.equal(lazy.checkActivationBlock(r, names), null);
+  const replacing = lazy.beginTransition(r.key);
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'transition-in-progress');
+  assert.equal(lazy.endTransition(r.key, replacing.token), true);
+
+  // 3) Pre-existing same-name tool in snapshot still blocks activation.
+  const collidingPre = lazy.capturePreExistingNames(r);
+  assert.deepEqual([...collidingPre], names);
+  const genBeforeCollide = lazy.statusOf(r.key).generation;
+  lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: collidingPre });
+  assert.ok(lazy.statusOf(r.key).generation > genBeforeCollide, 'fresh mount must unconditionally bump generation');
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'pre-existing-same-name');
+
+  // 4) Stale baseline pollution regression: clean baseline -> capture fails (null) on remount
+  //    -> Host reads recover later => MUST bump generation and clear baseline (owner-unverified).
+  tools = [];
+  const cleanAgain = lazy.capturePreExistingNames(r);
+  tools = [{ name: 'read' }];
+  lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: cleanAgain });
+  assert.equal(lazy.checkActivationBlock(r, names), null);
+  supported = false;
+  const failedPre = lazy.capturePreExistingNames(r);
+  assert.equal(failedPre, null);
+  const genBeforeFailed = lazy.statusOf(r.key).generation;
+  lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: failedPre });
+  assert.ok(lazy.statusOf(r.key).generation > genBeforeFailed, 'failed capture on remount must still bump generation');
+  supported = true;
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'owner-unverified');
+});
+
+test('only same-generation status updates can inherit a clean mount baseline', t => {
+  const r = record('tmdb');
+  const lazy = lifecycle.createLazySpawnController({ getLatestRecord: () => r });
+  t.after(lazy.dispose);
+  lazy.noteProvisionOutcome(r, { status: 'mounted', generation: 42 });
+  const mounted = lazy.noteProvisionOutcome(r, { status: 'mounted', freshMount: true, generation: 42, preExistingNames: new Set() });
+  assert.ok(mounted.generation > 42);
+  const ready = lazy.noteProvisionOutcome(r, { status: 'ready' });
+  assert.equal(ready.generation, mounted.generation);
+  assert.deepEqual(ready.preExistingNames, new Set());
+  lazy.noteProvisionOutcome(r, { status: 'failed', reason: 'reconnect-failed', freshMount: true });
+  assert.equal(lazy.noteProvisionOutcome(r, { status: 'mounted' }).preExistingNames, undefined);
+});
+
+test('a malformed Host registration snapshot cannot certify an empty baseline', t => {
+  const lazy = lifecycle.createLazySpawnController({ readRegisteredTools: () => ({ supported: true }) });
+  t.after(lazy.dispose);
+  assert.equal(lazy.capturePreExistingNames(record('tmdb')), null);
+});
