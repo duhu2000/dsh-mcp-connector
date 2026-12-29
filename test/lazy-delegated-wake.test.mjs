@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLazySpawnController } from '../lib/lazy-spawn.js';
+import { validateOwnerProofMap } from '../lib/delegation-contract.js';
 
 const NAME = 'mcp__server-a__read_item';
 
@@ -22,6 +23,7 @@ function makeRecord(overrides = {}) {
     url: 'https://example.invalid/mcp',
     enabled: true,
     injectionMode: 'session',
+    governance: 'allow',
     processMode: 'on-demand',
     recordVersion: 'record-1',
     ...overrides,
@@ -125,11 +127,20 @@ function makeHarness({ record = {}, extraRecords = [], names = [NAME] } = {}) {
       if (host.onProvision) {
         await host.onProvision({ record: recordArg, options: provisionOptions, host });
       } else if (host.autoRegister) {
+        const wakeTicketId = provisionOptions.wakeTicketId;
+        const delegatedProvision = provisionOptions.expectedWakeGeneration !== undefined;
+        if (delegatedProvision) {
+          assert.equal(typeof wakeTicketId, 'string');
+          assert.ok(wakeTicketId.length > 0, 'delegated provisionRecord must receive wakeTicketId');
+        }
+        const generation = provisionOptions.expectedWakeGeneration ?? provisionOptions.generation;
         for (const publicName of host.requestedNames) {
           if (!host.registered.has(publicName)) {
             host.registerTool(publicName, {
-              generation: provisionOptions.generation,
-              provenance: { wakeTicketId: host.wakeTicketId, generation: provisionOptions.generation },
+              generation,
+              // Provenance comes from the ticket id the controller actually
+              // passed to provisionRecord, never from a harness closure.
+              provenance: delegatedProvision ? { wakeTicketId, generation } : undefined,
             });
           }
         }
@@ -149,6 +160,7 @@ function runDelegated(host, { attempt = {}, options = {} } = {}) {
     agent: host.agent,
     publicNames: host.requestedNames,
     trustedAttempt: host.attempt(attempt),
+    grantMode: 'cold-pending',
     ...options,
   });
 }
@@ -158,7 +170,38 @@ function assertFail(result, stage, code) {
   assert.equal(result.stage, stage);
   assert.equal(result.code, code);
   assert.equal(result.ownerProof, null);
-  assert.deepEqual(Object.keys(result).sort(), ['code', 'ok', 'ownerProof', 'stage']);
+  if (result.mountUnsettled === true) {
+    assert.deepEqual(Object.keys(result).sort(), ['code', 'mountUnsettled', 'ok', 'ownerProof', 'stage']);
+  } else {
+    assert.deepEqual(Object.keys(result).sort(), ['code', 'ok', 'ownerProof', 'stage']);
+  }
+}
+
+function assertReadiness(host, result, grantMode) {
+  const proof = result.readinessProof;
+  assert.ok(proof && typeof proof === 'object');
+  assert.equal(proof.ok, true);
+  assert.equal(proof.kind, 'delegated-readiness');
+  assert.equal(proof.grantMode, grantMode);
+  assert.equal(proof.wakeTicketId, result.wakeTicketId);
+  assert.equal(proof.expectedWakeGeneration, result.generation);
+  assert.equal(proof.connectionKey, host.record.key);
+  assert.equal(proof.verifiedGeneration, result.generation);
+  assert.deepEqual([...proof.publicNames], host.requestedNames);
+  assert.equal(Object.isFrozen(proof), true);
+  assert.equal(Object.isFrozen(proof.proofByName), true);
+  const expected = {
+    publicNames: host.requestedNames,
+    connectionKey: host.record.key,
+    generation: result.generation,
+  };
+  if (grantMode === 'cold-pending') {
+    expected.cold = true;
+    expected.wakeTicketId = result.wakeTicketId;
+    expected.expectedWakeGeneration = result.generation;
+  }
+  const check = validateOwnerProofMap(proof.proofByName, expected);
+  assert.equal(check.ok, true, check.reason ?? 'readiness proof rejected by the contract');
 }
 
 test('POS-COLD: cold delegated wake provisions with the trusted generation and returns verified owner proof', async (t) => {
@@ -175,17 +218,44 @@ test('POS-COLD: cold delegated wake provisions with the trusted generation and r
   assert.equal(result.provisioned, true);
   assert.equal(result.generation, 1);
   assert.equal(result.wakeTicketId, 'wake-ticket-1');
+  assert.equal(result.grantMode, 'cold-pending');
   assert.equal(h.provisionCalls.length, 1);
   assert.equal(h.provisionCalls[0].generation, 1);
+  assert.equal(h.provisionCalls[0].expectedWakeGeneration, 1);
+  assert.equal(h.provisionCalls[0].wakeTicketId, 'wake-ticket-1');
+  assert.equal(h.provisionCalls[0].deadlineAt, 10_000);
+  assert.ok(h.provisionCalls[0].signal instanceof AbortSignal);
   assert.equal(h.provisionCalls[0].startupRequestTimeoutMs, 9_000);
   assert.equal(result.ownerProof[NAME].connectionKey, 'server-a');
   assert.equal(result.ownerProof[NAME].publicName, NAME);
   assert.equal(result.ownerProof[NAME].generation, 1);
   assert.equal(result.ownerProof[NAME].proofMode, 'verified-owner');
   assert.equal(result.ownerProof[NAME].registrationIdentity, 'registration:' + NAME);
-  assert.deepEqual(result.ownerProof[NAME].wakeProvenance, { wakeTicketId: 'wake-ticket-1', generation: 1 });
+  assert.equal(result.ownerProof[NAME].wakeTicketId, 'wake-ticket-1');
+  assert.equal(result.ownerProof[NAME].expectedWakeGeneration, 1);
+  assert.equal(result.ownerProof[NAME].provenanceVerified, true);
+  assert.equal('wakeProvenance' in result.ownerProof[NAME], false);
+  assertReadiness(h, result, 'cold-pending');
   // No local generation or lifecycle entry is invented by the delegated path.
   assert.deepEqual(h.ctrl.statusOf(h.record.key), statusBefore);
+});
+
+test('POS-COLD: provision provenance is recorded from the wakeTicketId passed to provisionRecord', async (t) => {
+  const h = makeHarness();
+  t.after(() => h.dispose());
+  // The harness closure still holds the default id; the trusted attempt names
+  // a different one. Only a controller that passes wakeTicketId through to
+  // provisionRecord (and verifies that same id) can succeed here.
+  assert.equal(h.wakeTicketId, 'wake-ticket-1');
+  const result = await runDelegated(h, { attempt: { wakeTicketId: 'wake-ticket-2' } });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.wakeTicketId, 'wake-ticket-2');
+  assert.equal(h.provisionCalls.length, 1);
+  assert.equal(h.provisionCalls[0].wakeTicketId, 'wake-ticket-2');
+  assert.equal(result.ownerProof[NAME].wakeTicketId, 'wake-ticket-2');
+  assert.equal(result.ownerProof[NAME].expectedWakeGeneration, 1);
+  assert.equal(result.ownerProof[NAME].provenanceVerified, true);
+  assertReadiness(h, result, 'cold-pending');
 });
 
 test('POS-WARM: already registered tools verify without provisioning, with or without a local entry', async (t) => {
@@ -193,24 +263,28 @@ test('POS-WARM: already registered tools verify without provisioning, with or wi
   t.after(() => h.dispose());
   h.registerTool(NAME, { generation: 1 });
 
-  const first = await runDelegated(h);
+  const first = await runDelegated(h, { options: { grantMode: 'warm' } });
   assert.equal(first.ok, true);
   assert.equal(first.cold, false);
   assert.equal(first.provisioned, false);
   assert.equal(first.stage, 'verified');
+  assert.equal(first.grantMode, 'warm');
   assert.equal(first.generation, 1);
   assert.equal(first.ownerProof[NAME].generation, 1);
   assert.equal('wakeProvenance' in first.ownerProof[NAME], false);
+  assert.equal('wakeTicketId' in first.ownerProof[NAME], false);
+  assertReadiness(h, first, 'warm');
   assert.equal(h.provisionCalls.length, 0);
 
   // The plugin-local generation is not a Host security generation: a local
   // entry generation of 42 neither enables nor blocks a proof-bound warm wake.
   h.ctrl.noteProvisionOutcome(h.record, { status: 'mounted', generation: 42 });
   assert.equal(h.ctrl.statusOf(h.record.key).generation, 42);
-  const second = await runDelegated(h);
+  const second = await runDelegated(h, { options: { grantMode: 'warm' } });
   assert.equal(second.ok, true);
   assert.equal(second.cold, false);
   assert.equal(second.provisioned, false);
+  assertReadiness(h, second, 'warm');
   assert.equal(h.provisionCalls.length, 0);
   assert.equal(h.ctrl.statusOf(h.record.key).generation, 42);
 });
@@ -275,7 +349,7 @@ test('NEG-OWNER-WRONG: owner proof for another connection or public name is reje
 });
 
 test('NEG-GENERATION-MISSING: missing or invalid proof generations fail closed', async (t) => {
-  const invalidGenerations = [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1];
+  const invalidGenerations = [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1'];
   for (const generation of invalidGenerations) {
     const h = makeHarness();
     t.after(() => h.dispose());
@@ -623,6 +697,226 @@ test('ticket currency and deadline are checked before any provisioning', async (
       },
     });
     assertFail(result, 'preflight', 'wake-ticket-check-failed');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+});
+
+test('COLD-PENDING-NOT-DOWNGRADED: present registrations never turn a cold-pending grant into warm', async (t) => {
+  {
+    // Pre-existing registration at the expected generation but registered by
+    // another wake ticket: must be rejected, not downgraded to warm.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.ctrl.markDeferred(h.record, 'deferred-for-delegated-wake');
+    h.registerTool(NAME, {
+      generation: 1,
+      provenance: { wakeTicketId: 'other', generation: 1 },
+    });
+    const result = await runDelegated(h, {
+      attempt: { wakeTicketId: 'this', expectedWakeGeneration: 1 },
+    });
+    assertFail(result, 'verification', 'registration-provenance-mismatch');
+    assert.equal(h.provisionCalls.length, 0);
+    assert.equal(h.ctrl.statusOf(h.record.key).state, 'deferred');
+  }
+  {
+    // Same ticket and generation with verified provenance: accepted as cold,
+    // never reclassified as warm, and nothing is provisioned.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.registerTool(NAME, {
+      generation: 1,
+      provenance: { wakeTicketId: 'wake-ticket-1', generation: 1 },
+    });
+    const result = await runDelegated(h);
+    assert.equal(result.ok, true);
+    assert.equal(result.cold, true);
+    assert.equal(result.provisioned, false);
+    assert.equal(result.grantMode, 'cold-pending');
+    assert.equal(h.provisionCalls.length, 0);
+    assert.equal(result.ownerProof[NAME].wakeTicketId, 'wake-ticket-1');
+    assert.equal(result.ownerProof[NAME].expectedWakeGeneration, 1);
+    assert.equal(result.ownerProof[NAME].provenanceVerified, true);
+    assertReadiness(h, result, 'cold-pending');
+  }
+  {
+    // Present without provenance in a cold-pending grant: rejected.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.registerTool(NAME, { generation: 1 });
+    const result = await runDelegated(h);
+    assertFail(result, 'verification', 'registration-provenance-missing');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+});
+
+test('CANCELLED-BEFORE-PROVISION: an aborted signal never schedules provisionRecord', async (t) => {
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const controller = new AbortController();
+    controller.abort();
+    const result = await runDelegated(h, { options: { signal: controller.signal } });
+    assertFail(result, 'wake', 'wake-cancelled');
+    assert.equal(h.provisionCalls.length, 0);
+    assert.equal(h.ctrl.statusOf(h.record.key).state, 'unknown');
+  }
+  {
+    // Aborted after the call started but before the provision microtask ran.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const controller = new AbortController();
+    const pending = runDelegated(h, { options: { signal: controller.signal } });
+    controller.abort();
+    const result = await pending;
+    assertFail(result, 'wake', 'wake-cancelled');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+});
+
+test('UNSETTLED-MOUNT: cancel keeps the transition gate held until the mount settles', async (t) => {
+  const h = makeHarness();
+  t.after(() => h.dispose());
+  h.autoRegister = false;
+  const { entered, gate } = h.armProvision();
+  const controller = new AbortController();
+  const pending = runDelegated(h, { options: { signal: controller.signal } });
+  await entered.promise;
+  controller.abort();
+  const cancelled = await pending;
+  assertFail(cancelled, 'wake', 'wake-cancelled');
+  assert.equal(cancelled.mountUnsettled, true);
+  assert.equal(h.provisionCalls.length, 1);
+
+  // The mount is still running, so the connection stays locked.
+  const blocked = await runDelegated(h);
+  assertFail(blocked, 'preflight', 'wake-in-progress');
+  assert.equal(h.provisionCalls.length, 1);
+
+  h.registerTool(NAME, {
+    generation: 1,
+    provenance: { wakeTicketId: 'wake-ticket-1', generation: 1 },
+  });
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // Once the mount settles, the gate is released; the produced registration
+  // is accepted under the still-cold-pending grant without a second provision.
+  const after = await runDelegated(h);
+  assert.equal(after.ok, true, JSON.stringify(after));
+  assert.equal(after.cold, true);
+  assert.equal(after.provisioned, false);
+  assert.equal(after.grantMode, 'cold-pending');
+  assert.equal(h.provisionCalls.length, 1);
+  assertReadiness(h, after, 'cold-pending');
+});
+
+test('RECORD-STRICT: missing recordVersion and inherited sessionAllowlist fail closed', async (t) => {
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    delete h.record.recordVersion;
+    const result = await runDelegated(h);
+    assertFail(result, 'preflight', 'record-version-missing');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.record.recordVersion = '';
+    const result = await runDelegated(h);
+    assertFail(result, 'preflight', 'record-version-missing');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    // `sessionAllowlist` exists on the prototype with value undefined: the
+    // strict contract rejects any own or inherited occurrence of the key.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const hostile = Object.create({ sessionAllowlist: undefined });
+    Object.assign(hostile, h.record);
+    h.record = hostile;
+    h.records[0] = hostile;
+    const result = await runDelegated(h);
+    assertFail(result, 'admission', 'mode-incompatible');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    const h = makeHarness({ record: { governance: 'deny' } });
+    t.after(() => h.dispose());
+    const result = await runDelegated(h);
+    assertFail(result, 'admission', 'governance-denied');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    // Live record loses recordVersion after the mount: rejected post-wake and
+    // the request version is never reused.
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.onProvision = () => {
+      h.registerTool(NAME, {
+        generation: 1,
+        provenance: { wakeTicketId: 'wake-ticket-1', generation: 1 },
+      });
+      delete h.record.recordVersion;
+    };
+    const result = await runDelegated(h);
+    assertFail(result, 'post-wake', 'record-version-missing');
+    assert.equal(h.provisionCalls.length, 1);
+  }
+});
+
+test('GRANT-MODE: grantMode is explicit or derived from the grant, never inferred', async (t) => {
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const result = await h.ctrl.wakeDelegated(h.record, {
+      agent: h.agent,
+      publicNames: [NAME],
+      trustedAttempt: h.attempt(),
+      grant: { generation: null },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.grantMode, 'cold-pending');
+    assert.equal(h.provisionCalls.length, 1);
+  }
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    h.registerTool(NAME, { generation: 1 });
+    const result = await h.ctrl.wakeDelegated(h.record, {
+      agent: h.agent,
+      publicNames: [NAME],
+      trustedAttempt: h.attempt(),
+      grant: { generation: 1 },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.grantMode, 'warm');
+    assert.equal(result.cold, false);
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const result = await h.ctrl.wakeDelegated(h.record, {
+      agent: h.agent,
+      publicNames: [NAME],
+      trustedAttempt: h.attempt(),
+      grant: { generation: null },
+      grantMode: 'warm',
+    });
+    assertFail(result, 'admission', 'grant-mode-mismatch');
+    assert.equal(h.provisionCalls.length, 0);
+  }
+  {
+    const h = makeHarness();
+    t.after(() => h.dispose());
+    const result = await h.ctrl.wakeDelegated(h.record, {
+      agent: h.agent,
+      publicNames: [NAME],
+      trustedAttempt: h.attempt(),
+    });
+    assertFail(result, 'admission', 'invalid-grant-mode');
     assert.equal(h.provisionCalls.length, 0);
   }
 });

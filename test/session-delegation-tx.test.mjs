@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
+import { createDelegatedReadinessProof } from '../lib/delegation-contract.js';
 
 const CONN_KEY = 'server-a';
 const READ_TOOL = 'mcp__server-a__read_item';
 const EXTRA_TOOL = 'mcp__server-a__read_item_extra';
+const PARENT_INSTANCE = 'lead-instance-1';
+const registrationIdentityFor = (name) => `registration:${name}`;
 
 function deferred() {
   let resolve;
@@ -54,6 +57,7 @@ function createWorld(t, options = {}) {
       syncPlans: new Map(),
       unknownCas: new Set(),
       revokeGrantOverride: null,
+      agentsListThrow: 0,
     },
     now: () => clock,
   };
@@ -61,7 +65,15 @@ function createWorld(t, options = {}) {
   const guards = new Set();
   const agents = [];
   const agentCtx = {
-    agents: { list: () => [...agents] },
+    agents: {
+      list: () => {
+        if (host.ledger.agentsListThrow > 0) {
+          host.ledger.agentsListThrow -= 1;
+          throw new Error('agents.list failed');
+        }
+        return [...agents];
+      },
+    },
     on() { return () => {}; },
   };
   const ctx = {
@@ -132,6 +144,8 @@ function createWorld(t, options = {}) {
     return {
       callId: 'call-default',
       taskLive: true,
+      parentAgentInstanceId: PARENT_INSTANCE,
+      registrationIdentity: registrationIdentityFor(READ_TOOL),
       generation: host.ledger.generations.get(CONN_KEY) ?? 1,
       hostEpoch: host.ledger.hostEpoch,
       pluginEpoch: host.ledger.pluginEpoch,
@@ -142,9 +156,49 @@ function createWorld(t, options = {}) {
   }
 
   function makeChecked(agent, overrides = {}) {
-    const { ttlMs = 60_000, ...rest } = overrides;
+    const { ttlMs = 60_000, proofByName, readinessProof, ...rest } = overrides;
     txSequence += 1;
     grantSequence += 1;
+    const publicNames = rest.publicNames ?? [READ_TOOL];
+    const generation = rest.generation !== undefined
+      ? rest.generation
+      : (host.ledger.generations.get(CONN_KEY) ?? 1);
+    const cold = generation === null;
+    const verified = cold ? (rest.verifiedGeneration ?? rest.boundGeneration) : generation;
+    let resolvedReadiness = readinessProof;
+    if (resolvedReadiness === undefined && proofByName === undefined
+        && Number.isSafeInteger(verified) && verified >= 0) {
+      const names = [...publicNames].sort();
+      const map = {};
+      for (const publicName of names) {
+        const entry = {
+          connectionKey: CONN_KEY,
+          generation: verified,
+          publicName,
+          proofMode: 'verified-owner',
+          registrationIdentity: registrationIdentityFor(READ_TOOL),
+        };
+        if (cold) {
+          Object.assign(entry, {
+            wakeTicketId: 'wake-ticket-1',
+            expectedWakeGeneration: verified,
+            provenanceVerified: true,
+          });
+        }
+        map[publicName] = entry;
+      }
+      const created = createDelegatedReadinessProof({
+        wakeTicketId: 'wake-ticket-1',
+        expectedWakeGeneration: verified,
+        connectionKey: CONN_KEY,
+        publicNames: names,
+        proofByName: map,
+        verifiedGeneration: verified,
+        grantMode: cold ? 'cold-pending' : 'warm',
+        deadlineAt: clock + ttlMs,
+      });
+      if (created.ok) resolvedReadiness = created;
+    }
     return {
       txId: `tx-${txSequence}`,
       grantId: `grant-${grantSequence}`,
@@ -152,22 +206,25 @@ function createWorld(t, options = {}) {
       workspaceId: 'workspace-a',
       parentSessionId: 'session-parent',
       parentTaskId: 'task-1',
+      parentAgentInstanceId: PARENT_INSTANCE,
       childSessionId: 'session-child',
       childAgentInstanceId: agent.instanceId,
       connectionKey: CONN_KEY,
-      publicNames: [READ_TOOL],
+      publicNames,
+      registrationIdentity: registrationIdentityFor(READ_TOOL),
       issuedAt: clock,
       expiresAt: clock + ttlMs,
       maxUses: 1,
       recordVersion: 'record-1',
       expectedRevision: controller.status(agent).revision,
-      generation: host.ledger.generations.get(CONN_KEY) ?? 1,
+      generation,
       hostEpoch: host.ledger.hostEpoch,
       pluginEpoch: host.ledger.pluginEpoch,
       delegatable: false,
       replayable: false,
       issuer: 'host-user-ui',
       agent,
+      ...(resolvedReadiness !== undefined ? { readinessProof: resolvedReadiness } : {}),
       ...rest,
     };
   }
@@ -205,7 +262,12 @@ function createWorld(t, options = {}) {
             }
             host.ledger.consumedGrants.add(payload.grantId);
             attemptGrants.push(payload.grantId);
-            return { ok: true };
+            return {
+              ok: true,
+              txId: payload.txId,
+              grantId: payload.grantId,
+              childAgentInstanceId: payload.childAgentInstanceId,
+            };
           },
           async bindGeneration(generation) {
             host.ledger.bindCalls.push(generation);
@@ -216,10 +278,18 @@ function createWorld(t, options = {}) {
               throw Object.assign(new Error('revision changed'), { code: 'cas-conflict', conflict: true });
             }
             host.ledger.revision = tx.revision + 1;
-            host.ledger.leases.set(payload.txId, payload);
-            attemptLease = payload.txId;
-            return { mutationRevision: host.ledger.revision, generation: tx.generation };
-          },
+        host.ledger.leases.set(payload.txId, payload);
+        attemptLease = payload.txId;
+        return {
+          ok: true,
+          txId: payload.txId,
+          leaseId: payload.leaseId,
+          grantId: payload.grantId,
+          childAgentInstanceId: payload.childAgentInstanceId,
+          mutationRevision: host.ledger.revision,
+          generation: tx.generation,
+        };
+      },
         };
         let result;
         try {
@@ -247,6 +317,8 @@ function createWorld(t, options = {}) {
           txId: payload.txId,
           childAgentInstanceId: payload.childAgentInstanceId,
           mutationRevision: payload.mutationRevision,
+          grantId: payload.grantId,
+          leaseId: payload.leaseId,
         };
       },
       revokeGrant(payload) {
@@ -256,9 +328,15 @@ function createWorld(t, options = {}) {
           if (override !== undefined) return Promise.resolve(override);
         }
         host.ledger.revokedGrants.add(payload.grantId);
-        return Promise.resolve({ ok: true });
+        return Promise.resolve({
+          ok: true,
+          txId: payload.txId,
+          grantId: payload.grantId,
+          childAgentInstanceId: payload.childAgentInstanceId,
+        });
       },
       isTaskLive() { return host.ledger.taskLive; },
+      isGrantRevoked({ grantId }) { return host.ledger.revokedGrants.has(grantId); },
       currentGeneration(connectionKey) { return host.ledger.generations.get(connectionKey); },
       currentHostEpoch() { return host.ledger.hostEpoch; },
       currentPluginEpoch() { return host.ledger.pluginEpoch; },
@@ -295,6 +373,7 @@ function createWorld(t, options = {}) {
     hostTx,
     commit,
     alignHostRevision,
+    records,
   };
 }
 
@@ -1155,4 +1234,308 @@ test('REGRESSION: manual activate, status, guard, and deactivate keep their orig
   assert.equal(delegated.result.ok, true);
   assert.equal(w.execute(child, READ_TOOL), null);
   assert.equal(w.controller.inspect(READ_TOOL, child).delegatedActive, true);
+});
+
+test('B3-CAS-NO-CALLBACK: runInCas returning a bare receipt without executing attempt is rejected and rolled back', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const checked = w.makeChecked(child, { txId: 'tx-no-callback', grantId: 'grant-no-callback', expectedRevision: 0 });
+  const tx = w.hostTx('tx-no-callback');
+  tx.runInCas = async () => ({ mutationRevision: 1, generation: 1 });
+  const result = await w.controller.commitDelegated(checked, tx);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'sync-unverified');
+  assert.equal(result.committed, false);
+  assert.equal(result.blocked, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.rollbackConfirmed, true);
+  assert.equal(result.actions.length, 5);
+  assert.ok(w.host.ledger.revokes.some((entry) => entry.txId === 'tx-no-callback' && entry.reason === 'sync-unverified'));
+  assert.equal(w.controller.delegatedStatus(child).active.length, 0);
+  assert.equal(w.controller.delegatedStatus(child).pending.length, 0);
+  assert.ok(w.denied(child).has(READ_TOOL));
+  assert.ok(w.execute(child, READ_TOOL));
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'no-callback-1' })).ok, false);
+});
+
+test('B3-SYNC-ECHO: syncMask echoing the request without ok:true is not a positive receipt', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  w.host.ledger.syncPlans.set('tx-echo', {
+    afterWait: (payload) => ({
+      txId: payload.txId,
+      childAgentInstanceId: payload.childAgentInstanceId,
+      mutationRevision: payload.mutationRevision,
+    }),
+  });
+  const checked = w.makeChecked(child, { txId: 'tx-echo', grantId: 'grant-echo', expectedRevision: 0 });
+  const result = await w.controller.commitDelegated(checked, w.hostTx('tx-echo'));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'sync-unverified');
+  assert.equal(result.blocked, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.rollbackConfirmed, true);
+  assert.equal(result.reason, 'mask-sync-unverified');
+  assert.deepEqual(result.actions.map((entry) => entry.action), [
+    'block-execution',
+    'revoke-added-activation',
+    'revoke-delegation-grant',
+    'retain-or-tighten-deny-mask',
+    'return-error-status',
+  ]);
+  assert.ok(result.actions.every((entry) => entry.ok === true));
+  assert.equal(w.controller.delegatedStatus(child).active.length, 0);
+  assert.equal(w.controller.delegatedStatus(child).pending.length, 0);
+  assert.ok(w.denied(child).has(READ_TOOL));
+  assert.ok(w.execute(child, READ_TOOL));
+});
+
+test('B5-STRICT-REVOKE: boolean false, bare undefined, mismatched txId, and {ok:false} never confirm rollback', async (t) => {
+  const variants = [
+    { name: 'boolean-false', result: () => false },
+    { name: 'bare-undefined', result: () => undefined },
+    {
+      name: 'mismatched-tx',
+      result: (payload) => ({
+        ok: true,
+        txId: 'tx-other',
+        grantId: payload.grantId,
+        childAgentInstanceId: payload.childAgentInstanceId,
+      }),
+    },
+    { name: 'ok-false', result: () => ({ ok: false }) },
+  ];
+  for (const variant of variants) {
+    const w = createWorld(t);
+    const child = w.agents.child1;
+    w.host.ledger.syncPlans.set('tx-revoke-strict', {
+      afterWait: () => { throw new Error('sync failed'); },
+    });
+    const checked = w.makeChecked(child, { txId: 'tx-revoke-strict', grantId: 'grant-revoke-strict', expectedRevision: 0 });
+    const tx = w.hostTx('tx-revoke-strict');
+    tx.revokeGrant = async (payload) => {
+      w.host.ledger.revokes.push({ ...payload, variant: variant.name });
+      return variant.result(payload);
+    };
+    const result = await w.controller.commitDelegated(checked, tx);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'sync-unverified');
+    const actions = Object.fromEntries(result.actions.map((entry) => [entry.action, entry]));
+    assert.equal(actions['block-execution'].ok, true);
+    assert.equal(actions['revoke-added-activation'].ok, true);
+    assert.equal(actions['revoke-delegation-grant'].ok, false);
+    assert.equal(result.rollbackConfirmed, false);
+    const status = w.controller.delegatedStatus(child);
+    assert.equal(status.active.length, 0);
+    assert.equal(status.blocked.length, 1);
+    assert.equal(status.blocked[0].rollbackConfirmed, false);
+    const dispatch = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'strict-1' }));
+    assert.equal(dispatch.ok, false);
+    assert.equal(dispatch.code, 'execution-blocked');
+  }
+});
+
+test('B5-POST-COMMIT-THROW: agents.list failure after syncMask becomes a five-step rollback', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  w.host.ledger.syncPlans.set('tx-list-fail', {
+    afterWait: (payload) => {
+      w.host.ledger.agentsListThrow = 1;
+      return {
+        ok: true,
+        txId: payload.txId,
+        childAgentInstanceId: payload.childAgentInstanceId,
+        mutationRevision: payload.mutationRevision,
+        grantId: payload.grantId,
+        leaseId: payload.leaseId,
+      };
+    },
+  });
+  const checked = w.makeChecked(child, { txId: 'tx-list-fail', grantId: 'grant-list-fail', expectedRevision: 0 });
+  const result = await w.controller.commitDelegated(checked, w.hostTx('tx-list-fail'));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'sync-unverified');
+  assert.equal(result.partial, true);
+  assert.equal(result.blocked, true);
+  assert.equal(result.rollbackConfirmed, true);
+  assert.equal(result.reason, 'post-commit-unverified');
+  assert.equal(result.actions.length, 5);
+  assert.ok(result.actions.every((entry) => entry.ok === true));
+  assert.ok(w.host.ledger.revokes.some((entry) => entry.txId === 'tx-list-fail' && entry.reason === 'sync-unverified'));
+  assert.equal(w.controller.delegatedStatus(child).pending.length, 0);
+  assert.equal(w.controller.delegatedStatus(child).active.length, 0);
+  assert.equal(w.controller.delegatedStatus(child).blocked[0].rollbackConfirmed, true);
+  assert.ok(w.denied(child).has(READ_TOOL));
+  assert.ok(w.execute(child, READ_TOOL));
+});
+
+test('B4-CONCURRENT-MANUAL: manual activate during consumeGrant never shares the same revision', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const entered = deferred();
+  const release = deferred();
+  w.host.ledger.consumePause.set('tx-manual-race', { entered, release });
+  const checked = w.makeChecked(child, { txId: 'tx-manual-race', grantId: 'grant-manual-race', expectedRevision: 0 });
+  const pending = w.controller.commitDelegated(checked, w.hostTx('tx-manual-race'));
+  await entered.promise;
+
+  const manual = w.controller.activate(child, {
+    connectionKey: CONN_KEY,
+    publicNames: [READ_TOOL],
+    ttlMinutes: 1,
+    confirmed: true,
+    expectedRevision: 0,
+  });
+  assert.equal(manual.ok, true);
+  assert.equal(manual.mutationRevision, 1);
+  assert.equal(w.controller.status(child).revision, 1);
+
+  release.resolve();
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'cas-conflict');
+  assert.equal(result.conflict, true);
+  assert.equal(result.committed, false);
+  assert.equal(w.host.ledger.leases.has('tx-manual-race'), false);
+  assert.equal(w.host.ledger.consumedGrants.has('grant-manual-race'), false);
+  assert.equal(w.host.ledger.revision, 0);
+  assert.equal(w.controller.status(child).revision, 1);
+  assert.equal(w.controller.delegatedStatus(child).active.length, 0);
+  assert.equal(w.controller.status(child).activeCount, 1);
+  assert.equal(w.execute(child, READ_TOOL), null);
+});
+
+test('B6-CONFIRMED-ROLLBACK: independent same-name winner without manual activation stays visible', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const winner = await w.commit(child, { maxUses: 2 });
+  assert.equal(winner.result.ok, true);
+
+  w.host.ledger.syncPlans.set('tx-rollback-winner', {
+    afterWait: () => { throw new Error('host mask sync failed'); },
+  });
+  const checkedA = w.makeChecked(child, {
+    txId: 'tx-rollback-winner',
+    grantId: 'grant-rollback-winner',
+    expectedRevision: 1,
+    maxUses: 1,
+  });
+  const resultA = await w.controller.commitDelegated(checkedA, w.hostTx('tx-rollback-winner'));
+  assert.equal(resultA.ok, false);
+  assert.equal(resultA.code, 'sync-unverified');
+  assert.equal(resultA.rollbackConfirmed, true);
+  assert.equal(resultA.reason, 'mask-sync-unverified');
+  assert.ok(resultA.actions.every((entry) => entry.ok === true));
+
+  // Winner B remains active with no manual activation to carry the deny mask.
+  assert.equal(w.controller.status(child).activeCount, 0);
+  assert.equal(w.denied(child).has(READ_TOOL), false);
+  assert.equal(w.execute(child, READ_TOOL), null);
+  const statusAfter = w.controller.delegatedStatus(child);
+  assert.equal(statusAfter.active.length, 1);
+  assert.equal(statusAfter.active[0].leaseId, winner.result.leaseId);
+  assert.equal(statusAfter.pending.length, 0);
+  assert.equal(statusAfter.blocked.length, 1);
+  assert.equal(statusAfter.blocked[0].txId, 'tx-rollback-winner');
+  assert.equal(statusAfter.blocked[0].rollbackConfirmed, true);
+  const dispatch = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'winner-after' }));
+  assert.equal(dispatch.ok, true);
+  assert.equal(dispatch.leaseId, winner.result.leaseId);
+  assert.equal(dispatch.remainingUses, 1);
+});
+
+test('B7-AUTHORITATIVE-CLOCK-AND-BINDINGS: callMeta.now is ignored and missing authority facts deny dispatch', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const committed = await w.commit(child, { ttlMs: 10_000, maxUses: 2 });
+  assert.equal(committed.result.ok, true);
+  const allowed = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'bind-ok' }));
+  assert.equal(allowed.ok, true);
+  assert.equal(allowed.leaseId, committed.result.leaseId);
+  assert.equal(allowed.remainingUses, 1);
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-no-parent', parentAgentInstanceId: undefined,
+  })).code, 'instance-mismatch');
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-wrong-parent', parentAgentInstanceId: 'other-parent-instance',
+  })).code, 'instance-mismatch');
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-no-reg', registrationIdentity: undefined,
+  })).code, 'owner-proof-unavailable');
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-wrong-reg', registrationIdentity: 'registration:other-tool',
+  })).code, 'owner-proof-unavailable');
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-wrong-child', childAgentInstanceId: 'other-child-instance',
+  })).code, 'instance-mismatch');
+  w.host.ledger.revokedGrants.add(committed.checked.grantId);
+  assert.equal(w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'bind-revoked',
+  })).code, 'grant-revoked');
+  // A caller-supplied callMeta.now cannot revive an expired lease: only the
+  // controller's injected authoritative clock decides.
+  w.advance(10_000);
+  const backdated = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({
+    callId: 'clock-backdated',
+    now: w.now() - 5_000,
+  }));
+  assert.equal(backdated.ok, false);
+  assert.equal(backdated.code, 'ttl-expired');
+});
+
+test('NB3/NB4: per-lease status, request-level callId dedupe, strict record, and forgetConnection revoke', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const single = await w.commit(child, { maxUses: 1 });
+  assert.equal(single.result.ok, true);
+  const used = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'one-shot' }));
+  assert.equal(used.ok, true);
+  w.alignHostRevision(child);
+  const live = await w.commit(child, { maxUses: 2 });
+  assert.equal(live.result.ok, true);
+  const status = w.controller.delegatedStatus(child);
+  assert.deepEqual(status.active.map((entry) => entry.leaseId), [live.result.leaseId]);
+  assert.equal(status.activeCount, 1);
+
+  // One request callId cannot be replayed under another publicName or lease.
+  const multi = await w.commit(child, { publicNames: [READ_TOOL, EXTRA_TOOL], maxUses: 3 });
+  assert.equal(multi.result.ok, true);
+  const shared = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'req-shared' }));
+  assert.equal(shared.ok, true);
+  assert.equal(shared.leaseId, live.result.leaseId);
+  const crossName = w.controller.authorizeDelegatedDispatch(child, EXTRA_TOOL, w.dispatchMeta({ callId: 'req-shared' }));
+  assert.equal(crossName.ok, false);
+  assert.equal(crossName.code, 'call-replay');
+  w.alignHostRevision(child);
+  const fresh = await w.commit(child, { maxUses: 2 });
+  assert.equal(fresh.result.ok, true);
+  const crossLease = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: 'req-shared' }));
+  assert.equal(crossLease.ok, false);
+  assert.equal(crossLease.code, 'call-replay');
+
+  // forgetConnection invalidates and revokes delegated grants on the Host.
+  w.controller.forgetConnection(CONN_KEY);
+  await flushMicrotasks();
+  assert.equal(w.controller.delegatedStatus(child).active.length, 0);
+  assert.ok(w.denied(child).has(READ_TOOL));
+  assert.ok(w.execute(child, READ_TOOL));
+  assert.equal(w.host.ledger.revokes.some((entry) => entry.txId === fresh.checked.txId && entry.reason === 'revoke'), true);
+  assert.equal(w.host.ledger.revokedGrants.has(fresh.checked.grantId), true);
+  assert.equal(w.controller.countActiveSessionsForConnection(CONN_KEY), 0);
+
+  // Strict delegated record: an own/undefined sessionAllowlist is rejected,
+  // and a read-only policy denies dispatch.
+  const w2 = createWorld(t);
+  const c2 = w2.agents.child1;
+  w2.records[0].sessionAllowlist = undefined;
+  const bad = await w2.commit(c2, { maxUses: 1 });
+  assert.equal(bad.result.ok, false);
+  assert.equal(bad.result.code, 'mode-incompatible');
+  delete w2.records[0].sessionAllowlist;
+  const ro = await w2.commit(c2, { maxUses: 1 });
+  assert.equal(ro.result.ok, true);
+  w2.records[0].readOnly = false;
+  const deniedReadOnly = w2.controller.authorizeDelegatedDispatch(c2, READ_TOOL, w2.dispatchMeta({ callId: 'ro-1' }));
+  assert.equal(deniedReadOnly.ok, false);
+  assert.equal(deniedReadOnly.code, 'governance-denied');
 });

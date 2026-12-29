@@ -3,7 +3,13 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DIAGNOSTIC_REASON_CODES, createDelegationDiagnostics } from '../lib/delegation-diagnostics.js';
+import {
+  DIAGNOSTIC_REASON_CODES,
+  createDelegationDiagnostics,
+} from '../lib/delegation-diagnostics.js';
+import {
+  DIAGNOSTIC_REASON_CODES as CONTRACT_DIAGNOSTIC_REASON_CODES,
+} from '../lib/delegation-contract.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const contract = JSON.parse(readFileSync(
@@ -18,9 +24,23 @@ const childChannel = Object.freeze({
 });
 const unavailable = { ok: false, code: 'unavailable' };
 
+// 可信校验器测试替身：仅对已登记的 ownerChannel 实例返回正向身份。
+const ownerVerifier = (channel) => (
+  channel === ownerChannel ? { ok: true, ownerPrincipalId: 'owner-a' } : { ok: false }
+);
+// 恒正向校验器：用于证明内建通道检查（child / 形状 / owner-ui）仍独立生效。
+const alwaysPositiveVerifier = () => ({ ok: true, ownerPrincipalId: 'owner-a' });
+// 按通道声称的 principalId 返回正向身份：用于构造“校验出的 owner 与记录不一致”。
+const channelPrincipalVerifier = (channel) => (
+  { ok: true, ownerPrincipalId: channel.principalId }
+);
+const verifiedDiagnostics = () => createDelegationDiagnostics({ verifyOwnerChannel: ownerVerifier });
+
 test('DIAGNOSTIC_REASON_CODES matches contract diagnosticReasonCodes one-to-one (7 owner-only codes)', () => {
   assert.ok(Array.isArray(DIAGNOSTIC_REASON_CODES));
   assert.ok(Object.isFrozen(DIAGNOSTIC_REASON_CODES));
+  // 直接复用契约模块的同一冻结常量，不存在本地副本漂移。
+  assert.equal(DIAGNOSTIC_REASON_CODES, CONTRACT_DIAGNOSTIC_REASON_CODES);
   const contractEntries = contract.diagnosticReasonCodes;
   assert.equal(contractEntries.length, 7);
   assert.equal(DIAGNOSTIC_REASON_CODES.length, 7);
@@ -36,7 +56,7 @@ test('DIAGNOSTIC_REASON_CODES matches contract diagnosticReasonCodes one-to-one 
 });
 
 test('all seven codes are readable via the authenticated owner channel with exact redacted detail', () => {
-  const diagnostics = createDelegationDiagnostics();
+  const diagnostics = verifiedDiagnostics();
   for (const [index, entry] of DIAGNOSTIC_REASON_CODES.entries()) {
     const opaqueRef = `diag-ref-${index}`;
     assert.deepEqual(diagnostics.record({
@@ -65,7 +85,8 @@ test('all seven codes are readable via the authenticated owner channel with exac
 });
 
 test('child and non-owner channels are denied even for the same principalId', () => {
-  const diagnostics = createDelegationDiagnostics();
+  // 恒正向校验器：即使校验器无差别放行，内建通道检查也必须拒绝下列通道。
+  const diagnostics = createDelegationDiagnostics({ verifyOwnerChannel: alwaysPositiveVerifier });
   const opaqueRef = 'opaque-ref-child';
   diagnostics.record({
     opaqueRef, ownerPrincipalId: 'owner-a', phase: 'revalidation', code: 'record-missing', visibleToChild: false,
@@ -105,12 +126,13 @@ test('child and non-owner channels are denied even for the same principalId', ()
 });
 
 test('other owner, unknown ref and empty ref return the identical unavailable result (non-enumerable)', () => {
-  const diagnostics = createDelegationDiagnostics();
+  const diagnostics = createDelegationDiagnostics({ verifyOwnerChannel: channelPrincipalVerifier });
   const opaqueRef = 'opaque-ref-unknown';
   diagnostics.record({
     opaqueRef, ownerPrincipalId: 'owner-a', phase: 'admission', code: 'mode-incompatible', visibleToChild: false,
   });
   const results = [
+    // 校验器证明的是 owner-b，与记录归属 owner-a 不一致。
     diagnostics.readOwnerDiagnostic({ ...ownerChannel, principalId: 'owner-b' }, opaqueRef),
     diagnostics.readOwnerDiagnostic(ownerChannel, 'unknown-ref'),
     diagnostics.readOwnerDiagnostic(ownerChannel, ''),
@@ -134,7 +156,7 @@ test('other owner, unknown ref and empty ref return the identical unavailable re
 });
 
 test('sensitive extra fields passed to record are dropped and never appear in output', () => {
-  const diagnostics = createDelegationDiagnostics();
+  const diagnostics = verifiedDiagnostics();
   const opaqueRef = 'opaque-ref-sensitive';
   const secrets = {
     connectionKey: 'secret-connection-key-value',
@@ -189,7 +211,7 @@ test('sensitive extra fields passed to record are dropped and never appear in ou
 });
 
 test('non-allowlisted codes, mismatched phases and visibleToChild:true are rejected fail-closed', () => {
-  const diagnostics = createDelegationDiagnostics();
+  const diagnostics = verifiedDiagnostics();
   const rejected = [
     { opaqueRef: 'r1', ownerPrincipalId: 'owner-a', code: 'secret-code', phase: 'revalidation' },
     { opaqueRef: 'r2', ownerPrincipalId: 'owner-a', code: 'WORKSPACE-UNRESOLVED', phase: 'revalidation' },
@@ -226,7 +248,51 @@ test('non-allowlisted codes, mismatched phases and visibleToChild:true are rejec
   }
 });
 
-test('optional verifyOwnerChannel can only further restrict owner access (fail-closed)', () => {
+test('without a trusted verifier, self-reported owner channel fields are never trusted (fail-closed)', () => {
+  const opaqueRef = 'opaque-ref-self-reported';
+  const entry = {
+    opaqueRef, ownerPrincipalId: 'owner-1', phase: 'admission', code: 'mode-incompatible', visibleToChild: false,
+  };
+  const diagnostics = createDelegationDiagnostics();
+  assert.deepEqual(diagnostics.record(entry), { ok: true });
+  // 自报 authenticated/channel/ownerPrincipalId 全部匹配记录，仍必须拒绝。
+  assert.deepEqual(diagnostics.readOwnerDiagnostic({
+    authenticated: true, channel: 'owner-ui', ownerPrincipalId: 'owner-1',
+  }, opaqueRef), unavailable);
+  assert.deepEqual(diagnostics.readOwnerDiagnostic({
+    authenticated: true, channel: 'owner-ui', isChildChannel: false, principalId: 'owner-1',
+  }, opaqueRef), unavailable);
+  assert.deepEqual(diagnostics.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+  assert.deepEqual(diagnostics.readOwnerDiagnostic(childChannel, opaqueRef), unavailable);
+
+  // 测试模式必须显式布尔 true；字符串 'true' 不启用。
+  const notExplicit = createDelegationDiagnostics({ allowUnverifiedTestChannel: 'true' });
+  assert.deepEqual(notExplicit.record(entry), { ok: true });
+  assert.deepEqual(notExplicit.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+  const truthyNumber = createDelegationDiagnostics({ allowUnverifiedTestChannel: 1 });
+  assert.deepEqual(truthyNumber.record(entry), { ok: true });
+  assert.deepEqual(truthyNumber.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+
+  // 显式测试模式放行自报 owner 通道，但仍拒绝 child 通道。
+  const testMode = createDelegationDiagnostics({ allowUnverifiedTestChannel: true });
+  assert.deepEqual(testMode.record(entry), { ok: true });
+  assert.deepEqual(testMode.readOwnerDiagnostic({
+    authenticated: true, channel: 'owner-ui', isChildChannel: false, principalId: 'owner-1',
+  }, opaqueRef), {
+    ok: true,
+    detail: { phase: 'admission', code: 'mode-incompatible', visibleToChild: false },
+  });
+  assert.deepEqual(testMode.readOwnerDiagnostic({ ...ownerChannel, principalId: 'owner-1' }, opaqueRef), {
+    ok: true,
+    detail: { phase: 'admission', code: 'mode-incompatible', visibleToChild: false },
+  });
+  assert.deepEqual(testMode.readOwnerDiagnostic({
+    authenticated: true, channel: 'owner-ui', isChildChannel: false, principalId: 'owner-b',
+  }, opaqueRef), unavailable);
+  assert.deepEqual(testMode.readOwnerDiagnostic({ ...childChannel, principalId: 'owner-1' }, opaqueRef), unavailable);
+});
+
+test('verifyOwnerChannel must return { ok: true, ownerPrincipalId } matching the record owner', () => {
   const opaqueRef = 'opaque-ref-verify';
   const entry = {
     opaqueRef, ownerPrincipalId: 'owner-a', phase: 'admission', code: 'mode-incompatible', visibleToChild: false,
@@ -234,43 +300,98 @@ test('optional verifyOwnerChannel can only further restrict owner access (fail-c
 
   let seenChannel = null;
   const strict = createDelegationDiagnostics({
-    verifyOwnerChannel: (channel) => { seenChannel = channel; return true; },
+    verifyOwnerChannel: (channel) => {
+      seenChannel = channel;
+      return { ok: true, ownerPrincipalId: 'owner-a' };
+    },
   });
-  strict.record(entry);
+  assert.deepEqual(strict.record(entry), { ok: true });
   assert.deepEqual(strict.readOwnerDiagnostic(ownerChannel, opaqueRef), {
     ok: true,
     detail: { phase: 'admission', code: 'mode-incompatible', visibleToChild: false },
   });
   assert.equal(seenChannel, ownerChannel);
 
-  const alwaysTrue = createDelegationDiagnostics({ verifyOwnerChannel: () => true });
-  alwaysTrue.record(entry);
-  // An injected verifier returning true must not bypass the built-in channel checks.
-  assert.deepEqual(alwaysTrue.readOwnerDiagnostic(childChannel, opaqueRef), unavailable);
-  assert.deepEqual(alwaysTrue.readOwnerDiagnostic({ ...ownerChannel, authenticated: false }, opaqueRef), unavailable);
-  assert.deepEqual(alwaysTrue.readOwnerDiagnostic({ ...ownerChannel, isChildChannel: true }, opaqueRef), unavailable);
+  const nonPositiveResults = [
+    undefined,
+    null,
+    false,
+    true,
+    0,
+    1,
+    'ok',
+    'yes',
+    [],
+    ['ok', true],
+    { ok: false },
+    { ok: false, ownerPrincipalId: 'owner-a' },
+    { ok: true },
+    { ok: true, ownerPrincipalId: '' },
+    { ok: true, ownerPrincipalId: '   ' },
+    { ok: true, ownerPrincipalId: 42 },
+    { ok: true, ownerPrincipalId: new String('owner-a') },
+    { ok: 'true', ownerPrincipalId: 'owner-a' },
+    // 正向但校验出的 owner 与记录归属 owner-a 不一致。
+    { ok: true, ownerPrincipalId: 'owner-b' },
+  ];
+  for (const verification of nonPositiveResults) {
+    const diagnostics = createDelegationDiagnostics({ verifyOwnerChannel: () => verification });
+    assert.deepEqual(diagnostics.record(entry), { ok: true });
+    assert.deepEqual(
+      diagnostics.readOwnerDiagnostic(ownerChannel, opaqueRef),
+      unavailable,
+      `expected unavailable for verifier result ${String(JSON.stringify(verification))}`,
+    );
+  }
 
-  const deny = createDelegationDiagnostics({ verifyOwnerChannel: () => false });
-  deny.record(entry);
-  assert.deepEqual(deny.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
-
-  const truthy = createDelegationDiagnostics({ verifyOwnerChannel: () => 'yes' });
-  truthy.record(entry);
-  assert.deepEqual(truthy.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
-
+  // 抛错（含返回对象 getter 抛错）一律脱敏为 unavailable，不泄露原始异常。
   const throwing = createDelegationDiagnostics({
-    verifyOwnerChannel: () => { throw new Error('verifier failure'); },
+    verifyOwnerChannel: () => { throw new Error('verifier failure: secret token'); },
   });
-  throwing.record(entry);
-  assert.deepEqual(throwing.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+  assert.deepEqual(throwing.record(entry), { ok: true });
+  const throwResult = throwing.readOwnerDiagnostic(ownerChannel, opaqueRef);
+  assert.deepEqual(throwResult, unavailable);
+  assert.deepEqual(Object.keys(throwResult), ['ok', 'code']);
+  assert.equal(JSON.stringify(throwResult).includes('secret'), false);
 
+  const getterThrows = createDelegationDiagnostics({
+    verifyOwnerChannel: () => ({ get ok() { throw new Error('secret getter failure'); } }),
+  });
+  assert.deepEqual(getterThrows.record(entry), { ok: true });
+  assert.deepEqual(getterThrows.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+
+  // 校验器不是函数时 fail-closed。
   const notAFunction = createDelegationDiagnostics({ verifyOwnerChannel: 'not-a-function' });
-  notAFunction.record(entry);
+  assert.deepEqual(notAFunction.record(entry), { ok: true });
   assert.deepEqual(notAFunction.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+
+  // 正向校验器也不能绕过 child 通道拒绝。
+  const positiveButChild = createDelegationDiagnostics({ verifyOwnerChannel: alwaysPositiveVerifier });
+  assert.deepEqual(positiveButChild.record(entry), { ok: true });
+  assert.deepEqual(positiveButChild.readOwnerDiagnostic(childChannel, opaqueRef), unavailable);
+  assert.deepEqual(positiveButChild.readOwnerDiagnostic({
+    ...ownerChannel, isChildChannel: true,
+  }, opaqueRef), unavailable);
+  assert.deepEqual(positiveButChild.readOwnerDiagnostic({
+    ...ownerChannel, authenticated: false,
+  }, opaqueRef), unavailable);
+
+  // 已配置校验器时，显式测试模式开关不会绕过校验器。
+  const verifierWins = createDelegationDiagnostics({
+    verifyOwnerChannel: () => ({ ok: false }),
+    allowUnverifiedTestChannel: true,
+  });
+  assert.deepEqual(verifierWins.record(entry), { ok: true });
+  assert.deepEqual(verifierWins.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
+
+  // 非对象 deps 不抛错，且 fail-closed。
+  const nullDeps = createDelegationDiagnostics(null);
+  assert.deepEqual(nullDeps.record(entry), { ok: true });
+  assert.deepEqual(nullDeps.readOwnerDiagnostic(ownerChannel, opaqueRef), unavailable);
 });
 
 test('module surface is closed, read-only, and reads return fresh snapshots', () => {
-  const diagnostics = createDelegationDiagnostics();
+  const diagnostics = verifiedDiagnostics();
   assert.deepEqual(Object.keys(diagnostics).sort(), ['readOwnerDiagnostic', 'record']);
   assert.ok(Object.isFrozen(diagnostics));
 
