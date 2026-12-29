@@ -119,16 +119,22 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      - name: Install planner dependencies
+        id: dependencies
+        if: steps.plan.outputs.host == 'true' || steps.plan.outputs.market == 'true'
+        continue-on-error: true
+        run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
       - name: Discover hosts and plan incremental checks
         id: discover
         if: steps.plan.outputs.host == 'true' || steps.plan.outputs.market == 'true'
         continue-on-error: true
         env:
           MODE: monitor
+          GH_TOKEN: ${{ github.token }}
           PREVIOUS_SIGNAL: ${{ steps.plan.outputs.signal }}
           MARKET_DUE: ${{ steps.plan.outputs.market }}
         run: |
-          npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+          test "${{ steps.dependencies.outcome }}" = success
           node scripts/run-dsh-regression.mjs plan
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.discover.outcome != 'skipped'
@@ -234,6 +240,7 @@ jobs:
         env:
           MODE: monitor
           DISCOVERED: ${{ needs.plan.outputs.discovered }}
+          ADMISSION: ${{ needs.plan.outputs.admission }}
           STARTED: ${{ needs.plan.outputs.started }}
           MATRIX_STATUS: ${{ needs.regression.result }}
           MARKET_RESULT: ${{ needs.visibility.result }}

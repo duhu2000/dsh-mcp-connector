@@ -361,3 +361,75 @@ test('the rollback metadata-only entry cannot mark a real host incident recovere
     assert.equal(issue.body, original);
   }
 });
+
+function alertHarness(kind, state = 'open') {
+  const issue = { number: 1, user: { login: 'github-actions[bot]' }, state,
+    body: '<!-- dsh-connector-' + kind + '-alert-v1 -->\n- channel changed' };
+  const comments = [];
+  const github = { paginate: async method => method === 'comments' ? comments : [issue], rest: { issues: {
+    listComments: 'comments', update: async patch => Object.assign(issue, patch),
+    createComment: async patch => comments.push({ ...patch, id: comments.length + 1, user: issue.user }),
+  } } };
+  const args = { github, repo: {}, runId: 9 };
+  const latest = { ...published, version: '0.2.998', engines: { dsh: '<' + added } };
+  const packages = { latest, next: published };
+  const rejected = planRun({ scan, run, candidate: pkg, suite: 'a', packages }).rejected;
+  return { issue, comments, rejected,
+    refuse: () => monitor.notifyAdmission({ ...args, rejected, read: async label => packages[label] }),
+    check: entry => monitor.reconcileAlert({ ...args, kind, entry, since: 1, now: 45, runId: 10 }) };
+}
+
+const both = { latest: published, next: published };
+function green(p) {
+  return monitor.regressionEntry(p, summarize(p, receipts(p), both), null, 20);
+}
+
+test('only a pending bot comment records the refusal when history and one host disappear', async () => {
+  const h = alertHarness('host');
+  assert.equal(await h.refuse(), 'pending');
+  assert.ok(!h.issue.body.includes(added));
+  const short = planRun({ run, candidate: pkg, suite: 'a', packages: both,
+    scan: { ...scan, hosts: scan.hosts.slice(0, -1), matrix: scan.matrix.filter(h => h.version !== added) } });
+  assert.equal(await h.check(green(short)), 'pending');
+  assert.equal(h.issue.state, 'open');
+  assert.equal(await h.check(green(short)), 'quiet');
+  assert.equal(await h.check(green(plan)), 'closed');
+  const other = alertHarness('host');
+  other.comments.push({ ...h.comments[0], user: { login: 'someone' } });
+  assert.equal(await other.check(green(short)), 'closed');
+});
+
+test('discovery outage cannot clear a newer rejection with old package coverage', async () => {
+  const h = alertHarness('host', 'closed');
+  const previous = { host: green(plan), regression: summarize(plan, receipts(plan), both),
+    market: { at: 20, failed: false, issues: {} } };
+  await h.refuse();
+  assert.match(h.issue.body, /0.2.998 .*admission/);
+  const state = recordMonitor({ env: { MODE: 'monitor', STARTED: '30', MARKET_RESULT: 'skipped',
+    ADMISSION: JSON.stringify(h.rejected) }, previous, now: 40 });
+  assert.equal(state.host.at, 20);
+  assert.equal(await h.check(state.host), 'pending');
+  assert.match(h.issue.body, /0.2.998 .*admission/);
+  const retry = planRun({ run, candidate: pkg, suite: 'a', packages: both, scan, previous: state.regression });
+  assert.equal(retry.rows.filter(row => row.version === added && row.labels.includes('latest')).length, 2);
+  assert.equal(await h.check(green(retry)), 'closed');
+});
+
+test('empty missing or incomplete market rows are not recovery after checkpoint loss', async () => {
+  for (const china of [undefined, { complete: false, codes: [] }]) {
+    const h = alertHarness('market', 'closed');
+    const reports = Object.fromEntries(hosts.map(host => [host, { host, at: 10, global: ok, china: ok }]));
+    const observe = (hosts, previous) => observeMarket({ hosts, previous, reports, now: 11, since: 1 });
+    reports[added].china = { complete: true, codes: ['hidden'] };
+    await h.check(observe(hosts));
+    const short = observe(testedHosts);
+    assert.equal(await h.check(short), 'pending');
+    reports[added].china = china;
+    const missing = observe(hosts, short);
+    assert.equal(missing.at, short.at);
+    assert.equal(await h.check(missing), 'pending');
+    assert.match(h.issue.body, /china .*隐藏/);
+    reports[added].china = ok;
+    assert.equal(await h.check(observe(hosts, missing)), 'closed');
+  }
+});

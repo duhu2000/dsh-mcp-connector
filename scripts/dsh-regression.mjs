@@ -30,7 +30,7 @@ export function published(pkg) {
 
 // The checkpoint belongs only to the monitor. Never treat it as
 // evidence for a full run, even when the version numbers happen to match.
-export function planRun({ scan, candidate, run, packages = {}, previous, suite, pr }) {
+export function planRun({ scan, candidate, run, packages = {}, previous, suite, pr, rechecks = [] }) {
   const monitor = run.mode === 'monitor';
   const prior = monitor ? previous : null;
   if (prior && (prior.run.number > run.number ||
@@ -63,6 +63,7 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
     const row = { ...host, target, suite, run, groups: target.kind === 'npm' ? ['base'] : host.groups };
     if (target.kind === 'npm') {
       const keys = componentsFor(row).map(part => '@deepseek-ai/dsh-' + part + '@' + row.version);
+      if (row.cordis) keys.push('@deepseek-ai/cordis@' + row.cordis);
       row.componentDigests = Object.fromEntries(keys.map(key => [key, host.componentDigests[key]]));
     }
     const needed = [];
@@ -71,11 +72,17 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
       const slot = slots[key];
       if (rejects(manifest, host.version).length) {
         rejected.push({ key, target });
-      } else if (!alreadyChecked(slot, row)) needed.push(label);
+      } else if ((monitor && rechecks.includes(host.version)) || !alreadyChecked(slot, row)) needed.push(label);
     }
     if (needed.length) rows.push({ ...row, labels: needed, id: rows.length });
   }
-  return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog,
+  const reviews = {};
+  if (monitor && !prior?.recheck) for (const h of scan.hosts) {
+    const proof = prior?.reviews?.[h.version];
+    if (proof && !rechecks.includes(h.version) && proof.integrity === h.integrity && proof.suite === suite &&
+        same(proof.componentDigests, h.componentDigests) && same(proof.groups, h.groups)) reviews[h.version] = proof;
+  }
+  return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog, ...(monitor && { reviews }),
     hostChannels: scan.channels, hosts: scan.hosts, legacy: scan.legacy, review: scan.review, suite };
 }
 
@@ -159,6 +166,16 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
     if (outdated.has(label)) slots[key] = { fault: slot?.fault };
   }
   const faults = Object.values(slots).flatMap(slot => slot.fault ? [slot.fault] : []);
-  return { run, catalog, slots, faults, outcomes, errors, ok: !errors.length && !faults.length &&
-    !plan.rejected.length && outcomes.every(o => o.status === 'passed') };
+  const ok = !errors.length && !faults.length && !plan.rejected.length && outcomes.every(o => o.status === 'passed');
+  const reviews = { ...plan.reviews };
+  // A catalog review survives unrelated incremental package checks. Only
+  // a complete observation in this attempt may create or replace one.
+  if (monitor && ok) for (const { version, integrity, groups, componentDigests } of plan.hosts) {
+    const full = platforms.every(os => expected.every(label => {
+      const key = [label, version, os].join('/');
+      return seen.has(key) && same(slots[key]?.source, run) && slots[key].pass?.integrity === integrity;
+    }));
+    if (full) reviews[version] = { source: run, integrity, suite, groups, componentDigests };
+  }
+  return { run, catalog, slots, faults, outcomes, errors, ok, ...(monitor && { reviews }) };
 }

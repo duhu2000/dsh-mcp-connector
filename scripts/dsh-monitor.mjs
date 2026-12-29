@@ -288,8 +288,13 @@ export function regressionEntry(plan, state, previous, now = Date.now()) {
     else current.groups = [...new Set([...fault.groups, ...current.groups])];
   }
   hostFacts(snapshot);
-  const coverage = Object.fromEntries(Object.entries(state.slots ?? {}).flatMap(([key, slot]) =>
-    slot.pass && !slot.fault ? [[key, slot.pass.groups]] : []));
+  const coverage = {};
+  for (const [key, { pass, fault }] of Object.entries(state.slots ?? {})) {
+    const [label, version] = key.split('/');
+    if (!pass || fault || !plan.hosts.some(h => h.version === version && h.integrity === pass.integrity)) continue;
+    if (label !== 'main' && !isDeepStrictEqual(plan.channels[label], pass.target)) continue;
+    coverage[key] = pass.groups;
+  }
   if (complete) return { at: now, failed: false, snapshot, coverage };
   // Keep the last complete time. Clear only findings whose exact slot passed.
   let retained = previous?.snapshot ?? null;
@@ -328,6 +333,7 @@ export function observeHost({ previous, snapshot, result, since, now = Date.now(
 export function observeMarket({ previous, reports, since, now = Date.now(), hosts, run }) {
   const slots = marketSlots(hosts ?? testedHosts);
   const issues = {};
+  const covered = [];
   let failed = false;
   let at = now;
   for (const key of slots) {
@@ -340,6 +346,7 @@ export function observeMarket({ previous, reports, since, now = Date.now(), host
       }
       const faults = marketFaults(row.codes);
       if (!row.complete) failed = true;
+      else covered.push(key);
       const unresolved = !row.complete ? previous?.issues[key] ?? [] : [];
       issues[key] = [...new Set([...faults, ...unresolved])].sort();
       at = Math.min(at, report.at);
@@ -348,7 +355,7 @@ export function observeMarket({ previous, reports, since, now = Date.now(), host
       issues[key] = previous?.issues[key] ?? [];
     }
   }
-  return { at: failed ? previous?.at ?? 0 : at, failed, issues, ...(hosts ? { hosts } : {}) };
+  return { at: failed ? previous?.at ?? 0 : at, failed, issues, covered, ...(hosts ? { hosts } : {}) };
 }
 
 export function ageWarning(kind, entry, since, now = Date.now()) {
@@ -425,7 +432,16 @@ export function recordMonitor({ env, directory, now = Date.now(), plan, regressi
     state.host = regressionEntry(plan, regression, previous?.host, now);
     state.regression = regression;
   } else if (env.MODE === 'monitor') {
-    state.host = { at: 0, snapshot: null, ...previous?.host, failed: true };
+    state.host = { at: 0, snapshot: null, ...previous?.host, failed: true, coverage: {} };
+    // An early rejection can precede a failed component lookup. Even a
+    // rollback to the previously green package needs a later observation.
+    if (state.regression && env.ADMISSION) {
+      const slots = { ...state.regression.slots };
+      for (const { key } of JSON.parse(env.ADMISSION)) {
+        if (slots[key]?.pass) delete slots[key];
+      }
+      state.regression = { ...state.regression, slots, ok: false };
+    }
   } else state.host = hostEntry(env, now);
   if (env.MARKET_RESULT !== 'skipped' || !state.market || env.MARKET_DUE === 'true') {
     const reports = {};
@@ -456,18 +472,20 @@ export function recordMonitor({ env, directory, now = Date.now(), plan, regressi
 // arbitrary Issue text into a new notification or treat it as a pass.
 function missingCoverage(host, entry, body) {
   if (host) {
-    const pattern = /^(?:- )?(main|latest|next) \S+ · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)/gm;
+    const pattern = /^(?:- )?(main|latest|next) (\S+) · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)/gm;
     const faults = [...entry.snapshot?.faults ?? [], ...entry.pending?.faults ?? []];
-    for (const [, label, version, os, groups] of body.matchAll(pattern)) {
+    for (const [, label, target, version, os, groups] of body.matchAll(pattern)) {
       const key = [label, version, os].join('/');
       const checked = entry.coverage?.[key];
       for (const group of groups.split(', ')) {
         if (checked?.includes(group) || group === 'admission' && checked?.includes('base')) continue;
-        if (!faults.some(f => f.key === key && f.groups.includes(group))) return true;
+        if (!faults.some(f => f.key === key && f.target.version === target && f.groups.includes(group))) return true;
       }
     }
   } else for (const [, version, region] of body.matchAll(/^(?:- )?DSH ([^\s/]+)\/(china|global) · /gm)) {
-    if (!(entry.hosts ?? testedHosts).includes(version) || !Object.hasOwn(entry.issues, version + '/' + region)) return true;
+    const key = version + '/' + region;
+    if (!(entry.hosts ?? testedHosts).includes(version) || !Object.hasOwn(entry.issues, key) ||
+        !(entry.covered?.includes(key) ?? !entry.failed)) return true;
   }
   return false;
 }
@@ -521,14 +539,20 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
   // validated current observations and deduplicate the pending update.
   if (entry.admissionOnly && existing?.state === 'open' &&
       lines.every(line => existing.body.split('\n').includes('- ' + line))) return 'quiet';
-  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, existing?.body ?? '') ||
+  // A pending comment may be the only durable copy of a failure. Only
+  // consider this bot's outstanding notices after its last reconciliation.
+  const comments = existing?.state === 'open' && issues.listComments
+    ? (await github.paginate(issues.listComments, { ...issue, per_page: 100 })).filter(c => c.user?.login === bot) : [];
+  const boundary = comments.findLastIndex(c => /^(?:检查结果有变化。|宿主检查正常。|市场默认搜索检查已恢复正常。)/.test(c.body));
+  const pending = comments.slice(boundary + 1).filter(c => c.body?.startsWith('<!-- dsh-monitor-pending -->\n'));
+  const outstanding = [existing?.body, ...pending.map(c => c.body)].join('\n');
+  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, outstanding) ||
     entry.failed && (!entry.at || entry.historyGap) ||
-    host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(existing?.body ?? '');
+    host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(outstanding);
   if (existing?.state === 'open' && lacksEvidence) {
     const message = '<!-- dsh-monitor-pending -->\n暂未完成复核，保留原有故障。\n' +
       lines.map(line => '- ' + line).join('\n') + '\n\n';
-    const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 });
-    const last = comments.findLast(c => c.user?.login === bot);
+    const last = comments.at(-1);
     if (last?.body?.startsWith(message)) return 'quiet';
     await issues.createComment({ ...issue, body: message + link });
     return 'pending';
@@ -557,8 +581,7 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
     const current = lines.map(line => '- ' + line);
     const added = current.filter(line => !previous.includes(line));
     if (added.length && previous.every(line => current.includes(line)) && added.every(line => line.endsWith(' · admission'))) {
-      const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 });
-      const last = comments.findLast(c => c.user?.login === bot)?.body;
+      const last = comments.at(-1)?.body;
       announced = last?.startsWith('<!-- dsh-monitor-pending -->\n') && added.every(line => last.split('\n').includes(line));
     }
   }

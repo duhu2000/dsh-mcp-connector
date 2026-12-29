@@ -81,26 +81,30 @@ export function actionsClient(token = accessToken(), request = fetch) {
       });
       return result.workflow_run_id;
     },
-    async receipts(run) {
+    async receipts(run, cache) {
+      let unreadable = false;
       const reports = [], legacy = [];
       const row = 'dsh-regression-row-' + run.run_attempt + '-';
       const old = 'dsh-legacy-' + run.run_attempt + '-';
       for (let page = 1; ; page++) {
-        const list = await call('actions/runs/' + run.id + '/artifacts?per_page=100&page=' + page);
+        const list = await call('actions/runs/' + run.id + '/artifacts?per_page=100&page=' + page).catch(() => null);
+        if (!Array.isArray(list?.artifacts)) return { reports, legacy, unreadable: true };
         for (const item of list.artifacts) {
           if (item.expired || !(item.name.startsWith(row) || item.name.startsWith(old))) continue;
           const modern = item.name.startsWith(row);
-          const receipt = await download(run, item, modern ? 'report.json' : 'legacy.json');
-          const expected = modern ? row + receipt.row.id : old + receipt.version + '-' + receipt.os;
-          if (item.name !== expected) throw new Error('Mismatched host receipt');
-          (modern ? reports : legacy).push(receipt);
+          try {
+            const receipt = await download(run, item, modern ? 'report.json' : 'legacy.json', cache);
+            const expected = modern ? row + receipt.row.id : old + receipt.version + '-' + receipt.os;
+            if (item.name !== expected) throw new Error('Mismatched host receipt');
+            (modern ? reports : legacy).push(receipt);
+          } catch { unreadable = true; }
         }
-        if (page * 100 >= list.total_count) return { reports, legacy };
-        if (!list.artifacts.length) throw new Error('Incomplete host receipt listing');
+        if (page * 100 >= list.total_count) return { reports, legacy, unreadable };
+        if (!list.artifacts.length) return { reports, legacy, unreadable: true };
       }
     },
     reportTime: data => times.get(data),
-    async report(run) {
+    async report(run, cache) {
       const monitor = run.path === '.github/workflows/dsh-monitor.yml';
       const name = monitor ? 'dsh-monitor-state-v2' : 'dsh-candidate-' + run.id + '-' + run.run_attempt;
       const path = 'actions/runs/' + run.id + '/artifacts?name=' + name;
@@ -111,17 +115,21 @@ export function actionsClient(token = accessToken(), request = fetch) {
       if (!artifacts.some(a => a.name === name && !a.expired)) return null;
       const unreadable = new Error('Unreadable DSH report ' + run.id + '/' + run.run_attempt);
       if (matches.length !== 1) throw unreadable;
-      const data = await download(run, matches[0], monitor ? 'state.json' : 'candidate.json');
+      const data = await download(run, matches[0], monitor ? 'state.json' : 'candidate.json', cache);
       times.set(data, matches[0].created_at);
       return data;
     },
   };
 
-  async function download(run, artifact, file) {
+  async function download(run, artifact, file, cache) {
     const unreadable = new Error('Unreadable DSH report ' + run.id + '/' + run.run_attempt);
     const ref = artifact.workflow_run;
     if (ref?.id !== run.id || ref.head_sha !== run.head_sha || ref.repository_id !== run.repository.id ||
         ref.head_repository_id !== run.repository.id) throw unreadable;
+    // Re-list on every pass. Only immutable, digest-verified bytes from this
+    // exact attempt can be reused within a single candidate lookup.
+    const key = JSON.stringify([run.id, run.run_attempt, artifact.id, artifact.digest, file]);
+    if (cache?.has(key)) return cache.get(key);
     try {
       const location = new URL(await call('actions/artifacts/' + artifact.id + '/zip'));
       if (location.protocol !== 'https:' || !/\.(blob\.core\.windows\.net|githubusercontent\.com|actions\.githubusercontent\.com)$/.test(location.hostname)) throw unreadable;
@@ -137,9 +145,11 @@ export function actionsClient(token = accessToken(), request = fetch) {
         'if z.namelist() != [name] or z.infolist()[0].file_size > 16*1024*1024: sys.exit(1)',
         'sys.stdout.buffer.write(z.read(name))',
       ].join('\n');
-      return JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
+      const data = JSON.parse(execFileSync(process.platform === 'win32' ? 'python' : 'python3', ['-c', code], {
         input: zip, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30000, stdio: ['pipe', 'pipe', 'ignore'],
       }));
+      cache?.set(key, data);
+      return data;
     } catch { throw unreadable; }
   }
 }

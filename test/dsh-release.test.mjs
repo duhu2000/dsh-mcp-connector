@@ -581,7 +581,7 @@ test('a newer unreadable artifact retries, a validated unrelated CI failure does
     return report(input, run);
   } };
   assert.equal((await requireCandidate(input, api)).source, '10/1');
-  assert.equal(reads, 2);
+  assert.equal(reads, 3); // transient error, retry and final metadata pass
   api.report = async run => run === failed ? { status: 'success' } : report();
   await assert.rejects(requireCandidate(input, api), /runs\/41\/attempts\/1/);
 });
@@ -715,4 +715,185 @@ test('an interrupted install or unavailable baseline is incomplete, a failed run
   assert.equal(failure('invalid-install', 0), false);
   assert.equal(lifecycleResult({ results: rows, passed: true }), true);
   assert.equal(lifecycleResult({ results: rows.slice(0, -1), passed: true }), null);
+});
+
+for (const timing of ['row download', 'older summary download', 'new attempt']) {
+  test('final verification notices a new failure during ' + timing, async () => {
+    const { requireCandidate } = await import('../scripts/dsh-release.mjs');
+    const input = { ...current(), source: '10/1' };
+    const active = { ...newer, status: 'in_progress', conclusion: null };
+    const bad = report(input, active);
+    bad.reports[1].results[0].ok = false;
+    let changed = false;
+    const api = {
+      runs: async () => [source, timing === 'new attempt' && changed ? { ...active, run_attempt: 2 } : active],
+      attempt: async () => active,
+      report: async run => {
+        if (run.id === source.id) {
+          if (timing !== 'row download') changed = true;
+          return report();
+        }
+        if (timing === 'new attempt' && run.run_attempt === 2) {
+          const failed = report(input, run);
+          failed.legacy[0].ok = false;
+          return failed;
+        }
+        return timing === 'older summary download' && changed ? bad : null;
+      },
+      receipts: async () => {
+        const reports = bad.reports.slice(0, changed ? 2 : 1);
+        if (timing === 'row download') changed = true;
+        return { reports, legacy: [] };
+      },
+    };
+    await assert.rejects(requireCandidate(input, api), /Confirmed host failure/);
+    api.runs = async () => [source, active];
+    api.receipts = async () => ({ reports: [], legacy: [] });
+    api.report = async run => run === source ? report() : null;
+    assert.equal((await requireCandidate(input, api)).source, input.source);
+  });
+}
+
+test('a damaged summary never hides a confirmed failure in an individual receipt', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  const bad = report(current(), newer);
+  bad.legacy[0].ok = false;
+  const result = await findCandidate(current(), {
+    runs: async () => [newer, source],
+    report: async run => { if (run === newer) throw Error('corrupt summary'); return report(); },
+    receipts: async () => ({ reports: [], legacy: bad.legacy }),
+  });
+  assert.equal(result.action, 'stop');
+  assert.match(result.reason, /ubuntu-latest/);
+});
+
+test('one unreadable row does not abort independent modern and legacy downloads', async () => {
+  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
+  const names = ['dsh-regression-row-1-0', 'dsh-legacy-1-0.2.2-rc.1-windows-latest'];
+  const artifacts = names.map((name, id) => ({ name, id, workflow_run: { id: newer.id, head_sha: sha,
+    repository_id: repo.id, head_repository_id: repo.id } }));
+  const fetched = [];
+  const api = actionsClient('', async url => {
+    if (url.endsWith('/zip')) { fetched.push(url.split('/').at(-2)); throw Error('timeout'); }
+    return Response.json({ artifacts, total_count: 2 });
+  });
+  const rows = await api.receipts(newer);
+  assert.deepEqual(fetched, ['0', '1']);
+  assert.equal(rows.unreadable, true);
+});
+
+test('a failed receipt takes precedence over unreadable siblings in either order', async () => {
+  const { findCandidate } = await import('../scripts/dsh-release.mjs');
+  for (const legacy of [true, false]) for (const first of [true, false]) {
+    const data = report(current(), newer);
+    if (legacy) data.legacy[0].ok = false;
+    else data.reports[0].results[0].ok = false;
+    const reports = [data.reports[0], {}];
+    const api = { runs: async () => [newer, source], report: async run => run === source ? report() : null,
+      receipts: async () => ({ reports: first ? reports : reports.reverse(), legacy: data.legacy, unreadable: true }) };
+    const result = await findCandidate(current(), api);
+    assert.equal(result.action, 'stop');
+    assert.match(result.reason, /ubuntu-latest/);
+  }
+});
+
+test('isolated smart and modern runtime changes require a fresh whole report', async () => {
+  const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
+  const { samePlan } = await import('../scripts/dsh-candidate.mjs');
+  const input = current();
+  const modern = testedHosts.at(-1), smart = '0.2.2-rc.1';
+  const versions = [...Object.keys(input.scan.catalog), '0.1.5-rc.3'];
+  const resolve = async (change, patch = false) => {
+    const scan = { ...input.scan, cordisRanges: Object.fromEntries(versions.map(v => [v, v === smart ? '~4.1.0' : '~4.3.0'])) };
+    return componentPlan(scan, async name => ({
+      versions: Object.fromEntries((name.endsWith('/cordis') ?
+        ['4.0.2', '4.0.5', '4.2.0-alpha.2', '4.1.0', '4.3.0', ...(patch ? ['4.3.1'] : [])] : versions)
+        .filter(v => !name.endsWith('executor-native') || v === smart)
+        .map(v => [v, { name, version: v, dist: { integrity: change === name + '@' + v
+          ? 'sha512-' + Buffer.alloc(64, 8).toString('base64') : integrity } }])),
+    }));
+  };
+  input.scan = await resolve();
+  const data = report(input);
+  assert.equal(await decide(input, data), 'reuse');
+  for (const component of [
+    ...['tools', 'agent-loop', 'tool-executor-native', 'client-connection', 'api-session-controller']
+      .map(p => 'dsh-' + p + '@' + smart),
+    ...['llm', 'tool-registry-native', 'host-authentication-token'].map(p => 'dsh-' + p + '@' + modern),
+    'cordis@4.1.0', 'cordis@4.3.0',
+  ]) {
+    const changed = { ...input, scan: await resolve('@deepseek-ai/' + component) };
+    assert.equal(samePlan(input, changed), false, component);
+    assert.equal(await decide(changed, data), 'retest', component);
+  }
+  assert.equal(await decide({ ...input, scan: await resolve(null, true) }, data), 'retest');
+});
+
+test('catalog review survives a channel update but never certifies a split observation', async () => {
+  const { knownHosts, monitorRechecks } = await import('../scripts/dsh-release.mjs');
+  const version = testedHosts[0];
+  const ciRun = { ...source, head_sha: 'e'.repeat(40), id: 8, updated_at: '2026-01-02T00:00:00Z' };
+  const ci = report(current(), ciRun);
+  ci.run.sha = ciRun.head_sha;
+  ci.hosts[0].integrity = 'sha512-' + Buffer.alloc(64, 2).toString('base64');
+  const published = { ...candidate, dist: { integrity } };
+  const both = { latest: published, next: published };
+  function poll(n, previous, packages = both, omit = false, rechecks = []) {
+    const run = { id: String(n), mode: 'monitor', attempt: '1', number: n, sha };
+    const plan = regression.planRun({ ...current(), run, previous, packages, rechecks });
+    const rows = plan.rows.map(row => ({ row, node: '24.24.0', content: 'b'.repeat(64), components: componentsFor(row),
+      installedComponents: row.componentDigests, results: row.groups.map(group => ({ group, ok: true, names: cases[group] })) }));
+    if (omit) rows.splice(rows.findIndex(r => r.row.version === version && r.row.labels.includes('latest')), 1);
+    return regression.summarize(plan, rows, packages);
+  }
+  const observed = id => ({ ...newer, id: Number(id), run_number: Number(id), path: '.github/workflows/dsh-monitor.yml',
+    event: 'schedule', run_started_at: '2026-01-03T00:00:00Z' });
+  const api = state => ({ mainRuns: async () => [ciRun, observed(state.run.id)], attempt: async id => observed(id),
+    report: async r => r === ciRun ? ci : { schema: 2, writer: state.run.id, regression: state } });
+  const first = poll(41);
+  assert.equal((await knownHosts(sha, api(first)))[version], integrity);
+  for (const label of ['latest', 'next']) {
+    const packages = { ...both, [label]: { ...published, version: '0.2.997' } };
+    const updated = poll(42, first, packages);
+    assert.equal(updated.outcomes.length, 20);
+    const quiet = poll(43, updated, packages);
+    assert.equal(quiet.outcomes.length, 0);
+    assert.equal((await knownHosts(sha, api(quiet)))[version], integrity);
+    const expired = { ...api(quiet), attempt: async () => { throw Error('review unavailable'); } };
+    await assert.rejects(knownHosts(sha, expired));
+    assert.deepEqual(await monitorRechecks(sha, current().scan, quiet, expired), [version]);
+  }
+  const split = poll(45, poll(44, null, both, true));
+  assert.equal(split.outcomes.length, 1);
+  assert.equal(split.ok, true);
+  await assert.rejects(knownHosts(sha, api(split)), /Conflicting/);
+  const due = await monitorRechecks(sha, current().scan, split, api(split));
+  assert.deepEqual(due, [version]);
+  const verified = poll(46, split, both, false, due);
+  assert.equal(verified.outcomes.length, 4);
+  assert.equal((await knownHosts(sha, api(verified)))[version], integrity);
+  assert.deepEqual(await monitorRechecks(sha, current().scan, verified, api(verified)), []);
+  ciRun.updated_at = '2026-01-04T00:00:00Z';
+  await assert.rejects(knownHosts(sha, api(verified)), /Conflicting/);
+  assert.deepEqual(await monitorRechecks(sha, current().scan, verified, api(verified)), [version]);
+});
+
+test('preparation rechecks a partial run before dispatching replacement work', async () => {
+  const { preflight } = await import('../scripts/dsh-release.mjs');
+  const active = { ...newer, status: 'in_progress', conclusion: null };
+  const bad = report(current(), active);
+  bad.reports[1].results[0].ok = false;
+  let visible = false, dispatched = false;
+  const api = {
+    runs: async () => [active, source],
+    report: async run => run === source ? report() : null,
+    receipts: async () => {
+      const reports = bad.reports.slice(0, visible ? 2 : 1);
+      visible = true;
+      return { reports, legacy: [] };
+    },
+    dispatch: async () => { dispatched = true; throw Error('unexpected dispatch'); },
+  };
+  await assert.rejects(preflight(api, async () => current()), /Confirmed host failure/);
+  assert.equal(dispatched, false);
 });

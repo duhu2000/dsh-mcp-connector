@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual as same } from 'node:util';
@@ -51,6 +52,12 @@ export function lifecycleResult({ passed, results }) {
   return passed === true && results.length === phases.length ? true : null;
 }
 
+export function smartParts(version) {
+  return Object.fromEntries(['agent-loop', 'tools', 'tool-executor-native', 'client-connection',
+    'api-session-controller', 'workspace', 'storage-domain', 'storage-json', 'llm', 'mcp-client']
+    .map(part => ['dsh-' + part, version]));
+}
+
 export function legacyParts(group, version) {
   if (group === 'smart') return { 'dsh-client-connection': '0.1.5-rc.3', 'dsh-credentials': '0.1.5-rc.3', cordis: '4.0.2' };
   const injection = group === 'injection';
@@ -72,14 +79,23 @@ const env = process.env;
 const json = path => JSON.parse(readFileSync(path, 'utf8'));
 const receipt = id => join(env.RUNNER_TEMP, 'legacy-' + id + '.json');
 
-function installed(anchor, parts) {
+function installed(anchor, parts, runtime = false) {
   const dir = dirname(realpathSync(anchor));
   const lock = json(join(dir, 'package-lock.json')).packages;
   const digests = {};
+  const root = createRequire(anchor);
+  const loop = runtime && createRequire(root.resolve('@deepseek-ai/dsh-agent-loop'));
   for (const [part, expected] of Object.entries(parts)) {
     const name = '@deepseek-ai/' + part;
     const path = join(dir, 'node_modules', name);
     assert.equal(realpathSync(path), path);
+    if (loop) {
+      // The smart harness resolves its runtime from agent-loop. The
+      // workspace and browser fixtures also resolve from the install root.
+      const manifest = name + '/package.json';
+      assert.equal(realpathSync(root.resolve(manifest)), join(path, 'package.json'));
+      assert.equal(realpathSync(loop.resolve(manifest)), join(path, 'package.json'));
+    }
     const pkg = json(join(path, 'package.json'));
     const entry = lock['node_modules/' + name];
     assert.equal(pkg.name, name);
@@ -101,7 +117,10 @@ function run(id) {
     runtime.installedComponents = installed(anchor, legacyParts(id, version));
   } else {
     runtime.integrity = installed(anchor, { dsh: version })['@deepseek-ai/dsh@' + version];
-    if (id === 'web') runtime.installedComponents = installed(env.DSH_WEB_LEGACY_TEST_ANCHOR, legacyParts('smart'));
+    const cordis = json(join(dirname(anchor), 'node_modules/@deepseek-ai/cordis/package.json')).version;
+    runtime.installedComponents = installed(anchor, { ...smartParts(version), cordis }, true);
+    if (id === 'web') Object.assign(runtime.installedComponents,
+      installed(env.DSH_WEB_LEGACY_TEST_ANCHOR, legacyParts('smart')));
   }
   const args = id === 'offline' ? ['scripts/run-smart-mode-qa.mjs', 'check', '--anchor', anchor]
     : ['--test', '--test-reporter=tap', ...suite.files.map(file => 'test/' + file + '.test.mjs')];
@@ -137,7 +156,12 @@ function collect() {
     } else {
       if (check.installed !== version || result.integrity && check.integrity !== result.integrity) continue;
       result.installed = check.installed;
-      if (check.installedComponents) result.installedComponents = check.installedComponents;
+      if (!check.installedComponents) continue;
+      result.installedComponents ??= {};
+      for (const [key, value] of Object.entries(check.installedComponents)) {
+        if (Object.hasOwn(result.installedComponents, key)) assert.equal(result.installedComponents[key], value);
+        result.installedComponents[key] = value;
+      }
       result.integrity = check.integrity;
       if (check.ok === false) failed = true;
       if (check.ok === true && steps[id]?.outcome === 'success') result.checks[id] = check.names;

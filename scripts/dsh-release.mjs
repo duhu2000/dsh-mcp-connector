@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual as same } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -36,7 +37,9 @@ async function rechecked(version, monitor, ci, api) {
   if (!state.ok || state.recheck || state.run.id !== String(run.id) || state.run.sha !== run.head_sha ||
       state.run.attempt !== String(run.run_attempt) || state.run.number !== run.run_number) return false;
   // A quiet poll carries forward the original verification, not its date.
-  const proof = state.slots?.['main/' + version + '/' + platforms[0]]?.source;
+  const review = state.reviews?.[version];
+  const proof = review?.source ?? state.slots?.['main/' + version + '/' + platforms[0]]?.source;
+  if (review && (review.integrity !== state.catalog[version] || !same(review.groups, groupsFor(version)))) return false;
   if (proof?.mode !== 'monitor' || !/^[1-9]\d*$/.test(proof.id) || !/^[1-9]\d*$/.test(proof.attempt)) return false;
   const observed = proof.id === state.run.id ? run : await api.attempt(Number(proof.id), Number(proof.attempt));
   if (observed.id !== Number(proof.id) || observed.run_attempt !== Number(proof.attempt) ||
@@ -47,13 +50,14 @@ async function rechecked(version, monitor, ci, api) {
   return platforms.every(os => ['main', 'latest', 'next'].every(label => {
     const slot = state.slots?.[[label, version, os].join('/')];
     const groups = label === 'main' ? groupsFor(version) : ['base'];
-    return !slot?.fault && slot?.source?.id === proof.id && slot.source.attempt === proof.attempt &&
-      slot.pass?.integrity === state.catalog[version] && slot.pass.groups.join() === groups.join();
+    if (!slot?.pass || slot.fault || slot.pass.integrity !== state.catalog[version] || !same(slot.pass.groups, groups)) return false;
+    if (!review || proof.id === state.run.id) return same(slot.source, proof);
+    return slot.pass.suite === review.suite && slot.source?.mode === 'monitor' &&
+      (label !== 'main' || same(slot.pass.componentDigests, review.componentDigests));
   }));
 }
 
-// Historical versions can veto a shrinking plan, never supply passing rows.
-export async function knownHosts(sha, api = actionsClient()) {
+async function retainedCatalogs(sha, api) {
   const known = {};
   let monitor, ci;
   let seenCI = false, seenMonitor = false;
@@ -79,6 +83,26 @@ export async function knownHosts(sha, api = actionsClient()) {
     seenCI = true;
     if (seenMonitor) break;
   }
+  return { known, monitor, ci };
+}
+
+// If a conflict has no single-attempt review, schedule both platforms for
+// this host only. Ordinary incomplete observations still retry just gaps.
+export async function monitorRechecks(sha, scan, previous, api = actionsClient()) {
+  if (!previous || previous.recheck) return [];
+  const { known, monitor, ci } = await retainedCatalogs(sha, api);
+  const due = [];
+  for (const { version, integrity } of scan.hosts) {
+    if (!known[version] || known[version] === integrity) continue;
+    if (!monitor || !same(monitor.state.run, previous.run) || monitor.state.catalog[version] !== integrity ||
+        !await rechecked(version, monitor, ci, api).catch(() => false)) due.push(version);
+  }
+  return due;
+}
+
+// Historical versions can veto a shrinking plan, never supply passing rows.
+export async function knownHosts(sha, api = actionsClient()) {
+  const { known, monitor, ci } = await retainedCatalogs(sha, api);
   for (const [version, digest] of Object.entries(monitor?.state.catalog ?? {})) {
     if (!groupsFor(version).length) continue;
     if (Object.hasOwn(known, version) && known[version] !== digest && !await rechecked(version, monitor, ci, api)) {
@@ -97,21 +121,37 @@ export async function candidatePlan(sha, candidate, api = actionsClient(),
 }
 
 // Individual receipts can veto a candidate. They can never supply a pass.
-async function earlyFailure(run, api) {
-  const { reports, legacy } = await api.receipts(run);
+async function earlyFailure(run, api, cache) {
+  const { reports, legacy, unreadable } = await api.receipts(run, cache);
   const matches = ref => ref?.mode === 'main' && ref.sha === run.head_sha && ref.number === run.run_number &&
     ref.id === String(run.id) && ref.attempt === String(run.run_attempt);
   for (const { row, results } of reports) {
-    const failed = results.find(confirmedFailure);
-    if (failed && matches(row.run) && row.target.sha === run.head_sha && row.target.kind === 'main') {
+    const failed = Array.isArray(results) && results.find(g => g && confirmedFailure(g));
+    if (failed && matches(row?.run) && row.target?.sha === run.head_sha && row.target.kind === 'main') {
       return [row.version, row.os, failed.group].join('/');
     }
   }
-  for (const r of legacy) if (matches(r.run) && r.ok === false) return [r.version, r.os, ...r.groups].join('/');
+  for (const r of legacy) if (matches(r?.run) && r.ok === false && Array.isArray(r.groups)) {
+    return [r.version, r.os, ...r.groups].join('/');
+  }
+  if (unreadable) throw new Error('Incomplete host receipts');
 }
 
 export async function findCandidate(input, api) {
   validPlan(input);
+  const cache = new Map();
+  // A receipt, a completed summary or a new attempt may appear while we
+  // download. Recheck before reuse or dispatching a replacement run.
+  for (let pass = 0; pass < 3; pass++) {
+    const before = cache.size;
+    const result = await scanCandidate(input, api, cache);
+    if (result.action === 'reuse' && !input.source) input = { ...input, source: result.source };
+    if (result.action === 'stop' || (pass > 0 && before === cache.size)) return result;
+  }
+  throw new Error('Candidate evidence changed during verification');
+}
+
+async function scanCandidate(input, api, cache) {
   const sources = (await api.runs(input.sha)).filter(run => trustedSource(input, run));
   const recent = (a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) ||
     b.id - a.id || b.run_attempt - a.run_attempt;
@@ -130,13 +170,15 @@ export async function findCandidate(input, api) {
     let data, failure, unreadable = false;
     try {
       data = await retry(async () => {
-        const report = await api.report(run);
+        let report, error;
+        try { report = await api.report(run, cache); } catch (e) { error = e; }
         if (resolved && Date.parse(api.reportTime?.(report)) < Date.parse(resolved.run_started_at)) superseded = true;
         if (!superseded && api.receipts && run.path === '.github/workflows/ci.yml' &&
             (!report || hostEvidence(input, run, report) === 'retest')) {
-          failure = await earlyFailure(run, api);
+          failure = await earlyFailure(run, api, cache);
           if (failure) return null;
         }
+        if (error) throw error;
         if (pinned && !report && run.conclusion === 'failure') throw new Error('Missing failed CI report');
         return report;
       }, 300);

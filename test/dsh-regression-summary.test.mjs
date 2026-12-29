@@ -28,9 +28,9 @@ const plan = (options = {}) => planRun({ scan: scan(), candidate, run, packages,
 function reports(p) {
   return p.rows.map(row => ({ row: structuredClone(row), node: '24.22.3', content: 'a'.repeat(64),
     installedComponents: row.componentDigests,
-    components: ['app-boot', 'tools', 'scope', 'mcp-client', ...(row.groups.includes('workspace')
-      ? ['workspace', 'agent-loop', 'storage-domain', 'storage-json'] : []),
-    ...(row.groups.includes('web') ? ['client-connection'] : [])],
+    components: ['app-boot', 'tools', 'scope', 'mcp-client', 'tool-registry-native', ...(row.groups.includes('workspace')
+      ? ['workspace', 'agent-loop', 'storage-domain', 'storage-json', 'llm'] : []),
+    ...(row.groups.includes('web') ? ['client-connection', 'host-authentication-token'] : [])],
     results: row.groups.map(group => ({ group, names: cases[group], ok: true })) }));
 }
 

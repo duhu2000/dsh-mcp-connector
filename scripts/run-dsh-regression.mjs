@@ -117,7 +117,13 @@ async function prepare(directory, run) {
   const scan = await resolveComponents(discovered, run.mode === 'monitor');
   mkdirSync(directory, { recursive: true });
   const pr = run.mode === 'pr' ? buildPr(candidate, directory) : undefined;
-  const plan = planRun({ scan, candidate, run, pr, previous, packages: channels, suite: suiteId() });
+  let rechecks = [];
+  if (run.mode === 'monitor' && previous) {
+    const { monitorRechecks } = await import('./dsh-release.mjs');
+    try { rechecks = await monitorRechecks(run.sha, scan, previous); }
+    catch { note(['Cannot inspect retained catalogs. Retry conflict review on the next poll.']); }
+  }
+  const plan = planRun({ scan, candidate, run, pr, previous, packages: channels, suite: suiteId(), rechecks });
   if (run.mode !== 'monitor') {
     plan.dependencies = dependencies();
     plan.node = process.versions.node;

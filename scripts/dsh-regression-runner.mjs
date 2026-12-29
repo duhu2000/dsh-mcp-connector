@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { connector, host, requirements } from './check-dsh-hosts.mjs';
 import { readTap } from './dsh-tap.mjs';
 import { groupsFor, integrityOf } from './dsh-host-plan.mjs';
-import { legacyParts } from './dsh-legacy-result.mjs';
+import semver from 'semver';
+import { legacyParts, smartParts } from './dsh-legacy-result.mjs';
 
 const repo = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -76,9 +77,12 @@ export function checkoutContent(candidate) {
 }
 
 export function componentsFor(row) {
-  const names = ['app-boot', 'tools', 'scope', 'mcp-client'];
-  if (row.groups.includes('workspace')) names.push('workspace', 'agent-loop', 'storage-domain', 'storage-json');
-  if (row.groups.includes('web')) names.push('client-connection');
+  const names = ['app-boot', 'tools', 'scope', 'mcp-client', row.native ?? 'tool-registry-native'];
+  if (row.groups.includes('workspace')) names.push('workspace', 'agent-loop', 'storage-domain', 'storage-json', 'llm');
+  if (row.groups.includes('web')) {
+    names.push('client-connection');
+    if (row.separateAuth !== false) names.push('host-authentication-token');
+  }
   return names;
 }
 
@@ -90,7 +94,10 @@ function requiredParts(item) {
 export function bindComponents(scan, lookup, monitor = false) {
   const add = item => {
     const componentDigests = {};
-    for (const [part, version] of Object.entries(requiredParts(item))) {
+    const parts = Object.entries(requiredParts(item));
+    if (item.groups[0] === 'smart') parts.push(...Object.entries(smartParts(item.version)));
+    if (item.cordis) parts.push(['cordis', item.cordis]);
+    for (const [part, version] of parts) {
       const name = '@deepseek-ai/' + part;
       const pkg = lookup(name, version);
       if (pkg?.name !== name || pkg.version !== version) throw new Error('Missing component ' + name + '@' + version);
@@ -106,24 +113,41 @@ export function bindComponents(scan, lookup, monitor = false) {
 export async function componentPlan(scan, read, monitor = false) {
   const items = monitor ? scan.hosts : [...scan.hosts, ...scan.legacy];
   const parts = new Set(items.flatMap(item => Object.keys(requiredParts(item))));
+  for (const part of ['cordis', 'dsh-tool-executor-native']) parts.add(part);
+  if (!monitor) for (const part of Object.keys(smartParts(''))) parts.add(part);
   const indexes = new Map();
   await Promise.all([...parts].map(async part => {
     const name = '@deepseek-ai/' + part;
     indexes.set(name, (await read(name)).versions);
   }));
-  return bindComponents(scan, (name, version) => indexes.get(name)?.[version], monitor);
+  const lookup = (name, version) => indexes.get(name)?.[version];
+  const versions = Object.keys(indexes.get('@deepseek-ai/cordis'));
+  const resolve = item => {
+    if (['visibility', 'injection'].includes(item.groups[0])) return item;
+    const range = scan.cordisRanges?.[item.version];
+    const cordis = range && semver.maxSatisfying(versions, range);
+    if (!cordis) throw new Error('Cannot resolve isolated Cordis for DSH ' + item.version);
+    if (item.groups[0] === 'smart') return { ...item, cordis };
+    const native = lookup(host + '-tool-registry-native', item.version) ? 'tool-registry-native' : 'tool-executor-native';
+    const separateAuth = item.groups.includes('web') && !!lookup(host + '-host-authentication-token', item.version);
+    return { ...item, cordis, native, separateAuth };
+  };
+  return bindComponents({ ...scan, hosts: scan.hosts.map(resolve), matrix: scan.matrix.map(resolve),
+    legacy: monitor ? scan.legacy : scan.legacy.map(resolve) }, lookup, monitor);
 }
 
 function checkHost(directory, row) {
   checkInstall(directory, host, row.version, row.integrity);
   const require = createRequire(join(directory, 'package.json'));
   const installed = {};
-  for (const part of componentsFor(row)) {
-    const name = host + '-' + part;
-    const file = require.resolve(name + '/package.json');
+  assert.ok(row.cordis);
+  for (const [part, version] of Object.entries({ ...requiredParts(row), cordis: row.cordis })) {
+    const name = '@deepseek-ai/' + part;
+    const from = part === 'dsh-tool-executor-native' ? createRequire(require.resolve(host + '-agent-loop')) : require;
+    const file = from.resolve(name + '/package.json');
     assert.equal(realpathSync(file), join(directory, 'node_modules', name, 'package.json'));
-    const key = name + '@' + row.version;
-    checkInstall(directory, name, row.version, row.componentDigests[key]);
+    const key = name + '@' + version;
+    checkInstall(directory, name, version, row.componentDigests[key]);
     installed[key] = row.componentDigests[key];
   }
   return installed;
@@ -160,6 +184,7 @@ export function runRow(row, fixture) {
   if (root !== repo) installTests(root, row.groups);
   const anchor = join(directory, 'package.json');
   const env = { ...process.env, DSH_SESSION_HOST_VERSION: version, DSH_CONNECTOR_ROOT: root,
+    DSH_EXPECT_NATIVE: row.native, DSH_EXPECT_SEPARATE_AUTH: String(row.separateAuth),
     DSH_CONNECTOR_KIND: target.kind, DSH_HOST_INTEGRATION_ANCHOR: anchor, DSH_SESSION_HOST_INTEGRATION_ANCHOR: anchor,
     DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: anchor, DSH_WEB_TEST_ANCHOR: anchor };
   const results = row.groups.map(group => {

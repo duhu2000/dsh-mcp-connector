@@ -34,6 +34,7 @@ export function planHosts(metadata, candidate, previous = {}) {
   const channels = Object.fromEntries(['latest', 'next', 'alpha'].map(k => [k, metadata['dist-tags'][k] ?? null]));
   validateConnector(candidate);
   const catalog = {};
+  const cordisRanges = {};
   const hosts = [];
   const legacy = [];
   const review = [];
@@ -46,6 +47,7 @@ export function planHosts(metadata, candidate, previous = {}) {
       throw new Error('Inconsistent DSH registry entry');
     }
     catalog[version] = integrityOf(pkg);
+    if (pkg.dependencies?.['@deepseek-ai/cordis']) cordisRanges[version] = pkg.dependencies['@deepseek-ai/cordis'];
   }
 
   for (const version of [...testedHosts, ...Object.keys(special), ...Object.keys(previous)]) {
@@ -77,5 +79,5 @@ export function planHosts(metadata, candidate, previous = {}) {
   }
   const matrix = hosts.flatMap(({ version, integrity, groups }) =>
     platforms.map(os => ({ version, integrity, os, groups })));
-  return { catalog, channels, hosts, legacy, review, changed, errors, matrix };
+  return { catalog, channels, hosts, legacy, review, changed, errors, matrix, cordisRanges };
 }

@@ -254,7 +254,7 @@ test('regressed market clock restores the complete observation and keeps pending
   assert.equal(pending.at, prior.market.at);
   assert.deepEqual(pending.issues[key], ['hidden', 'stale']);
   const failedAgain = market({}, pending);
-  assert.deepEqual(failedAgain, pending);
+  assert.deepEqual(failedAgain, { ...pending, covered: [] });
   assert.deepEqual(market(reports(), pending), market());
 });
 
@@ -268,7 +268,7 @@ test('host regression restores its snapshot only, including retry and channel si
   assert.deepEqual(result.previous.market, latest.market);
   assert.equal(plan(result.previous).signal, hostSignal(prior.host.snapshot));
   assert.deepEqual(host({ ...clean, at: ago(0.6) }, 'success', prior.host), result.previous.host);
-  assert.deepEqual(market(reports(ago(2)), latest.market), { ...latest.market, failed: true });
+  assert.deepEqual(market(reports(ago(2)), latest.market), { ...latest.market, failed: true, covered: [] });
 });
 
 test('identical observation time cannot clear a retry; a newer complete result can', t => {
