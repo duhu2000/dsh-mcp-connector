@@ -11,7 +11,7 @@ import { decideReport, hostEvidence, prepareCandidate, repository, samePlan, tru
 import { dependencies, head, reviewedFiles } from './dsh-evidence.mjs';
 import { host, npmJson } from './check-dsh-hosts.mjs';
 import { groupsFor, planHosts, platforms } from './dsh-host-plan.mjs';
-import { checkoutContent } from './dsh-regression-runner.mjs';
+import { checkoutContent, componentPlan } from './dsh-regression-runner.mjs';
 import { resolveComponents, retry, suiteId } from './run-dsh-regression.mjs';
 
 const url = run => 'https://github.com/' + repository + '/actions/runs/' + run.id + '/attempts/' + run.run_attempt;
@@ -333,8 +333,12 @@ export async function checkTag(input, api = actionsClient()) {
 }
 
 async function refreshPlan({ candidate, scan }) {
-  const fresh = await resolveComponents(scan);
-  const index = await retry(() => npmJson(encodeURIComponent(host)));
+  // A component tag can move during root index backoff. Retry both reads together.
+  const { fresh, index } = await retry(async () => {
+    const fresh = await componentPlan(scan, name => npmJson(encodeURIComponent(name)));
+    const index = await npmJson(encodeURIComponent(host));
+    return { fresh, index };
+  });
   const latest = planHosts(index, candidate, scan.catalog);
   // The final root read must still describe the ranges we just resolved.
   const checked = new Map([...fresh.hosts, ...fresh.legacy].map(h => [h.version, h]));

@@ -1041,10 +1041,9 @@ function componentFixture() {
   return { loader, cordis, registry, index, read, scan: planHosts(registry, candidate) };
 }
 
-async function uploadFixture(t) {
+async function uploadFixture(t, fixture = componentFixture()) {
   const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
   const { finalCheck } = await import('../scripts/dsh-release.mjs');
-  const fixture = componentFixture();
   const input = { ...current(), scan: await componentPlan(fixture.scan, fixture.read), source: '10/1' };
   const original = process.env, request = globalThis.fetch;
   t.after(() => { process.env = original; globalThis.fetch = request; });
@@ -1124,6 +1123,27 @@ for (const [part, stable, patch] of [['loader', '1.3.0', '1.3.1'], ['cordis', '4
     assert.equal(await decide(before, report(promoted)), 'retest');
     assert.equal(await decide(before, report(before)), 'reuse');
   });
+
+  for (const [from, to, failures] of [[stable, patch, 1], [patch, stable, 2]]) {
+    test('upload refreshes ' + part + ' after root retries: ' + from + ' to ' + to, async t => {
+      const fixture = componentFixture();
+      let latest = from, roots = 0;
+      const versions = [...Object.keys(fixture.read(fixture[part]).versions), patch];
+      const read = n => n === fixture[part] ? fixture.index(n, versions, latest) : fixture.read(n);
+      const { run } = await uploadFixture(t, { ...fixture, read });
+      globalThis.fetch = async url => {
+        const n = decodeURIComponent(url.split('/').at(-1));
+        if (n === name && ++roots <= failures) {
+          // Only the default component tag moves, on the last failed root read.
+          if (roots === failures) latest = to;
+          return new Response('', { status: 503 });
+        }
+        return Response.json(read(n));
+      };
+      await assert.rejects(run(), /DSH plan changed/);
+      assert.equal(roots, failures + 1);
+    });
+  }
 
   test('upload rejects a missing or changed final dependency range: ' + part, async t => {
     const { read, registry, run, ...fixture } = await uploadFixture(t);
