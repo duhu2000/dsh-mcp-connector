@@ -60,7 +60,7 @@ function hostFacts(snapshot) {
         groups.some(g => !['base', 'json', 'web', 'workspace', 'admission'].includes(g))) {
       throw new Error('Invalid regression finding');
     }
-    facts.push(label + ' ' + version(target.version) + ' · DSH ' + version(host) + ' · ' + os + ' · ' + groups.join(', '));
+    facts.push(label + ' ' + version(target.version) + ' · DSH ' + version(host) + ' · ' + os + ' · ' + [...groups].sort().join(', '));
   }
   return facts.concat(connectorNextFacts(snapshot.connectorNext));
 }
@@ -108,7 +108,8 @@ export async function findHistory({ github, repo, repositoryId, now = Date.now()
       const { data: run } = await actions.getWorkflowRun({ ...repo, run_id: a.workflow_run.id });
       if (run.id === a.workflow_run.id && run.workflow_id === workflow.id && run.head_branch === 'main' &&
           ['schedule', 'workflow_run', 'push', 'workflow_dispatch'].includes(run.event)) {
-        candidates.push({ id: a.id, runId: run.id, createdAt: Date.parse(a.created_at) });
+        candidates.push({ id: a.id, runId: run.id, createdAt: Date.parse(a.created_at),
+          ...(run.run_attempt && { attempt: String(run.run_attempt) }) });
         if (candidates.length === 3) break;
       }
     }
@@ -187,6 +188,8 @@ function restoreHistory({ core, history, directory, downloads, now }) {
         state.regression.recheck = true;
         core.warning('Regression checkpoint source mismatch. Rechecking all hosts.');
       }
+      if (candidate.attempt && state.regression?.run?.id === String(runId) &&
+          candidate.attempt !== state.regression.run.attempt) state.regression.attemptGap = true;
       readable.push({ state, index, createdAt, label });
       core.info('Checkpoint ' + label + ' host=' + state.host.at + ' market=' + state.market.at);
     } catch {
@@ -289,7 +292,7 @@ export function regressionEntry(plan, state, previous, now = Date.now()) {
   }
   hostFacts(snapshot);
   // An old success can describe current coverage but cannot prove recovery
-  // from a refusal announced after the last durable checkpoint.
+  // from an incident announced after the last durable checkpoint.
   const checked = {};
   const coverage = {};
   for (const [key, { pass, fault, notice, source }] of Object.entries(state.slots ?? {})) {
@@ -482,17 +485,17 @@ export function recordMonitor({ env, directory, now = Date.now(), plan, regressi
 // subscribers see the transition without a duplicate issue.
 // Old bot findings can veto recovery after checkpoint loss. Never copy
 // arbitrary Issue text into a new notification or treat it as a pass.
+const finding = /^(?:- )?(main|latest|next) (\S+) · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)$/gm;
 function missingCoverage(host, entry, body, notices) {
   if (host) {
-    const pattern = /^(?:- )?(main|latest|next) (\S+) · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)/gm;
     const faults = [...entry.snapshot?.faults ?? [], ...entry.pending?.faults ?? []];
-    for (const [, label, target, version, os, groups] of body.matchAll(pattern)) {
+    for (const [, label, target, version, os, groups] of body.matchAll(finding)) {
       const key = [label, version, os].join('/');
       const checked = entry.coverage?.[key];
       for (const group of groups.split(', ')) {
         const verified = entry.checked?.[key];
-        if (group === 'admission' ? checked?.includes('base') && verified &&
-          (verified === true || verified === notices.get(key)) : checked?.includes(group)) continue;
+        if (checked?.includes(group === 'admission' ? 'base' : group) &&
+            (verified === true || (verified && verified === notices.get(key)))) continue;
         if (!faults.some(f => f.key === key && f.target.version === target && f.groups.includes(group))) return true;
       }
     }
@@ -541,7 +544,7 @@ function pendingNotices(comments) {
   return comments.slice(boundary + 1).filter(c => c.body?.startsWith('<!-- dsh-monitor-pending -->\n'));
 }
 
-// Only bot-owned outstanding refusals can invalidate old passes. Never pass
+// Bot-owned outstanding failures can invalidate old passes. Never pass
 // Issue text to the matrix or use an Issue as positive evidence.
 export async function pendingAdmissions({ github, repo }) {
   const issues = github.rest.issues;
@@ -551,7 +554,7 @@ export async function pendingAdmissions({ github, repo }) {
   if (!issue) return [];
   const comments = await github.paginate(issues.listComments, { ...repo, issue_number: issue.number, per_page: 100 });
   const pending = pendingNotices(comments.filter(c => c.user?.login === bot));
-  return [...admissionNotices(issue, pending)];
+  return [...faultNotices(issue, pending)];
 }
 
 function earlyNotice(body) {
@@ -559,14 +562,14 @@ function earlyNotice(body) {
   return lines.length > 0 && lines.every(line => line.endsWith(' · admission'));
 }
 
-// Match a pass to the exact refusal it followed, even if the other platform
-// is still pending. A later incident cannot borrow that pass.
-function admissionNotices(issue, pending) {
+// Match a pass to the outstanding failure it followed, including runtime
+// failures whose checkpoint upload never completed.
+function faultNotices(issue, pending) {
   const notices = new Map();
   for (const { body, id } of [issue, ...pending]) {
     if (!body) continue;
     const run = body.match(/\/actions\/runs\/(\d+)/)?.[1];
-    for (const [line, label, version, os] of body.matchAll(/^- (main|latest|next) \S+ · DSH ([\w.+-]+) · ((?:windows|ubuntu)-latest) · admission$/gm)) {
+    for (const [line, label, , version, os] of body.matchAll(finding)) {
       const key = [label, version, os].join('/');
       if (!notices.has(key) || earlyNotice(body)) {
         notices.set(key, createHash('sha256').update([id, run, line].join('/')).digest('hex'));
@@ -583,6 +586,7 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
   const title = host ? 'DSH 宿主版本或监测状态需要复核' : 'DSH 市场默认搜索或监测状态需要复核';
   const issues = github.rest.issues;
   const lines = alertLines(kind, entry, since, now);
+  if (host) lines.sort();
   const list = await github.paginate(issues.listForRepo, {
     ...repo, creator: bot, state: 'all', per_page: 100,
   });
@@ -599,14 +603,17 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
     ? (await github.paginate(issues.listComments, { ...issue, per_page: 100 })).filter(c => c.user?.login === bot) : [];
   const pending = pendingNotices(comments);
   const outstanding = [existing?.body, ...pending.map(c => c.body)].join('\n');
-  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, outstanding, host && admissionNotices(existing ?? {}, pending)) ||
+  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, outstanding, host && faultNotices(existing ?? {}, pending)) ||
     entry.failed && (!entry.at || entry.historyGap) ||
     host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(outstanding);
   if (existing?.state === 'open' && lacksEvidence) {
     const message = '<!-- dsh-monitor-pending -->\n暂未完成复核，保留原有故障。\n' +
       lines.map(line => '- ' + line).join('\n') + '\n\n';
     // Early admission and final collection notices may alternate indefinitely.
-    const last = pending.findLast(c => earlyNotice(c.body) === Boolean(entry.admissionOnly));
+    // The final observation can contain exactly the same refusals as the
+    // early alert. Classify both sides by their facts, regardless of phase.
+    const refusals = earlyNotice(message);
+    const last = pending.findLast(c => earlyNotice(c.body) === refusals);
     if (last?.body?.startsWith(message)) return 'quiet';
     await issues.createComment({ ...issue, body: message + link });
     return 'pending';

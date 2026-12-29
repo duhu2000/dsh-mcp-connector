@@ -139,7 +139,7 @@ async function earlyFailure(run, api, cache) {
   if (unreadable) throw new Error('Incomplete host receipts');
 }
 
-export async function findCandidate(input, api) {
+export async function findCandidate(input, api, beforeConfirm) {
   validPlan(input);
   const cache = new Map();
   const unavailable = new Set();
@@ -147,16 +147,42 @@ export async function findCandidate(input, api) {
   // download. Recheck before reuse or dispatching a replacement run.
   for (let pass = 0; pass < 3; pass++) {
     const before = cache.size;
-    const scan = { retried: false, unavailable };
+    const scan = { retried: false, unavailable, active: [] };
     const result = await scanCandidate(input, api, cache, scan, pass === 2);
+    if (result.action === 'stop') return result;
     if (result.action === 'reuse' && !input.source) input = { ...input, source: result.source };
-    if (result.action === 'stop' || (pass > 0 && !scan.retried && before === cache.size)) return result;
+    if (!pass || scan.retried || before !== cache.size) continue;
+    // Finish slow registry reads before the last, non-retrying confirmation.
+    // Pin the whole report and keep the digest-verified ZIP cache.
+    if (beforeConfirm && result.action === 'reuse') {
+      await beforeConfirm();
+      scan.active = [];
+      const final = await scanCandidate(input, api, cache, scan, true);
+      if (final.action !== 'reuse') return final;
+    }
+    // An in-flight run can publish rows without changing its run status
+    // while older evidence is being checked. Read these last.
+    for (const check of scan.active) {
+      const veto = await check();
+      if (veto) return veto;
+    }
+    // A new ZIP or a fresh download failure can make the preceding
+    // registry check stale too. Re-enter the same bounded loop.
+    if (!scan.retried && before === cache.size &&
+        same(scan.runs, runSnapshot(input, await api.runs(input.sha)))) return result;
   }
   throw new Error('Candidate evidence changed during verification');
 }
 
+function runSnapshot(input, runs) {
+  return runs.filter(run => trustedSource(input, run))
+    .map(({ id, run_attempt, status, conclusion, updated_at }) => [id, run_attempt, status, conclusion, updated_at])
+    .sort((a, b) => a[0] - b[0]);
+}
+
 async function scanCandidate(input, api, cache, scan, confirming) {
   const sources = (await api.runs(input.sha)).filter(run => trustedSource(input, run));
+  scan.runs = runSnapshot(input, sources);
   const recent = (a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) ||
     b.id - a.id || b.run_attempt - a.run_attempt;
   let selected;
@@ -177,8 +203,8 @@ async function scanCandidate(input, api, cache, scan, confirming) {
     // attempt indefinitely. Never suppress an unresolved or changed run.
     const key = JSON.stringify([run.id, run.run_attempt, run.updated_at, run.conclusion]);
     let requested = false;
-    const read = async () => {
-      if (requested) scan.retried = true;
+    const read = async (recheck = false) => {
+      if (requested && !recheck) scan.retried = true;
       requested = true;
       let report, error;
       try { report = await api.report(run, cache); } catch (e) { error = e; }
@@ -215,6 +241,17 @@ async function scanCandidate(input, api, cache, scan, confirming) {
     // A newer pass resolves older failures, never a missing required version.
     // At upload, keep the original whole report even if another CI also passed.
     if (result.action === 'stop' && (!superseded || withdrawn(input, data).length)) return result;
+    if (!superseded && run.status !== 'completed' && run.path === '.github/workflows/ci.yml') {
+      scan.active.push(async () => {
+        try {
+          const latest = decision(input, run, await read(true));
+          if (failure) return { ...latest, action: 'stop', reason: 'Confirmed host failure ' + failure + ' ' + latest.url };
+          if (latest.action === 'stop') return latest;
+        } catch {
+          if (pinned) return { ...result, action: 'stop', reason: 'Cannot verify newer CI evidence ' + result.url };
+        }
+      });
+    }
     if (!input.source || result.source === input.source) {
       const unrelated = run.conclusion === 'failure' && hostEvidence(input, run, data) === 'passed';
       if (!unrelated) selected ??= result;
@@ -257,8 +294,8 @@ export async function dispatchCandidate(input, api, deadline, { refresh, now = D
   throw new Error('Candidate CI timed out');
 }
 
-export async function requireCandidate(input, api) {
-  const result = await findCandidate(input, api);
+export async function requireCandidate(input, api, beforeConfirm) {
+  const result = await findCandidate(input, api, beforeConfirm);
   if (result.action !== 'reuse' || (input.source && input.source !== result.source)) {
     throw new Error(result.reason || 'Final host verification failed: plan or report mismatch');
   }
@@ -299,8 +336,18 @@ async function refreshPlan({ candidate, scan }) {
   const fresh = await resolveComponents(scan);
   const index = await retry(() => npmJson(encodeURIComponent(host)));
   const latest = planHosts(index, candidate, scan.catalog);
-  const checked = new Map([...fresh.hosts, ...fresh.legacy].map(h => [h.version, h.componentDigests]));
-  for (const h of [...latest.hosts, ...latest.legacy]) h.componentDigests = checked.get(h.version);
+  // The final root read must still describe the ranges we just resolved.
+  const checked = new Map([...fresh.hosts, ...fresh.legacy].map(h => [h.version, h]));
+  for (const h of [...latest.hosts, ...latest.legacy]) {
+    const prior = checked.get(h.version);
+    for (const key of ['cordis', 'loader']) {
+      const ranges = key + 'Ranges';
+      if (prior?.[key] && latest[ranges][h.version] !== scan[ranges][h.version]) {
+        throw new Error('Changed ' + key + ' requirements for DSH ' + h.version);
+      }
+    }
+    h.componentDigests = prior?.componentDigests;
+  }
   return latest;
 }
 
@@ -308,14 +355,15 @@ export async function finalCheck(api = actionsClient(), inspectCandidate = inspe
   const release = process.env.GITHUB_ACTIONS === 'true';
   if (release && (!process.env.DSH_SOURCE || !process.env.REVIEWED_TGZ)) throw new Error('Missing release evidence');
   const input = await inspectCandidate(api, release);
-  const result = await requireCandidate(input, api);
+  const result = await requireCandidate(input, api, async () => {
+    const latest = { ...input, scan: await refresh(input) };
+    validPlan(latest);
+    if (!samePlan(input, latest)) {
+      const added = latest.scan.hosts.filter(h => !input.scan.catalog[h.version]).map(h => h.version);
+      throw new Error('DSH plan changed after report verification: ' + (added.join(', ') || 'check host requirements'));
+    }
+  });
   if (release) await verifyTag(api, input.sha, input.candidate);
-  const latest = { ...input, scan: await refresh(input) };
-  validPlan(latest);
-  if (!samePlan(input, latest)) {
-    const added = latest.scan.hosts.filter(h => !input.scan.catalog[h.version]).map(h => h.version);
-    throw new Error('DSH plan changed after report verification: ' + (added.join(', ') || 'check host requirements'));
-  }
   console.log('Verified candidate ' + input.sha + ' ' + result.url);
   return 0;
 }

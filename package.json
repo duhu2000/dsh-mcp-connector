@@ -204,6 +204,7 @@
     "github-slugger": "2.0.0",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-to-string": "4.0.0",
+    "npm-pick-manifest": "11.0.3",
     "semver": "7.8.6"
   },
   "engines": {

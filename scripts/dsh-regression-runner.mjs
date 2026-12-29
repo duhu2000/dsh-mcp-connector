@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { connector, host, requirements } from './check-dsh-hosts.mjs';
 import { readTap } from './dsh-tap.mjs';
 import { groupsFor, integrityOf } from './dsh-host-plan.mjs';
+import pickManifest from 'npm-pick-manifest';
 import semver from 'semver';
 import { legacyParts, smartParts, workspaceParts } from './dsh-legacy-result.mjs';
 
@@ -115,33 +116,37 @@ export function bindComponents(scan, lookup, monitor = false) {
 export async function componentPlan(scan, read, monitor = false) {
   const items = monitor ? scan.hosts : [...scan.hosts, ...scan.legacy];
   const parts = new Set(items.flatMap(item => Object.keys(requiredParts(item))));
-  for (const part of ['cordis', 'dsh-tool-executor-native']) parts.add(part);
+  parts.add('cordis');
   if (items.some(item => item.groups.includes('json'))) parts.add('cordis-plugin-loader');
   for (const item of items) if (item.groups[0] === 'smart') {
     for (const part of Object.keys(smartParts(item.version))) parts.add(part);
   }
   const indexes = new Map();
-  await Promise.all([...parts].map(async part => {
+  const load = async part => {
     const name = '@deepseek-ai/' + part;
-    indexes.set(name, (await read(name)).versions);
-  }));
-  const lookup = (name, version) => indexes.get(name)?.[version];
-  const versions = Object.keys(indexes.get('@deepseek-ai/cordis'));
+    indexes.set(name, await read(name));
+  };
+  await Promise.all([...parts].map(load));
+  const lookup = (name, version) => indexes.get(name)?.versions[version];
+  if (!parts.has('dsh-tool-executor-native') &&
+      scan.hosts.some(h => !lookup(host + '-tool-registry-native', h.version))) {
+    await load('dsh-tool-executor-native');
+  }
+  // npm may prefer an in-range default tag over a newer non-default patch.
+  const select = (part, range, version) => {
+    const name = '@deepseek-ai/' + part;
+    if (!range || !semver.validRange(range)) throw new Error('Missing ' + name + ' range for DSH ' + version);
+    return pickManifest({ name, ...indexes.get(name) }, range).version;
+  };
   const resolve = item => {
     if (['visibility', 'injection'].includes(item.groups[0])) return item;
-    const range = scan.cordisRanges?.[item.version];
-    const cordis = range && semver.maxSatisfying(versions, range);
-    if (!cordis) throw new Error('Cannot resolve isolated Cordis for DSH ' + item.version);
+    const cordis = select('cordis', scan.cordisRanges?.[item.version], item.version);
     if (item.groups[0] === 'smart') return { ...item, cordis };
     const native = lookup(host + '-tool-registry-native', item.version) ? 'tool-registry-native' : 'tool-executor-native';
     const separateAuth = item.groups.includes('web') && !!lookup(host + '-host-authentication-token', item.version);
     const resolved = { ...item, cordis, native, separateAuth };
     if (item.groups.includes('json')) {
-      const range = scan.loaderRanges?.[item.version];
-      const versions = Object.keys(indexes.get('@deepseek-ai/cordis-plugin-loader'));
-      const loader = range && semver.maxSatisfying(versions, range);
-      if (!loader) throw new Error('Cannot resolve isolated Cordis plugin loader for DSH ' + item.version);
-      resolved.loader = loader;
+      resolved.loader = select('cordis-plugin-loader', scan.loaderRanges?.[item.version], item.version);
     }
     return resolved;
   };

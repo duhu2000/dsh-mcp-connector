@@ -494,3 +494,86 @@ test('pending final notices containing a refusal do not repeat the early alert',
   }
   assert.equal(h.comments.length, 2);
 });
+
+function round(number, previous, packages = both, attempt = 1) {
+  return planRun({ run: { ...run, id: String(number), number, attempt: String(attempt) },
+    candidate: pkg, scan, previous, packages, suite: 'a' });
+}
+
+async function restore(h, previous) {
+  const notices = await monitor.pendingAdmissions({ github: h.github, repo: {} });
+  return { ...previous, retry: Object.fromEntries(notices) };
+}
+
+for (const group of ['base', 'workspace', 'json', 'web']) {
+  test('a bot-reported ' + group + ' failure survives a completely missing checkpoint', async () => {
+    const h = alertHarness('host');
+    const packages = { latest: published, next: { ...published, version: '0.2.135' } };
+    const label = group === 'base' ? 'latest' : 'main';
+    const initial = round(100, null, packages);
+    const prior = summarize(initial, receipts(initial), packages);
+    const second = round(101, { ...prior, recheck: true }, packages);
+    const match = r => r.version === added && r.os === 'windows-latest' && r.labels.includes(label);
+    const fail = p => {
+      const rows = receipts(p);
+      rows.find(r => match(r.row)).results.find(g => g.group === group).ok = false;
+      return summarize(p, rows, packages, 'failure');
+    };
+    const incident = monitor.regressionEntry(second, fail(second), null, 20);
+    assert.equal(await h.check(incident), 'updated');
+    // Upload of 101 failed. A quiet pass from 100 must not close this incident.
+    const stale = round(102, prior, packages);
+    assert.equal(stale.rows.length, 0);
+    const entry = monitor.regressionEntry(stale, summarize(stale, [], packages, 'skipped'), null, 30);
+    assert.equal(await h.check(entry), 'pending');
+    const retry = round(102, await restore(h, prior), packages);
+    assert.equal(retry.rows.length, 1);
+    assert.ok(match(retry.rows[0]));
+    const continued = fail(retry);
+    await h.check(monitor.regressionEntry(retry, continued, null, 40));
+    assert.equal(h.issue.state, 'open');
+    const fixed = round(103, await restore(h, continued), packages);
+    assert.equal(fixed.rows.length, 1);
+    assert.equal(await h.check(monitor.regressionEntry(fixed, summarize(fixed, receipts(fixed), packages), null, 45)), 'closed');
+  });
+}
+
+test('a repeated refusal without a checkpoint cannot borrow a previous partial recovery', async () => {
+  const h = alertHarness('host');
+  const prior = summarize(plan, receipts(plan), both);
+  await h.refuse();
+  const first = round(102, await restore(h, prior));
+  const partial = summarize(first, receipts(first).slice(0, 1), both, 'failure');
+  assert.equal(await h.check(monitor.regressionEntry(first, partial, null, 30)), 'pending');
+  const previous = await restore(h, partial);
+  assert.deepEqual(round(103, previous).rows.map(r => r.os), ['windows-latest']);
+  // 103 observes the same refusal, sends no duplicate, and loses its checkpoint.
+  assert.equal(await h.refuse(), 'quiet');
+  for (const retry of [round(104, await restore(h, partial)), round(103, previous, both, 2)]) {
+    assert.deepEqual(retry.rows.map(r => r.os), ['ubuntu-latest', 'windows-latest']);
+  }
+});
+
+test('a final refusal with an older unresolved runtime failure stays quiet across polls', async () => {
+  const h = alertHarness('host');
+  const changed = { latest: { ...published, version: '0.2.997' }, next: published };
+  const rejected = { latest: { ...published, version: '0.2.998', engines: { dsh: '<' + added } }, next: published };
+  const first = round(101, summarize(plan, receipts(plan), both), changed);
+  const rows = receipts(first);
+  rows.find(r => r.row.version === added && r.row.os === 'windows-latest').results[0].ok = false;
+  let state = summarize(first, rows, changed, 'failure');
+  let entry = monitor.regressionEntry(first, state, null, 20);
+  await h.check(entry);
+  assert.match(h.issue.body, /0\.2\.997 .*base/);
+  const count = h.comments.length;
+  for (let n = 102; n <= 105; n++) {
+    const p = round(n, await restore(h, state), rejected);
+    assert.equal(await h.refuse(), n === 102 ? 'pending' : 'quiet');
+    state = summarize(p, receipts(p), rejected, p.rows.length ? 'success' : 'skipped');
+    entry = monitor.regressionEntry(p, state, entry, n);
+    if (n % 2) entry.snapshot.faults.reverse();
+    assert.equal(await h.check(entry, n), 'quiet');
+    assert.equal(h.comments.length, count + 1);
+    assert.equal(h.issue.state, 'open');
+  }
+});

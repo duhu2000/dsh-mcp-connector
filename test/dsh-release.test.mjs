@@ -1026,3 +1026,154 @@ test('an unavailable unpinned summary still allows a full retest after checking 
   api.receipts = async () => ({ reports: failed.reports, legacy: [] });
   assert.equal((await findCandidate(current(), api)).action, 'stop');
 });
+
+function componentFixture() {
+  const versions = Object.keys(current().scan.catalog);
+  const loader = '@deepseek-ai/cordis-plugin-loader';
+  const cordis = '@deepseek-ai/cordis';
+  const registry = { name, 'dist-tags': { latest: versions[0] },
+    versions: Object.fromEntries(versions.map(v => [v, { ...fixtureComponent(name, v),
+      dependencies: { [cordis]: '~4.1.0', [loader]: '~1.3.0' } }])) };
+  const index = (n, available, latest = available[0]) => ({ name: n, 'dist-tags': { latest },
+    versions: Object.fromEntries(available.map(v => [v, fixtureComponent(n, v)])) });
+  const read = n => n === name ? registry : n === loader ? index(n, ['1.3.0']) :
+    index(n, [...versions, '0.1.5-rc.3', '4.0.2', '4.0.5', '4.1.0', '4.2.0-alpha.2']);
+  return { loader, cordis, registry, index, read, scan: planHosts(registry, candidate) };
+}
+
+async function uploadFixture(t) {
+  const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
+  const { finalCheck } = await import('../scripts/dsh-release.mjs');
+  const fixture = componentFixture();
+  const input = { ...current(), scan: await componentPlan(fixture.scan, fixture.read), source: '10/1' };
+  const original = process.env, request = globalThis.fetch;
+  t.after(() => { process.env = original; globalThis.fetch = request; });
+  process.env = { ...original, GITHUB_ACTIONS: 'true', GITHUB_RUN_ATTEMPT: '1', DSH_SOURCE: input.source,
+    GITHUB_REPOSITORY: repo.full_name, GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v' + candidate.version,
+    REVIEWED_TGZ: 'mock' };
+  const active = { ...newer, status: 'in_progress', conclusion: null };
+  const bad = report(input, active).reports[1];
+  bad.results[0].ok = false;
+  const api = { runs: async () => [active, source], tag: async () => sha,
+    report: async r => r === source ? report(input) : null,
+    receipts: async () => ({ reports: [], legacy: [] }) };
+  return { ...fixture, api, bad, run: () => finalCheck(api, async () => input) };
+}
+
+for (const change of ['host', 'loader', 'tag', 'unchanged']) {
+  test('upload checks evidence after registry retries: ' + change, async t => {
+    const { api, bad, read, loader, run } = await uploadFixture(t);
+    let retry = false;
+    globalThis.fetch = async url => {
+      const n = decodeURIComponent(url.split('/').at(-1));
+      if (!retry && n === (change === 'loader' ? loader : name)) {
+        retry = true;
+        if (change === 'tag') api.tag = async () => 'moved';
+        else if (change !== 'unchanged') api.receipts = async () => ({ reports: [bad], legacy: [] });
+        return new Response('', { status: 503 });
+      }
+      return Response.json(read(n));
+    };
+    if (change === 'unchanged') assert.equal(await run(), 0);
+    else await assert.rejects(run(), change === 'tag' ? /tag moved/ : /Confirmed host failure/);
+    assert.ok(retry);
+  });
+}
+
+for (const pinned of [true, false]) {
+  test('a late receipt while checking older evidence vetoes ' + (pinned ? 'reuse' : 'dispatch'), async () => {
+    const { preflight, requireCandidate } = await import('../scripts/dsh-release.mjs');
+    const active = { ...newer, status: 'in_progress', conclusion: null };
+    const obsolete = { ...source, id: 7, run_number: 3, updated_at: '2025-12-28T00:00:00Z',
+      run_started_at: '2025-12-27T00:00:00Z' };
+    const bad = report(current(), active).reports[1];
+    bad.results[0].ok = false;
+    let rounds = 0, visible = false, dispatched = false;
+    const api = {
+      runs: async () => { rounds++; return pinned ? [active, source, obsolete] : [active, source]; },
+      report: async run => {
+        if (run === obsolete) throw Error('obsolete ZIP');
+        if (run === source && rounds >= (pinned ? 3 : 2)) visible = true;
+        return run === source && pinned ? report() : null;
+      },
+      receipts: async run => ({ reports: visible && run === active ? [bad] : [], legacy: [] }),
+      dispatch: async () => { dispatched = true; throw Error('unexpected dispatch'); },
+    };
+    await assert.rejects(pinned ? requireCandidate({ ...current(), source: '10/1' }, api) :
+      preflight(api, async () => current()), /Confirmed host failure/);
+    assert.equal(dispatched, false);
+  });
+}
+
+for (const [part, stable, patch] of [['loader', '1.3.0', '1.3.1'], ['cordis', '4.1.0', '4.1.1']]) {
+  test('floating component follows npm promotion and rollback: ' + part, async () => {
+    const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
+    const fixture = componentFixture();
+    const name = fixture[part];
+    const resolve = async latest => ({ ...current(), scan: await componentPlan(fixture.scan, n => n === name
+      ? fixture.index(n, [...Object.keys(fixture.read(n).versions), patch, '8.0.0', patch + '-rc.1'], latest)
+      : fixture.read(n)) });
+    const before = await resolve(stable);
+    const promoted = await resolve(patch);
+    const outside = await resolve('8.0.0');
+    const row = input => input.scan.hosts.find(h => h.groups.includes('json'));
+    assert.equal(row(before)[part], stable);
+    assert.equal(row(promoted)[part], patch);
+    assert.equal(row(outside)[part], patch);
+    assert.equal(await decide(promoted, report(before)), 'retest');
+    assert.equal(await decide(before, report(promoted)), 'retest');
+    assert.equal(await decide(before, report(before)), 'reuse');
+  });
+
+  test('upload rejects a missing or changed final dependency range: ' + part, async t => {
+    const { read, registry, run, ...fixture } = await uploadFixture(t);
+    globalThis.fetch = async url => Response.json(read(decodeURIComponent(url.split('/').at(-1))));
+    const deps = registry.versions[testedHosts.at(-1)].dependencies;
+    delete deps[fixture[part]];
+    await assert.rejects(run(), /component|cordis|loader|requirements/i);
+    deps[fixture[part]] = '~8.0.0';
+    await assert.rejects(run(), /component|cordis|loader|requirements/i);
+  });
+}
+
+test('monitor requests the executor index only for an actual user', async () => {
+  const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
+  const { scan, read } = componentFixture();
+  const executor = name + '-tool-executor-native';
+  const registry = name + '-tool-registry-native';
+  let calls = 0, fallback = false;
+  const lookup = n => {
+    if (n === executor) { calls++; throw Error('executor unavailable'); }
+    const data = read(n);
+    if (n === registry && fallback) delete data.versions[testedHosts[0]];
+    return data;
+  };
+  const modern = await componentPlan(scan, lookup, true);
+  assert.equal(calls, 0);
+  assert.equal(modern.matrix.length, 20);
+  await assert.rejects(componentPlan(scan, lookup), /executor unavailable/);
+  fallback = true;
+  await assert.rejects(componentPlan(scan, lookup, true), /executor unavailable/);
+  assert.equal(calls, 2);
+  await assert.rejects(componentPlan(scan, n => {
+    if (n === registry) throw Error('registry unavailable');
+    return read(n);
+  }, true), /registry unavailable/);
+});
+
+test('late downloads invalidate the upload plan until all evidence is stable', async t => {
+  const { api, read, registry, run } = await uploadFixture(t);
+  let rootReads = 0;
+  globalThis.fetch = async url => {
+    const n = decodeURIComponent(url.split('/').at(-1));
+    if (n === name && ++rootReads > 1) registry.versions[rc] = fixtureComponent(name, rc);
+    return Response.json(read(n));
+  };
+  api.receipts = async (active, cache) => {
+    // An in-flight run added a row after the npm check. Its first download
+    // spanned a new host release, even though the run is still in progress.
+    if (rootReads) cache.set('new-row', true);
+    return { reports: [], legacy: [] };
+  };
+  await assert.rejects(run(), /plan changed|evidence changed/);
+});

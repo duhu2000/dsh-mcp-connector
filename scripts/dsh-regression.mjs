@@ -41,7 +41,11 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
   // A partial or recovered checkpoint may retain faults but cannot grant passes.
   const retry = prior?.retry ?? {};
   for (const [key, notice] of Object.entries(retry)) {
-    if (slots[key]?.pass && slots[key].notice !== notice) delete slots[key];
+    // An intervening run or attempt may have seen the same incident again
+    // without leaving a checkpoint or a duplicate comment. Only invalidate
+    // positions still reported by the bot, not the rest of the matrix.
+    const gap = prior.run.number + 1 !== run.number || run.attempt !== '1' || prior.attemptGap;
+    if (slots[key]?.pass && (slots[key].notice !== notice || gap)) delete slots[key];
   }
   if (prior?.recheck) for (const [key, slot] of Object.entries(slots)) slots[key] = { fault: slot.fault };
   const errors = [...scan.errors];
