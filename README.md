@@ -154,7 +154,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 - 配置备份：一键复制/下载可再次导入的脱敏 JSON；连接变更前自动保存最多 20 个本机快照，支持预览与原子恢复。凭据、本地路径和 OAuth Grant 不进入导出结果。
 - 连接作用域：新连接可选当前 Workspace 项目或 profile 全局；支持先预览 Server/工具影响，再复制、移动或按 revision 回滚。凭据只存一份，project-only 工具由 DSH Host 强制隔离。
 - 三层治理：Connection、Server、Tool 规则按 Tool > Server > Connection > 默认允许解析；变更先预览、按 revision 提交并可回滚，由 DSH Host 的 schema/lookup/dispatch restriction 与最终执行 Guard 真实生效。
-- 在“已安装”选择“始终注入”、“按会话启用（实验）”或“指定会话可用”。临时激活最长 30 分钟。指定会话按精确 ID 长期生效，空名单拒绝所有会话，分叉和子代理不继承。[选择和撤销会话](docs/SESSION-TOOL-INJECTION.md#指定会话可用)
+- 在“已安装”选择“始终注入”、“按会话启用（实验）”或“指定会话可用”。临时激活默认从激活时起计时，最长 30 分钟。若配置 `sessionIdleMinutes`，则从轮次结束后开始计算空闲时间；到期前开始新轮次会取消倒计时，在该轮结束后重新计时。指定会话按精确 ID 长期生效，空名单拒绝所有会话，分叉和子代理不继承。[选择和撤销会话](docs/SESSION-TOOL-INJECTION.md#指定会话可用)
 - 可解释诊断：只报告实际观察结果；未检查或 Host 状态不可见时显示“状态未知”，并提供失败阶段、稳定错误码、建议动作、检查时间和进程内最近成功时间。
 - 目录运营：内置目录、远程 registry、本地覆盖，支持 `published` 上下架与 `featured` 精选。
 - 独立远程 Registry：新市场卡片合并后客户端刷新即可见，无需重新发布 npm；远程不可用时自动回退内置目录。
@@ -310,7 +310,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
 | 治理与执行 | Connection / Server / Tool allow/deny，预览、revision 提交与回滚；暂无工具试运行 |
-| 会话注入 | 默认“始终注入”。“按会话启用”临时激活最长 30 分钟。“指定会话可用”仅限名单内的会话，分叉和子代理需单独授权。 |
+| 会话注入 | 默认“始终注入”。“按会话启用”默认采用固定有效期，最长 30 分钟。配置 `sessionIdleMinutes` 后，轮次结束才开始空闲计时，到期前开始新轮次则在该轮结束后重新计时。“指定会话可用”仅限名单内的会话，分叉和子代理需单独授权。 |
 
 插件负责目录、授权、连接记录、官方客户端条目、治理规则、只读健康检查、工具发现和诊断；DSH Host 与官方 MCP 客户端负责 transport、stdio 子进程、工具注册、正式工具执行及权限/审批链。治理通过 Host 官方 restriction/guard 生效，插件不会从浏览器旁路调用 MCP 工具。详细状态语义、限制与排障见[用户手册第 7–10 节](docs/USER-GUIDE.md#75-如何理解连接诊断)。
 

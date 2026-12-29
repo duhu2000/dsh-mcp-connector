@@ -69,7 +69,7 @@ When connections share an OAuth grant, the connector defers the decision to revo
 
 1. `status`：查看当前会话的 revision、激活工具和到期时间，以及当前工作区可见的会话连接目录（`connectionKey`、显示名、描述、工具计数）。
 2. `search`：从最后成功工具缓存中搜索可激活的精确 `publicName`；只给 `connectionKey` 即可分页浏览该连接的缓存工具，不必依赖可能重复或已改名的显示名；不会执行业务工具。
-3. `preview-activate`：预览精确工具集、TTL 和 `baseRevision`，不改变状态。
+3. `preview-activate`：预览精确工具集、到期策略和 `baseRevision`，不改变状态。
 4. `activate`：在用户已明确确认后，携带预览返回的 `expectedRevision`、精确 `publicNames` 和 `confirmed=true` 提交。
 5. 用 `deactivate` 停用指定工具或某条连接的工具。省略目标时，清空当前会话在此工作区可见的临时激活项。
 
@@ -79,7 +79,16 @@ When connections share an OAuth grant, the connector defers the decision to revo
 
 只提供 `connectionKey` 浏览时，使用 `limit` 控制每页数量，`offset` 为从 0 开始的非负安全整数。结果的 `total` 是当前可见缓存中的总数，`offset` 是本页起点；`nextOffset` 非空时可在相同筛选条件下用于下一页，为 `null` 表示没有下一页。缓存可能在翻页期间变化，因此分页不是快照。关键词搜索不使用此分页方式；工具名应以实际返回的精确 `publicName` 为准。
 
-激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。TTL 为 1–30 分钟，默认 30 分钟。
+激活只保证从**下一次模型推理边界**生效，不会改写已经组装的当前 Prompt。
+
+### 按对话轮次计时
+
+支持宿主已提交轮次事件和同步轮次状态时，可在连接器插件配置中设置 `sessionIdleMinutes`，例如 `60`。该值没有固定默认；省略或留空时仍是旧版从激活开始计算的 `ttlMinutes`（1–30 分钟，默认 30）。启用轮末模式后，旧 `ttlMinutes` 参数不可用，不能与空闲周期混用。
+
+- `activate` 和 `/mcp add` 使用相同的到期策略。轮末模式下，激活时不启动计时，当前对话轮次结束后才开始空闲周期。轮次外激活则等待下一轮结束。
+- 周期到期前进入新一轮会取消旧倒计时；该轮结束后重新计时。已经到期的授权不会被新消息恢复。
+- Lead 与子会话分别持有授权。撤销只影响该会话后续工具可见性和调用，不断开共享 MCP，不取消已派发调用。
+- 宿主轮次不可验证时不启用该模式的授权，也不改成固定倒计时。重启清除已有会话授权。
 
 ### `/mcp` 命令
 
