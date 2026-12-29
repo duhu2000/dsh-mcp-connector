@@ -942,7 +942,10 @@ for (const kind of ['modern', 'legacy', 'summary', 'new attempt', 'unchanged']) 
   });
 }
 
-test('a floating loader patch changes JSON evidence without changing the host', async () => {
+test('a floating loader patch changes JSON evidence without changing the host', async t => {
+  const original = process.env;
+  process.env = { ...original, GITHUB_ACTIONS: 'false' };
+  t.after(() => { process.env = original; });
   const { componentPlan } = await import('../scripts/dsh-regression-runner.mjs');
   const { finalCheck } = await import('../scripts/dsh-release.mjs');
   const input = current();
