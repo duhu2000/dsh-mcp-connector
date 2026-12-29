@@ -6578,7 +6578,7 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
-async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, key = 'json-reports' } = {}) {
+async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, sessionIdleMinutes, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
   const { ctx, tools, legacyConnection, webCall, tables } = host;
@@ -6611,7 +6611,7 @@ async function allowlistFixture(t, { shared, storage, connectors = [], persistSe
   };
   const dispose = async () => { for (const d of host.disposers.splice(0).reverse()) await d(); };
   t.after(dispose);
-  await apply(ctx, baseConfig({ connectors, persistSecrets, startupTimeoutMs, __grantJournalDir: null }));
+  await apply(ctx, baseConfig({ connectors, persistSecrets, startupTimeoutMs, sessionIdleMinutes, __grantJournalDir: null }));
   const read = async () => {
     const result = await webCall('sessionAllowlist', { key });
     assert.equal(result.ok, true, result.message);
@@ -7682,6 +7682,42 @@ test('session allowlist isolates bad snapshots and connection rows at installed 
   const saved = JSON.parse(await readFile(file, 'utf8'));
   assert.deepEqual(saved.tables.connections[first.key].sessionAllowlist.sessionIds, [null]);
   assert.ok(saved.tables.snapshots[snapshotId]);
+});
+
+test('turn-idle without turn tracking permits saved allowlist changes but rejects temporary grants', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await allowlistFixture(t);
+  assert.equal((await first.install()).ok, true);
+  assert.equal((await first.set(['private-a'], (await first.read()).revision)).ok, true);
+  await first.dispose();
+
+  const host = await allowlistFixture(t, { shared: first, sessionIdleMinutes: 60 });
+  const { check, read, set, key, name, agents, tools, webCall } = host;
+  assert.deepEqual((await read()).sessionIds, ['private-a']);
+  for (const ids of [['private-b'], []]) {
+    const saved = await set(ids, (await read()).revision);
+    assert.equal(saved.ok, true, saved.message);
+    assert.deepEqual((await host.record()).sessionAllowlist.sessionIds, ids);
+    check(...ids);
+  }
+  const { detail } = await webCall('status', {});
+  assert.equal(detail.sessionInjection.expiryMode, 'turn-idle');
+  assert.equal(detail.sessionInjection.idleMinutes, 60);
+  const row = detail.items.find(item => item.key === key);
+  assert.deepEqual(row.sessionInjectionMissingCapabilities, []);
+  assert.equal(row.sessionInjectionIssue, null);
+  assert.equal((await set([], (await read()).revision, 'always')).ok, true);
+  check('private-a', 'private-b');
+  assert.equal((await set(['private-a'], (await read()).revision)).ok, true);
+  check('private-a');
+  assert.equal((await set([], (await read()).revision, 'session')).ok, true);
+  const session = tools.defs.get('mcp_connector_session_tools');
+  for (const action of ['preview-activate', 'activate']) {
+    const result = await session.execute({ action, connectionKey: key, publicNames: [name], confirmed: true, expectedRevision: 0 }, { agent: agents[0] });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /轮次/);
+  }
+  check();
 });
 
 test('session allowlist survives restart, redacted overwrite revokes access, protected snapshot restores it', async t => {

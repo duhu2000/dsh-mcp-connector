@@ -1196,7 +1196,7 @@
       "从“{before}”切换到“{after}”": "Switch from “{before}” to “{after}”",
       "保存后，所有未选中的会话均不可用。": "After saving, all unselected sessions lose access.",
       "将清除允许列表。范围内的所有会话都将默认获得这些工具。": "This clears the allowlist. All in-scope sessions will receive these tools by default.",
-      "将清除允许列表。范围内的所有会话都可临时激活工具，最长 30 分钟。": "This clears the allowlist. Any in-scope session can activate tools for up to 30 minutes.",
+      "将清除允许列表。范围内的所有会话都可临时激活工具。{expiry}": "This clears the allowlist. Any in-scope session can temporarily activate tools. {expiry}",
       "正在读取会话…": "Loading sessions…",
       "允许列表已变化，请重新打开并核对。": "The allowlist changed. Reopen it and review the new selection.",
       "仅限指定会话，无需临时激活": "Selected sessions only. No activation required.",
@@ -1343,7 +1343,9 @@
       "回滚连接范围": "Roll back connection scope",
       "{message}\n{affected}\n\n确认将全部连接范围恢复到 revision={revision}？": "{message}\n{affected}\n\nRestore all connection scopes to revision={revision}?",
       "按会话启用": "Enable per session",
-      "按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活，最长 30 分钟。确认继续？": "Session mode does not drop the MCP connection, but it hides this connection's business tools by default in all sessions.\n\nYou must then explicitly select the tools in a conversation to activate them temporarily, for up to 30 minutes. Continue?",
+      "按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活。{expiry}确认继续？": "Session mode does not drop the MCP connection, but it hides this connection's business tools by default in all sessions.\n\nYou must explicitly select tools in a conversation to activate them temporarily. {expiry} Continue?",
+      "临时激活最长 {minutes} 分钟。": "Tools stay active for up to {minutes} minutes.",
+      "轮次结束后开始计时，空闲 {minutes} 分钟后撤销激活。到期前若开始新轮次，倒计时会取消，并在该轮结束后重新计时。": "The {minutes}-minute idle timer starts when the turn ends. If a new turn starts before expiry, the timer stops and restarts when that turn ends. Tools deactivate when the timer expires.",
       "断开连接": "Disconnect",
       "确认断开该连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect this connection? The connector will try to revoke any OAuth authorization not shared with other connections.",
       "确认断开「{name}」的连接？连接器会尝试撤销未共享的 OAuth 授权。": "Disconnect “{name}”? The connector will try to revoke any OAuth authorization not shared with other connections.",
@@ -1675,6 +1677,7 @@
   let scopeRollbackRevision = null;
   let pendingScopeKey = null;
   let installedItems = [];
+  let sessionInjection = null;
 
   // Same-tab memory only: no credentials, modal contents or API responses are retained.
   // The Host owns this memory across iframe unmounts; reloading the Host clears it.
@@ -3418,6 +3421,7 @@
     updateAvailableWorkspaces(r.detail?.scope?.workspaces);
     const items = r.detail?.items ?? [];
     installedItems = items;
+    sessionInjection = r.detail?.sessionInjection;
     scopeRevision = Number.isInteger(r.detail?.scope?.revision) ? r.detail.scope.revision : 0;
     scopeRollbackRevision = r.detail?.scope?.history?.at(-1)?.revision ?? null;
     setTabCount('installed', items.length);
@@ -3537,6 +3541,12 @@
     return mode === 'session' ? t('按会话启用（实验）') : t('始终注入');
   }
 
+  function sessionExpiryText() {
+    return sessionInjection?.expiryMode === 'turn-idle'
+      ? t('轮次结束后开始计时，空闲 {minutes} 分钟后撤销激活。到期前若开始新轮次，倒计时会取消，并在该轮结束后重新计时。', { minutes: sessionInjection.idleMinutes })
+      : t('临时激活最长 {minutes} 分钟。', { minutes: sessionInjection?.maxTtlMinutes ?? 30 });
+  }
+
   function showInjectionResult(result, success = t(result.message)) {
     const { lockCleanupFailed, visibilityPending } = result.detail ?? {};
     if (visibilityPending) {
@@ -3584,7 +3594,7 @@
     });
     const warning = mode === 'always'
       ? t('将清除允许列表。范围内的所有会话都将默认获得这些工具。')
-      : t('将清除允许列表。范围内的所有会话都可临时激活工具，最长 30 分钟。');
+      : t('将清除允许列表。范围内的所有会话都可临时激活工具。{expiry}', { expiry: sessionExpiryText() });
     if (leaving) {
       root.textContent = switchText + (t.locale === 'en' ? '. ' : '。') + warning;
       preview.disabled = false;
@@ -4517,7 +4527,7 @@
       }
       if (mode === 'session' && !await confirmDialog({
         title: t('按会话启用'),
-        message: t('按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活，最长 30 分钟。确认继续？'),
+        message: t('按会话启用不会断开 MCP 连接，但会在所有会话中默认隐藏该连接的业务工具。\n\n之后需要在对话中明确选择工具才会临时激活。{expiry}确认继续？', { expiry: sessionExpiryText() }),
         confirmLabel: t('启用'),
       })) {
         select.value = previous;
