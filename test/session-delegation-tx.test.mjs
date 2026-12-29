@@ -899,6 +899,8 @@ test('RACE-REVOKE: revocation invalidates active leases, makes grants non-redeem
       txId: payload.txId,
       childAgentInstanceId: payload.childAgentInstanceId,
       mutationRevision: payload.mutationRevision,
+      grantId: payload.grantId,
+      leaseId: payload.leaseId,
     }),
   });
   w.alignHostRevision(child);
@@ -1538,4 +1540,111 @@ test('NB3/NB4: per-lease status, request-level callId dedupe, strict record, and
   const deniedReadOnly = w2.controller.authorizeDelegatedDispatch(c2, READ_TOOL, w2.dispatchMeta({ callId: 'ro-1' }));
   assert.equal(deniedReadOnly.ok, false);
   assert.equal(deniedReadOnly.code, 'governance-denied');
+});
+
+test('P1-REVOKE-NON-FALSE: isGrantRevoked must explicitly return false (rejects Promises and non-booleans)', async (t) => {
+  for (const [label, fn] of [
+    ['async-true', async () => true],
+    ['async-false', async () => false],
+    ['undefined', () => undefined],
+    ['null', () => null],
+  ]) {
+    const w = createWorld(t);
+    const child = w.agents.child1;
+    const checked = w.makeChecked(child, { maxUses: 1 });
+    const tx = w.hostTx(checked.txId);
+    tx.isGrantRevoked = fn;
+    const committed = await w.controller.commitDelegated(checked, tx);
+    assert.equal(committed.result ?? committed.ok, true, `${label} commit should succeed`);
+    const dispatch = w.controller.authorizeDelegatedDispatch(child, READ_TOOL, w.dispatchMeta({ callId: `rev-${label}` }));
+    assert.equal(dispatch.ok, false, `${label} must be denied`);
+    assert.equal(dispatch.code, 'grant-revoked', `${label} code`);
+  }
+});
+
+test('P1-CAS-RECEIPT-IMMUTABLE: mutating runInCas callback return cannot spoof mutationRevision', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const checked = w.makeChecked(child, { maxUses: 1 });
+  const tx = w.hostTx(checked.txId);
+  const originalRunInCas = tx.runInCas;
+  tx.runInCas = async (attempt, envelope) => {
+    const returned = await originalRunInCas(attempt, envelope);
+    returned.mutationRevision = 42;
+    return returned;
+  };
+  const result = await w.controller.commitDelegated(checked, tx);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'sync-unverified');
+  assert.equal(result.rollbackConfirmed, true);
+  assert.equal(w.host.ledger.revokedGrants.has(checked.grantId), true);
+  assert.equal(w.controller.delegatedStatus(child).activeCount, 0);
+});
+
+test('P1-CAS-OUTER-GETTER-THROW: throwing ok getter on CAS receipt triggers 5-step rollback', async (t) => {
+  const w = createWorld(t);
+  const child = w.agents.child1;
+  const checked = w.makeChecked(child, { maxUses: 1 });
+  const tx = w.hostTx(checked.txId);
+  const originalRunInCas = tx.runInCas;
+  tx.runInCas = async (attempt, envelope) => {
+    await originalRunInCas(attempt, envelope);
+    return Object.defineProperty({}, 'ok', {
+      enumerable: true,
+      get() { throw new Error('unreadable'); },
+    });
+  };
+  const result = await w.controller.commitDelegated(checked, tx);
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'sync-unverified');
+  assert.equal(result.rollbackConfirmed, true);
+  assert.equal(w.host.ledger.revokedGrants.has(checked.grantId), true);
+  assert.equal(w.host.ledger.revokes.length, 1);
+  assert.equal(w.controller.delegatedStatus(child).activeCount, 0);
+});
+
+test('P1-RECEIPT-REQUIRED-FIELDS: bare { ok: true } missing binding ids fails closed for syncMask/consumeGrant/stageLease', async (t) => {
+  // syncMask returning bare { ok: true }
+  {
+    const w = createWorld(t);
+    const child = w.agents.child1;
+    const checked = w.makeChecked(child, { maxUses: 1 });
+    const tx = w.hostTx(checked.txId);
+    tx.syncMask = async () => ({ ok: true });
+    const result = await w.controller.commitDelegated(checked, tx);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'sync-unverified');
+    assert.equal(result.rollbackConfirmed, true);
+    assert.equal(w.host.ledger.revokedGrants.has(checked.grantId), true);
+  }
+  // consumeGrant returning bare { ok: true }
+  {
+    const w = createWorld(t);
+    const child = w.agents.child1;
+    const checked = w.makeChecked(child, { maxUses: 1 });
+    const tx = w.hostTx(checked.txId);
+    const originalRunInCas = tx.runInCas;
+    tx.runInCas = (attempt, envelope) => originalRunInCas(
+      (innerTx, env) => attempt({ ...innerTx, consumeGrant: async () => ({ ok: true }) }, env),
+      envelope,
+    );
+    const result = await w.controller.commitDelegated(checked, tx);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'sync-unverified');
+  }
+  // stageLease returning bare { ok: true }
+  {
+    const w = createWorld(t);
+    const child = w.agents.child1;
+    const checked = w.makeChecked(child, { maxUses: 1 });
+    const tx = w.hostTx(checked.txId);
+    const originalRunInCas = tx.runInCas;
+    tx.runInCas = (attempt, envelope) => originalRunInCas(
+      (innerTx, env) => attempt({ ...innerTx, stageLease: async () => ({ ok: true }) }, env),
+      envelope,
+    );
+    const result = await w.controller.commitDelegated(checked, tx);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'sync-unverified');
+  }
 });

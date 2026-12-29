@@ -1005,3 +1005,12 @@ test('createDelegatedReadinessProof: rejects cold/warm mismatch, cross-ticket pr
   assert.equal(entryGeneration.code, 'owner-proof-unavailable');
   assert.equal(entryGeneration.publicName, 'tool_a');
 });
+
+test('validatePositiveReceipt catches throwing ok getter', () => {
+  const receipt = Object.defineProperty({}, 'ok', {
+    enumerable: true,
+    get() { throw new Error('boom'); },
+  });
+  const res = validatePositiveReceipt(receipt, { txId: 'tx-1' });
+  assert.deepEqual(res, { ok: false, code: 'sync-unverified', reason: 'receipt-unreadable' });
+});

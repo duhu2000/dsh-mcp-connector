@@ -412,6 +412,8 @@ function createE2EWorld(t, options = {}) {
           txId: payload.txId,
           childAgentInstanceId: payload.childAgentInstanceId,
           mutationRevision: payload.mutationRevision,
+          grantId: payload.grantId,
+          leaseId: payload.leaseId,
           nextInferenceBoundary: true,
         };
       },
@@ -724,7 +726,17 @@ test('E2E 5: mask sync failure triggers 5-step rollback and keeps independent wi
   assert.equal(winB.result.ok, true);
   assert.equal(world.denied(world.child).has(READ_TOOL), false);
 
-  // Now attempt A for the same tool name, forcing syncMask to omit ok:true.
+  // Also verify missing binding identity fields in bare { ok: true } fail closed.
+  world.host.syncMaskOverride = async () => ({ ok: true });
+  const bareSync = await world.runDelegatedPipeline({
+    grantMode: DELEGATION_GRANT_MODES.WARM,
+    generation: 2,
+    publicNames: [READ_TOOL],
+    maxUses: 1,
+  });
+  assert.equal(bareSync.result.ok, false);
+  assert.equal(bareSync.result.code, 'sync-unverified');
+  assert.equal(bareSync.result.rollbackConfirmed, true);
   world.host.syncMaskOverride = async (payload) => ({
     txId: payload.txId,
     childAgentInstanceId: payload.childAgentInstanceId,
