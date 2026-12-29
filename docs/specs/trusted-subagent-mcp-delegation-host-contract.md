@@ -1,7 +1,7 @@
 # 可信子代理 MCP 委派：Host 侧契约
 
-**状态：Draft / Contract Specification**  
-**证据基线：** Host `9e7a0955`；插件 `0.2.136-picker-lazy.2`（`b15afe2`，工作树 HEAD `b15afe27`）。  
+**状态：Draft / Contract Specification**<br>
+**证据基线：** Host `9e7a0955`；插件 `0.2.136-picker-lazy.2`（`b15afe2`，工作树 HEAD `b15afe27`）。<br>
 **配套：** [主规范](./trusted-subagent-mcp-delegation.md) · [测试矩阵](./trusted-subagent-mcp-delegation-tests.md) · [机器契约](./trusted-subagent-mcp-delegation.contract.json)
 
 本规范定义 Host 向可信插件提供的身份、成员关系、工具注册证明和执行授权语义。插件负责连接记录、模式和治理规则的核验与视图收敛；Host 负责证明调用主体与目标真实存在，并在执行边界拒绝无效许可。**MUST / MUST NOT** 表示实现要求，**SHOULD** 表示默认要求；表中「提议」并非已存在的 API。本文不授权新连接、凭据访问或进程能力，不改变普通的当前会话激活语义。
@@ -50,7 +50,7 @@
 | 字段 | 约束 |
 | --- | --- |
 | `grantId`、`issuer`、`ownerPrincipalId` | Host 生成不可复用的许可标识；`issuer: "host-user-ui"`；`ownerPrincipalId` 取认证主体。标识不是 bearer credential，不出现在模型可见参数、提示词或结果。 |
-| `workspaceId`、`parentSessionId`、`parentTaskId` | 签发时绑定权威工作区、父会话、父任务。父任务指 Host/调度器认可的任务标识，不是模型提交的任意字符串；目标必须是该父任务选择的直接子任务。 |
+| `workspaceId`、`parentSessionId`、`parentTaskId` | 签发时绑定权威工作区、父会话、父任务。父任务指 Host/调度器认可的任务标识，不是模型提交的任意字符串；目标必须是该父任务选择的直接子任务。可信 Host 内部绑定 **MUST** 同时记录实际的 `parentAgentInstanceId`，不由模型传入，也不暴露给子会话。Host **MUST** 在唤醒前、唤醒后及每次最终派发前按该实例标识复查，即使父会话 ID 未变，父实例已替换或身份不可核验也须拒绝。 |
 | `childAgentInstanceId`、`childSessionId` | Host 验证实际实例身份并关联真实子会话；仅 `childSessionId` 不覆盖同一会话的冷恢复或实例更换。 |
 | `connectionKey`、`publicNames` | 一个精确连接和一个非空、去重的确切工具名白名单，无通配、无连接范围隐式扩展。 |
 | `issuedAt`、`expiresAt`、`maxUses` | Host 时钟；`issuedAt <= hostNow < expiresAt`，且 `issuedAt < expiresAt`。`grantId` 只可 CAS 兑换一次；`maxUses` 为该 lease 的正有限整数调用上限（`1` 为一次调用），不是 grant 的兑换次数。lease 绑定子实例并受同一有效期和撤销约束，每个新调用独立校验。 |
@@ -60,7 +60,7 @@
 ### 4.2 准入、同步与消费
 
 - Host 和插件先检查父任务/子实例、工作区成员及包含、记录与版本、模式、精确只读工具范围、治理、既有会话 allowlist 和 stdio 限制，取其交集而非覆盖其他限制。缺失或不可核验的输入不触发 wake 或子作用域扩张；已有普通会话权限不升格为委派许可。冷连接仅能为已验证的明确许可触发唤醒，唤醒结束并不代表可调用。
-- 提交前重新读取全部动态条件，核验全部选中工具的 `verified-owner` 证明。单一 CAS 事务验证未消费 grant、记录、实例、Host/插件实例纪元和预期修订，并一次性消费 grant、建立作用域内待同步的 lease。冷启动 `generation` 只可从 `null` 绑定首个核验成功的代次，不修改用户批准的范围或自动重绑；Host 可在待绑定记录的兑换事务中将确定的代次写入 lease。无论冷暖，须确认会话视图和调用守卫对同一提交有效才放行。同步失败或不明时阻断执行、撤销本事务新增激活和 grant/lease、保留或收紧遮罩、返回错误；不得清理并发赢家的独立激活，也不得退回未消费状态。
+- 提交前重新读取全部动态条件，核验全部选中工具的 `verified-owner` 证明。单一 CAS 事务验证未消费 grant、记录、实例、Host/插件实例纪元和预期修订，并一次性消费 grant、建立作用域内待同步的 lease。冷启动提交 **MUST** 核验可信 `wakeTicketId`、本次唤醒预期代次（`expectedWakeGeneration`）和注册来源归属（registration provenance）均与该次授权唤醒匹配，才可在同一兑换事务中将 `generation` 从 `null` 绑定为经核验的代次并写入 lease，不得修改用户批准的范围或自动重绑。即使授权唤醒尚未超时，也 **MUST** 拒绝由无关重连或其他请求抢先注册的代次，不予绑定。无论冷暖，须确认会话视图和调用守卫对同一提交有效才放行。同步失败或不明时阻断执行、撤销本事务新增激活和 grant/lease、保留或收紧遮罩、返回错误；不得清理并发赢家的独立激活，也不得退回未消费状态。
 - 在**每次**实际 MCP 发包前，Host 从可信执行上下文而非参数读主体、工作区/cwd、所选注册与实时版本，重验 lease、有效期、撤销、余量、治理、同步和确切作用域。在与失效操作同一串行化边界内，拒绝重复的 Host 调用身份、原子扣减余量并许可本次派发；已许可次数不因失败或超时回补，同一调用不得自动重投。记录、代次、cwd 或实例等已失效后不得发生新派发。已发包调用尽力取消或丢弃过期结果，不声称能回滚服务器已产生的副作用。
 
 ## 5. 执行边界与可选进程层隔离

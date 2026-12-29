@@ -49,23 +49,40 @@ function fixture() {
     issuedAt: 100, expiresAt: 200, recordVersion: 'record-1', expectedRevision: 0, generation: 0, maxUses: 2,
     delegatable: false, replayable: false, issuer: 'host-user-ui',
   };
+  const hostBinding = { parentAgentInstanceId: 'parent-instance-1' };
   const proof = { connectionKey: 'server-a', publicName: tool, generation: 0, proofMode: 'verified-owner', registrationIdentity: 'registration-1' };
   const before = {
-    ...recipient, member: true, taskLive: true, revoked: false, now: 110, connectionKey: 'server-a',
+    ...recipient, ...hostBinding, member: true, taskLive: true, revoked: false, now: 110, connectionKey: 'server-a',
     recordVersion: 'record-1', revision: 0, generation: 0, hostEpoch: 'host-1', pluginEpoch: 'plugin-1',
-    governance: true, allowlist: true, stdioRestrictions: true, readOnly: true, allowNameOnlyRegistration: false,
+    governance: true, injectionMode: 'session', stdioRestrictions: true, readOnly: true, allowNameOnlyRegistration: false,
     canonicalNames: [tool, secondTool, prefixSibling],
   };
   const after = { ...before, now: 120 };
   return {
-    grant, trustedGrant: grant, source: 'owner-ui', issuerRole: 'owner', hostContract: true, getRegistrationOwner: true,
+    grant, trustedGrant: grant, hostBinding, source: 'owner-ui', issuerRole: 'owner', hostContract: true, getRegistrationOwner: true,
     before, after, proof, registrations: [{ ...proof }], deadline: 150, warm: false, redeemed: false,
     casRevision: 0, maskState: 'confirmed', manualMcpAllowed: true, requestedName: tool,
   };
 }
 
-function bound(grant, live) {
-  return live.member === true && recipientFields.every((key) => live[key] === grant[key]);
+function coldFixture() {
+  const f = fixture();
+  f.grant.generation = null;
+  f.wakeTicket = {
+    wakeTicketId: 'wake-a', grantId: f.grant.grantId, connectionKey: f.grant.connectionKey, expectedWakeGeneration: 1,
+  };
+  f.after.currentWakeTicketId = 'wake-a';
+  f.after.generation = 1;
+  f.proof.generation = 1;
+  f.registrations = [{ ...f.proof, wakeProvenance: { wakeTicketId: 'wake-a', generation: 1 } }];
+  return f;
+}
+
+const nonBlank = (value) => typeof value === 'string' && value.trim().length > 0;
+
+function bound(grant, hostBinding, live) {
+  return live.member === true && recipientFields.every((key) => live[key] === grant[key]) &&
+    nonBlank(hostBinding?.parentAgentInstanceId) && live.parentAgentInstanceId === hostBinding.parentAgentInstanceId;
 }
 
 function alive(grant, live) {
@@ -73,26 +90,32 @@ function alive(grant, live) {
     grant.issuedAt <= live.now && live.now < grant.expiresAt && grant.recordVersion === live.recordVersion;
 }
 
-function policyAllows(live) {
-  return live.governance === true && live.allowlist === true && live.stdioRestrictions === true && live.readOnly === true;
+function policyFailure(live) {
+  if (live.injectionMode !== 'session' || Object.hasOwn(live, 'sessionAllowlist')) return 'MODE_INCOMPATIBLE';
+  if (live.governance !== true) return 'GOVERNANCE_DENIED';
+  if (live.stdioRestrictions !== true || live.readOnly !== true) return 'SCOPE_OR_POLICY_DENIED';
+  return null;
 }
 
 function epochMatches(previous, current) {
   return ['hostEpoch', 'pluginEpoch'].every((key) => previous[key] === current[key] && typeof current[key] === 'string' && current[key].length > 0);
 }
 
-function verified(f, publicName, live, proof, registrations) {
+function verified(f, publicName, live, proof, registrations, wakeTicket) {
   if (live.allowNameOnlyRegistration !== false || !schemaAccepts(contract.ownerProofSchema, proof)) return false;
   const matches = registrations.filter((entry) => entry.publicName === publicName);
+  const [registration] = matches;
   return matches.length === 1 && proof.publicName === publicName && proof.connectionKey === f.grant.connectionKey &&
     proof.connectionKey === live.connectionKey && proof.generation === live.generation &&
-    ['connectionKey', 'publicName', 'generation', 'registrationIdentity'].every((key) => matches[0][key] === proof[key]);
+    ['connectionKey', 'publicName', 'generation', 'registrationIdentity'].every((key) => registration[key] === proof[key]) &&
+    (!wakeTicket || (registration.wakeProvenance?.wakeTicketId === wakeTicket.wakeTicketId &&
+      registration.wakeProvenance?.generation === wakeTicket.expectedWakeGeneration));
 }
 
 // contract oracle, not production runtime. Trusted signals here are synthetic inputs,
 // and wake/commit/rollback are deterministic transitions, not actual integrations.
 function evaluateDelegation(f) {
-  const { grant, before, after } = f;
+  const { grant, hostBinding, before, after } = f;
   const transitions = [];
   const deny = (code, rest = {}) => ({ status: 'denied', code, transitions, visible: false, executable: false, ...rest });
   if (!f.hostContract || !f.getRegistrationOwner) return deny('HOST_UNSUPPORTED', { manualMcpAllowed: f.manualMcpAllowed });
@@ -100,9 +123,13 @@ function evaluateDelegation(f) {
   if (f.source !== 'owner-ui' || f.trustedGrant !== grant || !schemaAccepts(contract.grantSchema, grant) ||
       grant.expiresAt <= grant.issuedAt || Object.hasOwn(f, 'modelChildSessionId')) return deny('GRANT_UNTRUSTED');
   const currentFailure = (live) => {
-    if (!bound(grant, live)) return 'RECIPIENT_MISMATCH';
+    if (!nonBlank(live.workspaceId)) return 'WORKSPACE_UNRESOLVED';
+    if (!nonBlank(live.recordVersion)) return 'RECORD_MISSING';
+    if (!bound(grant, hostBinding, live)) return 'RECIPIENT_MISMATCH';
     if (!alive(grant, live) || !epochMatches(before, live)) return 'GRANT_INACTIVE';
-    if (!policyAllows(live) || live.connectionKey !== grant.connectionKey || !grant.publicNames.includes(f.requestedName) ||
+    const failure = policyFailure(live);
+    if (failure) return failure;
+    if (live.connectionKey !== grant.connectionKey || !grant.publicNames.includes(f.requestedName) ||
         !grant.publicNames.every((name) => live.canonicalNames.includes(name))) return 'SCOPE_OR_POLICY_DENIED';
     if (live.revision !== grant.expectedRevision) return 'REVISION_CONFLICT';
     return null;
@@ -114,13 +141,19 @@ function evaluateDelegation(f) {
   if (after.now >= f.deadline) return deny('WAKE_TICKET_EXPIRED');
   const freshFailure = currentFailure(after);
   if (freshFailure) return deny(freshFailure);
-  if (grant.generation !== null && grant.generation !== after.generation) return deny('OWNER_PROOF_INVALID');
+  const wakeTicket = grant.generation === null ? f.wakeTicket : null;
+  if (grant.generation === null) {
+    if (!nonBlank(wakeTicket?.wakeTicketId) || wakeTicket.wakeTicketId !== after.currentWakeTicketId ||
+        wakeTicket.grantId !== grant.grantId || wakeTicket.connectionKey !== grant.connectionKey ||
+        !Number.isSafeInteger(wakeTicket.expectedWakeGeneration) || wakeTicket.expectedWakeGeneration < 0 ||
+        wakeTicket.expectedWakeGeneration !== after.generation) return deny('OWNER_PROOF_INVALID');
+  } else if (grant.generation !== after.generation) return deny('OWNER_PROOF_INVALID');
   const proofs = f.proofs ?? [f.proof];
   const proofByName = new Map(grant.publicNames.map((name) => {
     const matching = proofs.filter((proof) => proof?.publicName === name);
     return [name, matching.length === 1 ? matching[0] : null];
   }));
-  if (!grant.publicNames.every((name) => verified(f, name, after, proofByName.get(name), f.registrations))) return deny('OWNER_PROOF_INVALID');
+  if (!grant.publicNames.every((name) => verified(f, name, after, proofByName.get(name), f.registrations, wakeTicket))) return deny('OWNER_PROOF_INVALID');
   if (f.casRevision !== grant.expectedRevision) return deny('REVISION_CONFLICT');
   transitions.push('commit-pending-mask');
   if (f.maskState !== 'confirmed') return deny('MASK_SYNC_FAILED', {
@@ -129,35 +162,57 @@ function evaluateDelegation(f) {
   transitions.push('publish');
   return {
     status: 'allowed', transitions, consumed: true,
-    lease: { grant, generation: after.generation, snapshot: after, proofByName, maskConfirmed: true, remainingUses: grant.maxUses },
+    lease: {
+      grant, hostBinding, generation: after.generation, snapshot: after, proofByName, maskConfirmed: true,
+      usageStore: { current: { revision: 0, remainingUses: grant.maxUses, reservedCallIds: new Set() } },
+    },
   };
 }
 
 function evaluateDispatch(lease, live, name, registrations) {
-  const { grant, generation, snapshot, proofByName, maskConfirmed, remainingUses } = lease;
-  const allowed = maskConfirmed && remainingUses > 0 && grant.publicNames.includes(name) && bound(grant, live) && alive(grant, live) &&
-    policyAllows(live) && live.canonicalNames.includes(name) && epochMatches(snapshot, live) && live.generation === generation &&
+  const { grant, hostBinding, generation, snapshot, proofByName, maskConfirmed, usageStore } = lease;
+  const allowed = maskConfirmed && usageStore.current.remainingUses > 0 && grant.publicNames.includes(name) &&
+    bound(grant, hostBinding, live) && alive(grant, live) && policyFailure(live) === null &&
+    live.canonicalNames.includes(name) && epochMatches(snapshot, live) && live.generation === generation &&
     verified({ grant }, name, live, proofByName.get(name), registrations);
   return { visible: allowed, executable: allowed, ...(allowed ? {} : { code: 'LEASE_INVALID' }) };
 }
 
-function reserveDispatch(lease, live, name, registrations) {
+function reserveDispatch(lease, live, name, registrations, callId, expectedRevision = lease.usageStore.current.revision) {
+  const { usageStore } = lease;
+  const current = usageStore.current;
   const access = evaluateDispatch(lease, live, name, registrations);
-  return { access, lease: access.executable ? { ...lease, remainingUses: lease.remainingUses - 1 } : lease };
+  if (!access.executable) return access;
+  if (!nonBlank(callId) || current.revision !== expectedRevision || current.reservedCallIds.has(callId)) {
+    return { visible: access.visible, executable: false, code: 'RESERVATION_REJECTED' };
+  }
+  // The synchronous CAS publishes the call ID and decrement as one state change.
+  usageStore.current = {
+    revision: current.revision + 1, remainingUses: current.remainingUses - 1,
+    reservedCallIds: new Set([...current.reservedCallIds, callId]),
+  };
+  return access;
 }
 
 // Internal oracle labels are not public diagnostics. Only an allowlisted mapping
 // can reach the authenticated owner, and raw errors never enter the projection.
 const ownerCodeByFailure = {
+  WORKSPACE_UNRESOLVED: 'workspace-unresolved',
+  RECORD_MISSING: 'record-missing',
   HOST_UNSUPPORTED: 'mode-incompatible',
+  MODE_INCOMPATIBLE: 'mode-incompatible',
   WAKE_TICKET_EXPIRED: 'dormant-not-woken',
   OWNER_PROOF_INVALID: 'owner-proof-unavailable',
+  GOVERNANCE_DENIED: 'governance-denied',
   MASK_SYNC_FAILED: 'sync-unverified',
 };
 
-function diagnosticFor(code, principalId, trustedOwnerId) {
-  if (!trustedOwnerId || principalId !== trustedOwnerId) return { status: 'unavailable' };
-  const entry = contract.diagnosticReasonCodes.find((item) => item.code === ownerCodeByFailure[code] && item.audience === 'owner-only');
+function diagnosticFor({ code }, context, trustedOwnerId) {
+  // Context is the Host-authenticated channel, not an assertion from the caller.
+  if (context?.channel !== 'owner-ui' || context.authenticated !== true ||
+      !trustedOwnerId || context.principalId !== trustedOwnerId) return { status: 'unavailable' };
+  const entry = contract.diagnosticReasonCodes.find((item) => item.code === ownerCodeByFailure[code] &&
+    item.audience === 'owner-only' && item.visibleToChild === false);
   return entry ? { phase: entry.phase, code: entry.code } : { status: 'unavailable' };
 }
 
@@ -182,20 +237,16 @@ function activate(f) {
 function verifyInvalidation(change) {
   const f = fixture();
   const { lease } = activate(f);
-  const first = reserveDispatch(lease, f.after, tool, f.registrations);
-  assert.deepEqual(first.access, { visible: true, executable: true });
-  assert.deepEqual(evaluateDispatch(first.lease, { ...f.after, ...change }, tool, f.registrations), {
+  const first = reserveDispatch(lease, f.after, tool, f.registrations, 'call-a');
+  assert.deepEqual(first, { visible: true, executable: true });
+  assert.deepEqual(reserveDispatch(lease, { ...f.after, ...change }, tool, f.registrations, 'call-b'), {
     visible: false, executable: false, code: 'LEASE_INVALID',
   });
 }
 
 const cases = {
   'POS-COLD': () => {
-    const f = fixture();
-    f.grant.generation = null;
-    f.after.generation = 1;
-    f.proof.generation = 1;
-    f.registrations[0].generation = 1;
+    const f = coldFixture();
     const { lease, transitions } = activate(f);
     assert.deepEqual(transitions, ['wake', 'commit-pending-mask', 'publish']);
     assert.equal(lease.generation, 1);
@@ -231,16 +282,20 @@ const cases = {
     const multiLease = activate({ ...multiple, proofs: [multiple.proof, secondProof] }).lease;
     assert.equal(evaluateDispatch(multiLease, multiple.after, secondTool, multiple.registrations).executable, true);
   },
-  'POS-ONE-USE': () => {
+  'POS-ONE-USE': async () => {
     const f = fixture();
     f.grant.maxUses = 1;
     const { lease, consumed } = activate(f);
-    const first = reserveDispatch(lease, f.after, tool, f.registrations);
-    assert.equal(first.access.executable, true);
-    assert.equal(first.lease.remainingUses, 0);
-    const second = reserveDispatch(first.lease, f.after, tool, f.registrations);
-    assert.deepEqual(second.access, { visible: false, executable: false, code: 'LEASE_INVALID' });
-    assert.equal(second.lease.remainingUses, 0);
+    // Both contenders read the same snapshot before either attempts its CAS.
+    const attempts = ['call-a', 'call-b'].map((callId) => {
+      const snapshot = lease.usageStore.current;
+      assert.equal(snapshot.remainingUses, 1);
+      return () => reserveDispatch(lease, f.after, tool, f.registrations, callId, snapshot.revision);
+    });
+    const results = await Promise.all(attempts.map((attempt) => Promise.resolve().then(attempt)));
+    assert.deepEqual(results.map(({ executable }) => executable), [true, false]);
+    assert.deepEqual(lease.usageStore.current, { revision: 1, remainingUses: 0, reservedCallIds: new Set(['call-a']) });
+    assert.equal(evaluateDispatch(lease, f.after, tool, f.registrations).visible, false);
     denied({ ...f, redeemed: consumed }, 'GRANT_TRANSFERRED_OR_REPLAYED');
   },
   'NEG-SAME-CWD': () => {
@@ -269,13 +324,26 @@ const cases = {
   },
   'NEG-GOVERNANCE': () => {
     const f = fixture();
-    for (const governance of [false, undefined]) denied({ ...f, before: { ...f.before, governance } }, 'SCOPE_OR_POLICY_DENIED');
-    denied({ ...f, after: { ...f.after, governance: false } }, 'SCOPE_OR_POLICY_DENIED', ['wake']);
+    for (const governance of [false, undefined]) denied({ ...f, before: { ...f.before, governance } }, 'GOVERNANCE_DENIED');
+    denied({ ...f, after: { ...f.after, governance: false } }, 'GOVERNANCE_DENIED', ['wake']);
   },
   'NEG-ALLOWLIST': () => {
     const f = fixture();
-    f.before.allowlist = false;
-    denied(f, 'SCOPE_OR_POLICY_DENIED');
+    const { lease } = activate(f);
+    const includesChild = { sessionIds: ['child-1'] };
+    for (const policy of [
+      { injectionMode: 'session-allowlist', sessionAllowlist: includesChild },
+      { injectionMode: 'session-allowlist' }, { injectionMode: 'always' },
+      { injectionMode: 'unknown-mode' }, { injectionMode: undefined },
+      { sessionAllowlist: includesChild }, { sessionAllowlist: { sessionIds: 'child-1' } },
+      { sessionAllowlist: {} }, { sessionAllowlist: null }, { sessionAllowlist: undefined },
+    ]) {
+      denied({ ...f, before: { ...f.before, ...policy } }, 'MODE_INCOMPATIBLE');
+      denied({ ...f, after: { ...f.after, ...policy } }, 'MODE_INCOMPATIBLE', ['wake']);
+      assert.deepEqual(reserveDispatch(lease, { ...f.after, ...policy }, tool, f.registrations, 'call-a'), {
+        visible: false, executable: false, code: 'LEASE_INVALID',
+      });
+    }
   },
   'NEG-STDIO': () => {
     const f = fixture();
@@ -339,11 +407,15 @@ const cases = {
     const f = fixture();
     const { lease, consumed } = activate(f);
     denied({ ...f, redeemed: consumed }, 'GRANT_TRANSFERRED_OR_REPLAYED');
-    const first = reserveDispatch(lease, { ...f.after, now: 121 }, tool, f.registrations);
-    const second = reserveDispatch(first.lease, { ...f.after, now: 122 }, tool, f.registrations);
-    assert.equal(first.access.executable, true);
-    assert.equal(second.access.executable, true);
-    assert.equal(second.lease.remainingUses, 0);
+    const reserve = (callId, expectedRevision) => reserveDispatch(lease, f.after, tool, f.registrations, callId, expectedRevision);
+    const initialRevision = lease.usageStore.current.revision;
+    assert.equal(reserve('call-a', initialRevision).executable, true);
+    assert.equal(lease.usageStore.current.remainingUses, 1);
+    assert.equal(reserve('call-b', initialRevision).executable, false); // Stale CAS even with capacity.
+    assert.equal(reserve('call-a').executable, false); // Fresh revision cannot replay the reserved ID.
+    assert.deepEqual(lease.usageStore.current, { revision: 1, remainingUses: 1, reservedCallIds: new Set(['call-a']) });
+    assert.equal(reserve('call-b').executable, true);
+    assert.equal(lease.usageStore.current.remainingUses, 0);
   },
   'NEG-MODEL-CHILD-ID': () => {
     for (const modelChildSessionId of ['child-1', 'child-2']) denied({ ...fixture(), modelChildSessionId }, 'GRANT_UNTRUSTED');
@@ -361,9 +433,12 @@ const cases = {
   },
   'RACE-INSTANCE': () => {
     const f = fixture();
-    f.after.childAgentInstanceId = 'instance-2';
-    denied(f, 'RECIPIENT_MISMATCH', ['wake']);
-    verifyInvalidation({ childAgentInstanceId: 'instance-2' });
+    for (const change of [{ childAgentInstanceId: 'instance-2' }, { parentAgentInstanceId: 'parent-instance-2' }]) {
+      denied({ ...f, before: { ...f.before, ...change } }, 'RECIPIENT_MISMATCH');
+      denied({ ...f, after: { ...f.after, ...change } }, 'RECIPIENT_MISMATCH', ['wake']);
+      verifyInvalidation(change);
+    }
+    denied({ ...f, hostBinding: {} }, 'RECIPIENT_MISMATCH');
   },
   'RACE-REVISION': () => {
     const winner = fixture();
@@ -375,9 +450,28 @@ const cases = {
     assert.equal(evaluateDispatch(lease, winner.after, tool, winner.registrations).executable, true);
   },
   'RACE-LATE-ARRIVAL': () => {
-    const f = fixture();
+    const f = coldFixture();
     f.after.now = f.deadline;
     denied(f, 'WAKE_TICKET_EXPIRED', ['wake']);
+  },
+  'RACE-OTHER-WAKE-GEN': () => {
+    const f = coldFixture();
+    assert.ok(f.after.now < f.deadline);
+    const otherProof = { ...f.proof, generation: 2, registrationIdentity: 'registration-2' };
+    denied({
+      ...f, after: { ...f.after, generation: 2 }, proof: otherProof,
+      registrations: [{ ...otherProof, wakeProvenance: { wakeTicketId: 'wake-b', generation: 2 } }],
+    }, 'OWNER_PROOF_INVALID', ['wake']);
+    denied({
+      ...f, after: { ...f.after, generation: 2 }, proof: otherProof,
+      registrations: [{ ...otherProof, wakeProvenance: { wakeTicketId: 'wake-a', generation: 1 } }],
+    }, 'OWNER_PROOF_INVALID', ['wake']);
+    for (const wakeProvenance of [{ wakeTicketId: 'wake-b', generation: 1 }, { wakeTicketId: 'wake-a', generation: 2 }, undefined]) {
+      denied({ ...f, registrations: [{ ...f.proof, wakeProvenance }] }, 'OWNER_PROOF_INVALID', ['wake']);
+    }
+    denied({ ...f, wakeTicket: undefined }, 'OWNER_PROOF_INVALID', ['wake']);
+    denied({ ...f, wakeTicket: { ...f.wakeTicket, grantId: 'grant-b' } }, 'OWNER_PROOF_INVALID', ['wake']);
+    denied({ ...f, after: { ...f.after, currentWakeTicketId: 'wake-b' } }, 'OWNER_PROOF_INVALID', ['wake']);
   },
   'RACE-MASK-ROLLBACK': () => {
     for (const maskState of ['failed', 'unknown']) {
@@ -409,13 +503,30 @@ const cases = {
   'RACE-PLUGIN-RESTART': () => verifyInvalidation({ pluginEpoch: 'plugin-2' }),
   'DIAG-OWNER-ONLY': () => {
     const f = fixture();
-    const denial = denied({ ...f, proof: null }, 'OWNER_PROOF_INVALID', ['wake']);
-    assert.deepEqual(diagnosticFor(denial.code, 'owner-a', f.grant.ownerPrincipalId), {
-      phase: 'registration', code: 'owner-proof-unavailable',
+    const cold = coldFixture();
+    cold.after.now = cold.deadline;
+    const ownerId = f.grant.ownerPrincipalId;
+    const owner = { channel: 'owner-ui', authenticated: true, principalId: ownerId };
+    const child = { channel: 'child', authenticated: true, principalId: ownerId, sessionId: 'child-1' };
+    const denials = [
+      denied({ ...f, before: { ...f.before, workspaceId: undefined } }, 'WORKSPACE_UNRESOLVED'),
+      denied({ ...f, before: { ...f.before, recordVersion: undefined } }, 'RECORD_MISSING'),
+      denied({ ...f, before: { ...f.before, injectionMode: 'always' } }, 'MODE_INCOMPATIBLE'),
+      denied({ ...f, proof: null }, 'OWNER_PROOF_INVALID', ['wake']),
+      denied(cold, 'WAKE_TICKET_EXPIRED', ['wake']),
+      denied({ ...f, before: { ...f.before, governance: false } }, 'GOVERNANCE_DENIED'),
+      denied({ ...f, maskState: 'unknown' }, 'MASK_SYNC_FAILED', ['wake', 'commit-pending-mask']),
+    ];
+    const ownerDiagnostics = denials.map((denial) => {
+      const internal = { ...denial, workspaceId: 'project-b', recordVersion: 'record-2', rawError: 'project-b:record-2' };
+      for (const context of [child, { ...owner, authenticated: false }, { ...owner, principalId: 'owner-b' }]) {
+        assert.deepEqual(diagnosticFor(internal, context, ownerId), { status: 'unavailable' });
+      }
+      return diagnosticFor(internal, owner, ownerId);
     });
-    assert.deepEqual(diagnosticFor(denial.code, 'child-1', f.grant.ownerPrincipalId), { status: 'unavailable' });
-    assert.deepEqual(diagnosticFor(denial.code, 'owner-b', f.grant.ownerPrincipalId), { status: 'unavailable' });
-    assert.deepEqual(diagnosticFor('project-b:record-2', 'owner-a', f.grant.ownerPrincipalId), { status: 'unavailable' });
+    assert.deepEqual(ownerDiagnostics, contract.diagnosticReasonCodes.map(({ phase, code }) => ({ phase, code })));
+    exactUnique([...new Set(Object.values(ownerCodeByFailure))], contract.diagnosticReasonCodes.map(({ code }) => code));
+    assert.deepEqual(diagnosticFor({ code: 'project-b:record-2' }, owner, ownerId), { status: 'unavailable' });
   },
   'COMPAT-LEGACY-HOST': () => {
     for (const missing of ['hostContract', 'getRegistrationOwner']) {
@@ -451,6 +562,7 @@ test('contract metadata, grant schema and owner proof schema are complete and cl
   assert.equal(schemaAccepts(contract.grantSchema, { ...f.grant, issuer: 'child' }), false);
   assert.equal(schemaAccepts(contract.grantSchema, { ...f.grant, generation: null }), true);
   assert.equal(schemaAccepts(contract.grantSchema, { ...f.grant, generation: -1 }), false);
+  assert.equal(schemaAccepts(contract.grantSchema, { ...f.grant, ...f.hostBinding }), false);
   for (const maxUses of [0, 1.5, Number.MAX_SAFE_INTEGER + 1]) assert.equal(schemaAccepts(contract.grantSchema, { ...f.grant, maxUses }), false);
   const invalidTtl = { ...f.grant, expiresAt: f.grant.issuedAt };
   denied({ ...f, grant: invalidTtl, trustedGrant: invalidTtl }, 'GRANT_UNTRUSTED');
@@ -470,9 +582,9 @@ test('hard invariants, revalidation, rollback, diagnostics and lifecycle are dec
   }
   exactUnique(Object.keys(contract.revalidationChecks), ['beforeWake', 'afterWake', 'beforeDispatch']);
   for (const [stage, required] of Object.entries({
-    beforeWake: ['host-capability', 'trusted-grant-and-owner', 'unconsumed-grant', 'live-task-and-child-membership', 'exact-workspace-parent-task-child-instance', 'live-ttl-and-not-revoked', 'current-record-version', 'expected-revision', 'current-host-plugin-epoch', 'exact-read-only-scope', 'governance-allow', 'session-allowlist', 'stdio-restrictions', 'bound-generation-or-cold-pending'],
-    afterWake: ['all-before-wake-checks-on-current-authoritative-state', 'wake-ticket-still-current-before-deadline', 'verified-owner-for-each-granted-name', 'unique-current-registration-identity', 'connection-key-and-public-name-match', 'current-generation-match', 'cas-revision-and-grant-consumption', 'atomic-once-only-generation-binding'],
-    beforeDispatch: ['committed-lease-and-mask-confirmed', 'exact-recipient-and-public-name', 'live-ttl-and-not-revoked', 'live-task-and-child-membership', 'current-record-version-and-workspace', 'current-host-plugin-epoch', 'current-generation-and-registration-identity', 'current-policy-intersection', 'atomic-remaining-use-reservation'],
+    beforeWake: ['host-capability', 'trusted-grant-and-owner', 'unconsumed-grant', 'live-task-and-child-membership', 'exact-workspace-parent-instance-task-child-instance', 'live-ttl-and-not-revoked', 'current-record-version', 'expected-revision', 'current-host-plugin-epoch', 'exact-read-only-scope', 'governance-allow', 'session-mode-without-session-allowlist', 'stdio-restrictions', 'bound-generation-or-cold-pending'],
+    afterWake: ['all-before-wake-checks-on-current-authoritative-state', 'wake-ticket-still-current-before-deadline', 'For a cold grant, each current registration\'s trusted provenance must match the wakeTicketId and expectedWakeGeneration of this authorized wake, and the current generation must equal expectedWakeGeneration; reject unrelated reconnects and generations registered first by another request even if the registration and owner proof agree.', 'verified-owner-for-each-granted-name', 'unique-current-registration-identity', 'connection-key-and-public-name-match', 'current-generation-match', 'cas-revision-and-grant-consumption', 'atomic-once-only-generation-binding'],
+    beforeDispatch: ['committed-lease-and-mask-confirmed', 'exact-recipient-including-parent-instance-and-public-name', 'live-ttl-and-not-revoked', 'live-task-and-child-membership', 'current-record-version-and-workspace', 'current-host-plugin-epoch', 'current-generation-and-registration-identity', 'current-policy-intersection', 'atomic-remaining-use-reservation-and-call-id-deduplication'],
   })) exactUnique(contract.revalidationChecks[stage], required);
   assert.deepEqual(contract.rollbackPolicy.mandatoryActions, rollbackActions);
   exactUnique(contract.lifecycleInvalidationTriggers, [

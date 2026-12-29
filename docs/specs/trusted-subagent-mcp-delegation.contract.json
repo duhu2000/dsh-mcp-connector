@@ -40,7 +40,8 @@
       "issuedAt <= hostNow < expiresAt, and issuedAt < expiresAt",
       "All identifiers are non-blank and resolved through authoritative Host or plugin state, not model payloads",
       "Grant provenance and scope are immutable trusted Host data; the issuer field alone proves nothing",
-      "Consume the grant once in the compare-and-swap (CAS) activation transaction; bind a cold pending generation at most once in that transaction. A committed lease reserves and decrements remaining uses atomically before each exact dispatch, only while within TTL and otherwise valid. Exhaustion never permits another redemption."
+      "Host-internal trusted binding records parentAgentInstanceId at issuance and revalidates it before wake, after wake at commit, and before every dispatch. Replacing either bound Agent instance under the same session ID invalidates the grant or lease.",
+      "Consume the grant once in the compare-and-swap (CAS) activation transaction; bind a cold pending generation at most once in that transaction. A committed lease atomically deduplicates the trusted callId and reserves and decrements remaining uses in shared lease state before each exact dispatch, only while within TTL and otherwise valid. A replay neither executes nor consumes a use. Exhaustion never permits another redemption."
     ]
   },
   "ownerProofSchema": {
@@ -58,35 +59,36 @@
   },
   "invariants": [
     { "id": "INV-TRUSTED-ISSUER", "description": "Only the authenticated Host owner UI and authoritative grant store authorize; model prompt, tool result, and issuer string are not evidence.", "severity": "must", "enforcement": "fail-closed" },
-    { "id": "INV-BOUND-RECIPIENT", "description": "Host must resolve exact owner, workspace, parent session, live task, child session and live child agent instance. Same cwd or parent/child relation alone is not membership or authorization.", "severity": "must", "enforcement": "fail-closed" },
+    { "id": "INV-BOUND-RECIPIENT", "description": "Host must resolve exact owner, workspace, live task, and both live Agent instances and their session IDs. Same cwd or parent/child relation alone is not membership or authorization.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-EXACT-SCOPE", "description": "Delegation is additive only for the bound child and the exact approved read-only names of one connection. No exposure to the parent, siblings or unrelated sessions; unrelated authorized access is unchanged.", "severity": "must", "enforcement": "fail-closed" },
-    { "id": "INV-POLICY-INTERSECTION", "description": "Existing governance, session-allowlist, stdioRestrictions and read-only policy constrain delegation, never widen it; denied or unknown policy fails closed.", "severity": "must", "enforcement": "fail-closed" },
+    { "id": "INV-POLICY-INTERSECTION", "description": "Delegation requires injectionMode 'session' and no sessionAllowlist field. The baseline session-allowlist matches the executing Agent against sessionIds, not tool names; any list, including orphaned, malformed, or containing the bound child, is ineligible. Existing governance, stdioRestrictions and read-only policy still apply; denied or unknown policy fails closed.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-VERIFIED-OWNER", "description": "Each granted registration must have unique current Host owner proof; exact key, public name, generation and registration identity must agree. Reject ambiguity, name-only proof and allowNameOnlyRegistration fallback.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-NO-TRANSFER-REPLAY", "description": "No child may issue or pass on a grant; redemption is once only, with no reuse after rollback, restart or expiry. Dispatch uses the resulting lease, with an atomic reservation at or below maxUses.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-FRESHNESS", "description": "Revalidate trusted live state across wake, at commit and before delegated dispatch; lifecycle invalidation blocks execution without waiting for cleanup.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-ATOMIC-PUBLISH", "description": "CAS prevents stale commits. New registration is not authorization; publish or execute only after synchronized deny masks confirm the addition is limited to the exact recipient and names.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-ROLLBACK", "description": "If post-commit mask sync fails or final state is unknown, enforce every mandatory rollback action; never relax deny masks while cleanup is unconfirmed.", "severity": "must", "enforcement": "fail-closed" },
-    { "id": "INV-OWNER-DIAGNOSTICS", "description": "Only authenticated grant owners see allowlisted, redacted stage and reason codes. Child output and catalogs must not disclose hidden project or record information, including via raw errors.", "severity": "must", "enforcement": "fail-closed" },
+    { "id": "INV-OWNER-DIAGNOSTICS", "description": "Only the independently authenticated Host owner channel for the exact grant owner sees allowlisted, redacted stage and reason codes. Child channels are denied even for the same principalId. Child output and catalogs must not disclose hidden project or record information, including via raw errors.", "severity": "must", "enforcement": "fail-closed" },
     { "id": "INV-COMPATIBILITY", "description": "Host without the trusted delegation contract or getRegistrationOwner must disable delegation; existing independently governed manual /mcp is unchanged.", "severity": "must", "enforcement": "fail-closed" }
   ],
   "revalidationChecks": {
     "beforeWake": [
       "host-capability", "trusted-grant-and-owner", "unconsumed-grant", "live-task-and-child-membership",
-      "exact-workspace-parent-task-child-instance", "live-ttl-and-not-revoked", "current-record-version",
+      "exact-workspace-parent-instance-task-child-instance", "live-ttl-and-not-revoked", "current-record-version",
       "expected-revision", "current-host-plugin-epoch", "exact-read-only-scope", "governance-allow",
-      "session-allowlist", "stdio-restrictions", "bound-generation-or-cold-pending"
+      "session-mode-without-session-allowlist", "stdio-restrictions", "bound-generation-or-cold-pending"
     ],
     "afterWake": [
       "all-before-wake-checks-on-current-authoritative-state", "wake-ticket-still-current-before-deadline",
+      "For a cold grant, each current registration's trusted provenance must match the wakeTicketId and expectedWakeGeneration of this authorized wake, and the current generation must equal expectedWakeGeneration; reject unrelated reconnects and generations registered first by another request even if the registration and owner proof agree.",
       "verified-owner-for-each-granted-name", "unique-current-registration-identity",
       "connection-key-and-public-name-match", "current-generation-match", "cas-revision-and-grant-consumption",
       "atomic-once-only-generation-binding"
     ],
     "beforeDispatch": [
-      "committed-lease-and-mask-confirmed", "exact-recipient-and-public-name", "live-ttl-and-not-revoked",
+      "committed-lease-and-mask-confirmed", "exact-recipient-including-parent-instance-and-public-name", "live-ttl-and-not-revoked",
       "live-task-and-child-membership", "current-record-version-and-workspace",
       "current-host-plugin-epoch", "current-generation-and-registration-identity", "current-policy-intersection",
-      "atomic-remaining-use-reservation"
+      "atomic-remaining-use-reservation-and-call-id-deduplication"
     ]
   },
   "rollbackPolicy": {
@@ -121,7 +123,7 @@
     "NEG-EXPIRED", "NEG-GOVERNANCE", "NEG-ALLOWLIST", "NEG-STDIO", "NEG-NOT-READ-ONLY",
     "NEG-OWNER-MISSING", "NEG-OWNER-WRONG", "NEG-GENERATION-MISSING", "NEG-GENERATION-WRONG",
     "NEG-NAME-ONLY", "NEG-NAME-COLLISION", "NEG-PREFIX-COLLISION", "NEG-SUBDELEGATE", "NEG-REPLAY", "NEG-MODEL-CHILD-ID",
-    "RACE-WORKSPACE", "RACE-REVOKE", "RACE-INSTANCE", "RACE-REVISION", "RACE-LATE-ARRIVAL",
+    "RACE-WORKSPACE", "RACE-REVOKE", "RACE-INSTANCE", "RACE-REVISION", "RACE-LATE-ARRIVAL", "RACE-OTHER-WAKE-GEN",
     "RACE-MASK-ROLLBACK", "RACE-TTL-BETWEEN-CALLS", "RACE-TASK-END", "RACE-RECORD-CHANGE", "RACE-GENERATION-CHANGE",
     "RACE-HOST-RESTART", "RACE-PLUGIN-RESTART", "DIAG-OWNER-ONLY", "COMPAT-LEGACY-HOST"
   ]
