@@ -52,9 +52,17 @@ export function lifecycleResult({ passed, results }) {
   return passed === true && results.length === phases.length ? true : null;
 }
 
+// Direct imports and plugins installed by live-workspace-host.
+export function workspaceParts(version) {
+  return ['workspace', 'agent-loop', 'storage-domain', 'storage-json', 'llm', 'agent',
+    'session-projection', 'system-prompt', 'fs-local', 'working-directory', 'session-persistence-jsonl',
+    ...(version === '0.2.2-rc.1' ? ['session'] : ['session-store', 'session-data-persisted']),
+    ...(version.startsWith('0.4.') ? ['sandbox-policy', 'session-environment'] : [])];
+}
+
 export function smartParts(version) {
-  return Object.fromEntries(['agent-loop', 'tools', 'tool-executor-native', 'client-connection',
-    'api-session-controller', 'workspace', 'storage-domain', 'storage-json', 'llm', 'mcp-client']
+  return Object.fromEntries([...workspaceParts(version), 'tools', 'tool-executor-native', 'client-connection',
+    'api-session-controller', 'mcp-client']
     .map(part => ['dsh-' + part, version]));
 }
 

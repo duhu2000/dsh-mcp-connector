@@ -17,6 +17,7 @@ export const cases = {
   json: ['startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
     'shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON',
     'session write lock: concurrent Hosts recover after a writer exits (dsh)',
-    ...Array.from({ length: 142 }, (_, i) => 'session allowlist ' + i)],
+    'session allowlist stops root clients before retiring guards in the installed Cordis loader',
+    ...Array.from({ length: 141 }, (_, i) => 'session allowlist ' + i)],
   web: ['DSH Connection admits signed browser sessions on the bind IP and configured hosts'],
 };

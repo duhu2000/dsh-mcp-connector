@@ -34,7 +34,7 @@ export function planHosts(metadata, candidate, previous = {}) {
   const channels = Object.fromEntries(['latest', 'next', 'alpha'].map(k => [k, metadata['dist-tags'][k] ?? null]));
   validateConnector(candidate);
   const catalog = {};
-  const cordisRanges = {};
+  const cordisRanges = {}, loaderRanges = {};
   const hosts = [];
   const legacy = [];
   const review = [];
@@ -48,6 +48,8 @@ export function planHosts(metadata, candidate, previous = {}) {
     }
     catalog[version] = integrityOf(pkg);
     if (pkg.dependencies?.['@deepseek-ai/cordis']) cordisRanges[version] = pkg.dependencies['@deepseek-ai/cordis'];
+    const loader = pkg.dependencies?.['@deepseek-ai/cordis-plugin-loader'];
+    if (loader) loaderRanges[version] = loader;
   }
 
   for (const version of [...testedHosts, ...Object.keys(special), ...Object.keys(previous)]) {
@@ -79,5 +81,5 @@ export function planHosts(metadata, candidate, previous = {}) {
   }
   const matrix = hosts.flatMap(({ version, integrity, groups }) =>
     platforms.map(os => ({ version, integrity, os, groups })));
-  return { catalog, channels, hosts, legacy, review, changed, errors, matrix, cordisRanges };
+  return { catalog, channels, hosts, legacy, review, changed, errors, matrix, cordisRanges, loaderRanges };
 }

@@ -5,6 +5,7 @@ import { readFileSync, appendFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { actionsClient } from './dsh-actions.mjs';
+import { reviewable } from './dsh-regression.mjs';
 import { confirmedFailure } from './dsh-tap.mjs';
 import { decideReport, hostEvidence, prepareCandidate, repository, samePlan, trustedSource, validPlan, withdrawn } from './dsh-candidate.mjs';
 import { dependencies, head, reviewedFiles } from './dsh-evidence.mjs';
@@ -34,10 +35,11 @@ function decision(input, run, data) {
 // a release and must itself agree with the independent npm read.
 async function rechecked(version, monitor, ci, api) {
   const { state, run } = monitor;
-  if (!state.ok || state.recheck || state.run.id !== String(run.id) || state.run.sha !== run.head_sha ||
+  if (state.recheck || !reviewable(state, version) || state.run.id !== String(run.id) || state.run.sha !== run.head_sha ||
       state.run.attempt !== String(run.run_attempt) || state.run.number !== run.run_number) return false;
   // A quiet poll carries forward the original verification, not its date.
   const review = state.reviews?.[version];
+  if (!state.ok && !review) return false;
   const proof = review?.source ?? state.slots?.['main/' + version + '/' + platforms[0]]?.source;
   if (review && (review.integrity !== state.catalog[version] || !same(review.groups, groupsFor(version)))) return false;
   if (proof?.mode !== 'monitor' || !/^[1-9]\d*$/.test(proof.id) || !/^[1-9]\d*$/.test(proof.attempt)) return false;
@@ -140,18 +142,20 @@ async function earlyFailure(run, api, cache) {
 export async function findCandidate(input, api) {
   validPlan(input);
   const cache = new Map();
+  const unavailable = new Set();
   // A receipt, a completed summary or a new attempt may appear while we
   // download. Recheck before reuse or dispatching a replacement run.
   for (let pass = 0; pass < 3; pass++) {
     const before = cache.size;
-    const result = await scanCandidate(input, api, cache);
+    const scan = { retried: false, unavailable };
+    const result = await scanCandidate(input, api, cache, scan, pass === 2);
     if (result.action === 'reuse' && !input.source) input = { ...input, source: result.source };
-    if (result.action === 'stop' || (pass > 0 && before === cache.size)) return result;
+    if (result.action === 'stop' || (pass > 0 && !scan.retried && before === cache.size)) return result;
   }
   throw new Error('Candidate evidence changed during verification');
 }
 
-async function scanCandidate(input, api, cache) {
+async function scanCandidate(input, api, cache, scan, confirming) {
   const sources = (await api.runs(input.sha)).filter(run => trustedSource(input, run));
   const recent = (a, b) => Date.parse(b.run_started_at) - Date.parse(a.run_started_at) ||
     b.id - a.id || b.run_attempt - a.run_attempt;
@@ -168,22 +172,38 @@ async function scanCandidate(input, api, cache) {
       run.status === 'completed' && Date.parse(run.updated_at) < Date.parse(resolved.run_started_at));
     const pinned = input.source && !superseded;
     let data, failure, unreadable = false;
+    // A failed download consumes time without growing the cache. After
+    // retries, confirm against fresh lists without retrying the same obsolete
+    // attempt indefinitely. Never suppress an unresolved or changed run.
+    const key = JSON.stringify([run.id, run.run_attempt, run.updated_at, run.conclusion]);
+    let requested = false;
+    const read = async () => {
+      if (requested) scan.retried = true;
+      requested = true;
+      let report, error;
+      try { report = await api.report(run, cache); } catch (e) { error = e; }
+      if (resolved && Date.parse(api.reportTime?.(report)) < Date.parse(resolved.run_started_at)) superseded = true;
+      if (!superseded && api.receipts && run.path === '.github/workflows/ci.yml' &&
+          (!report || hostEvidence(input, run, report) === 'retest')) {
+        failure = await earlyFailure(run, api, cache);
+        if (failure) return null;
+      }
+      if (error) throw error;
+      if (pinned && !report && run.conclusion === 'failure') throw new Error('Missing failed CI report');
+      return report;
+    };
     try {
-      data = await retry(async () => {
-        let report, error;
-        try { report = await api.report(run, cache); } catch (e) { error = e; }
-        if (resolved && Date.parse(api.reportTime?.(report)) < Date.parse(resolved.run_started_at)) superseded = true;
-        if (!superseded && api.receipts && run.path === '.github/workflows/ci.yml' &&
-            (!report || hostEvidence(input, run, report) === 'retest')) {
-          failure = await earlyFailure(run, api, cache);
-          if (failure) return null;
-        }
-        if (error) throw error;
-        if (pinned && !report && run.conclusion === 'failure') throw new Error('Missing failed CI report');
-        return report;
-      }, 300);
+      if (!(confirming && superseded && scan.unavailable.has(key))) {
+        // The last pass still checks individual receipts. A missing unpinned
+        // report permits a full retest, never reuse on the strength of a retry.
+        data = confirming ? await read() : await retry(read, 300);
+      }
     } catch {
       unreadable = true;
+      if (superseded) {
+        scan.unavailable.add(key);
+        scan.retried = true;
+      }
     }
     if (!data && !unreadable && String(run.id) === input.releaseRun && input.source !== run.id + '/' + run.run_attempt) continue;
     const result = decision(input, run, data);

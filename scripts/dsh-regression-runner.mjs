@@ -9,7 +9,7 @@ import { connector, host, requirements } from './check-dsh-hosts.mjs';
 import { readTap } from './dsh-tap.mjs';
 import { groupsFor, integrityOf } from './dsh-host-plan.mjs';
 import semver from 'semver';
-import { legacyParts, smartParts } from './dsh-legacy-result.mjs';
+import { legacyParts, smartParts, workspaceParts } from './dsh-legacy-result.mjs';
 
 const repo = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -21,7 +21,7 @@ const suites = {
     required: ['real DSH first tool declaration', 'real DSH updates project and activated tools on root changes and JSONL resume',
       'real DSH never sends revoked declarations', 'real DSH keeps explicit ownership for nested and shared roots'] },
   json: { files: ['plugin-flow', 'session-storage'], pattern: 'session allowlist|: DSH JSON$|\\(dsh\\)$',
-    minimum: 145, required: ['session allowlist', 'startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
+    minimum: 145, required: ['session allowlist stops root clients before retiring guards in the installed Cordis loader', 'startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
       'shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON',
       'session write lock: concurrent Hosts recover after a writer exits (dsh)'] },
   web: { files: ['web-dsh-host'], pattern: 'DSH Connection admits', minimum: 1,
@@ -78,7 +78,7 @@ export function checkoutContent(candidate) {
 
 export function componentsFor(row) {
   const names = ['app-boot', 'tools', 'scope', 'mcp-client', row.native ?? 'tool-registry-native'];
-  if (row.groups.includes('workspace')) names.push('workspace', 'agent-loop', 'storage-domain', 'storage-json', 'llm');
+  if (row.groups.includes('workspace')) names.push(...workspaceParts(row.version));
   if (row.groups.includes('web')) {
     names.push('client-connection');
     if (row.separateAuth !== false) names.push('host-authentication-token');
@@ -88,7 +88,9 @@ export function componentsFor(row) {
 
 function requiredParts(item) {
   if (['smart', 'injection', 'visibility'].includes(item.groups[0])) return legacyParts(item.groups[0], item.version);
-  return Object.fromEntries(componentsFor(item).map(part => ['dsh-' + part, item.version]));
+  const parts = Object.fromEntries(componentsFor(item).map(part => ['dsh-' + part, item.version]));
+  if (item.groups.includes('json') && item.loader) parts['cordis-plugin-loader'] = item.loader;
+  return parts;
 }
 
 export function bindComponents(scan, lookup, monitor = false) {
@@ -114,7 +116,10 @@ export async function componentPlan(scan, read, monitor = false) {
   const items = monitor ? scan.hosts : [...scan.hosts, ...scan.legacy];
   const parts = new Set(items.flatMap(item => Object.keys(requiredParts(item))));
   for (const part of ['cordis', 'dsh-tool-executor-native']) parts.add(part);
-  if (!monitor) for (const part of Object.keys(smartParts(''))) parts.add(part);
+  if (items.some(item => item.groups.includes('json'))) parts.add('cordis-plugin-loader');
+  for (const item of items) if (item.groups[0] === 'smart') {
+    for (const part of Object.keys(smartParts(item.version))) parts.add(part);
+  }
   const indexes = new Map();
   await Promise.all([...parts].map(async part => {
     const name = '@deepseek-ai/' + part;
@@ -130,7 +135,15 @@ export async function componentPlan(scan, read, monitor = false) {
     if (item.groups[0] === 'smart') return { ...item, cordis };
     const native = lookup(host + '-tool-registry-native', item.version) ? 'tool-registry-native' : 'tool-executor-native';
     const separateAuth = item.groups.includes('web') && !!lookup(host + '-host-authentication-token', item.version);
-    return { ...item, cordis, native, separateAuth };
+    const resolved = { ...item, cordis, native, separateAuth };
+    if (item.groups.includes('json')) {
+      const range = scan.loaderRanges?.[item.version];
+      const versions = Object.keys(indexes.get('@deepseek-ai/cordis-plugin-loader'));
+      const loader = range && semver.maxSatisfying(versions, range);
+      if (!loader) throw new Error('Cannot resolve isolated Cordis plugin loader for DSH ' + item.version);
+      resolved.loader = loader;
+    }
+    return resolved;
   };
   return bindComponents({ ...scan, hosts: scan.hosts.map(resolve), matrix: scan.matrix.map(resolve),
     legacy: monitor ? scan.legacy : scan.legacy.map(resolve) }, lookup, monitor);

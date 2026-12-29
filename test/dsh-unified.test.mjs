@@ -374,9 +374,9 @@ function alertHarness(kind, state = 'open') {
   const latest = { ...published, version: '0.2.998', engines: { dsh: '<' + added } };
   const packages = { latest, next: published };
   const rejected = planRun({ scan, run, candidate: pkg, suite: 'a', packages }).rejected;
-  return { issue, comments, rejected,
+  return { issue, comments, rejected, github,
     refuse: () => monitor.notifyAdmission({ ...args, rejected, read: async label => packages[label] }),
-    check: entry => monitor.reconcileAlert({ ...args, kind, entry, since: 1, now: 45, runId: 10 }) };
+    check: (entry, now = 45) => monitor.reconcileAlert({ ...args, kind, entry, since: 1, now, runId: 10 }) };
 }
 
 const both = { latest: published, next: published };
@@ -432,4 +432,65 @@ test('empty missing or incomplete market rows are not recovery after checkpoint 
     reports[added].china = ok;
     assert.equal(await h.check(observe(hosts, missing)), 'closed');
   }
+});
+
+test('a lost checkpoint cannot clear a notified rejection on rollback without a later pass', async () => {
+  const previous = summarize(plan, receipts(plan), both);
+  const later = { ...run, number: run.number + 2, id: '73' };
+  for (const status of ['open', 'closed']) {
+    const h = alertHarness('host', status);
+    await h.refuse();
+    const rollback = planRun({ run: later, candidate: pkg, scan, previous, packages: both, suite: 'a' });
+    assert.equal(rollback.rows.length, 0);
+    assert.equal(await h.check(green(rollback)), 'pending');
+    assert.equal(h.issue.state, 'open');
+    const retry = Object.fromEntries(await monitor.pendingAdmissions({ github: h.github, repo: {} }));
+    const verified = planRun({ run: later, candidate: pkg, scan,
+      previous: { ...previous, retry }, packages: both, suite: 'a' });
+    assert.deepEqual(verified.rows.map(r => [r.labels, r.version, r.os]), [
+      [['latest'], added, 'ubuntu-latest'], [['latest'], added, 'windows-latest']]);
+    assert.equal(await h.check(green(verified)), 'closed');
+    assert.deepEqual(await monitor.pendingAdmissions({ github: h.github, repo: {} }), []);
+  }
+  assert.match(read('.github/workflows/dsh-monitor.yml'), /await pendingAdmissions\(/);
+});
+
+test('alternating admission and outage notices deduplicate independently until recovery', async () => {
+  const h = alertHarness('host');
+  const lost = { at: 0, snapshot: null, failed: true };
+  for (let i = 0; i < 3; i++) {
+    await h.refuse();
+    await h.check(lost);
+  }
+  assert.equal(h.comments.length, 2);
+  assert.equal(await h.check(lost, 13 * 3600_000), 'pending');
+  assert.equal(await h.refuse(), 'quiet');
+  assert.equal(await h.check(lost, 25 * 3600_000), 'pending');
+  assert.equal(await h.check(green(plan)), 'closed');
+  assert.equal(await h.refuse(), 'updated');
+});
+
+test('a partial rollback rechecks only the missing platform for the same pending refusal', async () => {
+  const h = alertHarness('host');
+  await h.refuse();
+  const retry = Object.fromEntries(await monitor.pendingAdmissions({ github: h.github, repo: {} }));
+  const after = (previous, number) => planRun({ run: { ...run, id: String(number), number },
+    candidate: pkg, scan, previous: { ...previous, retry }, packages: both, suite: 'a' });
+  const first = after(summarize(plan, receipts(plan), both), 10);
+  const partial = summarize(first, receipts(first).slice(0, 1), both, 'failure');
+  assert.equal(await h.check(monitor.regressionEntry(first, partial, null, 50)), 'pending');
+  const next = after(partial, 11);
+  assert.deepEqual(next.rows.map(r => r.os), ['windows-latest']);
+  assert.equal(await h.check(green(next)), 'closed');
+});
+
+test('pending final notices containing a refusal do not repeat the early alert', async () => {
+  const h = alertHarness('host');
+  const lost = { at: 0, failed: true, pending: { ...green(plan).snapshot,
+    faults: h.rejected.map(({ key, target }) => ({ key, target, groups: ['admission'] })) } };
+  for (let i = 0; i < 3; i++) {
+    await h.refuse();
+    await h.check(lost);
+  }
+  assert.equal(h.comments.length, 2);
 });

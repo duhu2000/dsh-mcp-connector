@@ -288,21 +288,26 @@ export function regressionEntry(plan, state, previous, now = Date.now()) {
     else current.groups = [...new Set([...fault.groups, ...current.groups])];
   }
   hostFacts(snapshot);
+  // An old success can describe current coverage but cannot prove recovery
+  // from a refusal announced after the last durable checkpoint.
+  const checked = {};
   const coverage = {};
-  for (const [key, { pass, fault }] of Object.entries(state.slots ?? {})) {
+  for (const [key, { pass, fault, notice, source }] of Object.entries(state.slots ?? {})) {
     const [label, version] = key.split('/');
     if (!pass || fault || !plan.hosts.some(h => h.version === version && h.integrity === pass.integrity)) continue;
     if (label !== 'main' && !isDeepStrictEqual(plan.channels[label], pass.target)) continue;
     coverage[key] = pass.groups;
+    if (isDeepStrictEqual(source, plan.run)) checked[key] = true;
+    else if (notice) checked[key] = notice;
   }
-  if (complete) return { at: now, failed: false, snapshot, coverage };
+  if (complete) return { at: now, failed: false, snapshot, coverage, checked };
   // Keep the last complete time. Clear only findings whose exact slot passed.
   let retained = previous?.snapshot ?? null;
   if (retained?.faults) {
     retained = { ...retained, faults: retained.faults.filter(({ key }) => !state.slots?.[key]?.pass) };
   }
   return { at: previous?.at ?? 0, failed: true, snapshot: retained,
-    discovery: facts, pending: snapshot, partial: previous?.partial, coverage };
+    discovery: facts, pending: snapshot, partial: previous?.partial, coverage, checked };
 }
 
 export function observeHost({ previous, snapshot, result, since, now = Date.now() }) {
@@ -399,6 +404,13 @@ export function prepareMonitor({ core, savePrevious, history, directory, downloa
     const gap = ageWarning(kind, previous?.[kind], since, now);
     if (gap) core.warning('补查前：' + gap);
   }
+  if (previous?.regression && history.admissions?.length) {
+    previous.regression.retry = Object.fromEntries(history.admissions);
+    if (history.admissions.some(([key, notice]) => {
+      const slot = previous.regression.slots?.[key];
+      return slot?.pass && slot.notice !== notice;
+    })) recheck.host = true;
+  }
   const plan = planMonitor({ previous, event, upstream, now, recheck, log: message => core.info(message) });
   core.info(JSON.stringify({ host: plan.host, market: plan.market, lastHost: previous?.host.at, lastMarket: previous?.market.at }));
   // Keep the potentially large per-host checkpoint in a file, never in an environment variable.
@@ -470,7 +482,7 @@ export function recordMonitor({ env, directory, now = Date.now(), plan, regressi
 // subscribers see the transition without a duplicate issue.
 // Old bot findings can veto recovery after checkpoint loss. Never copy
 // arbitrary Issue text into a new notification or treat it as a pass.
-function missingCoverage(host, entry, body) {
+function missingCoverage(host, entry, body, notices) {
   if (host) {
     const pattern = /^(?:- )?(main|latest|next) (\S+) · DSH (\S+) · ((?:windows|ubuntu)-latest) · ([a-z, ]+)/gm;
     const faults = [...entry.snapshot?.faults ?? [], ...entry.pending?.faults ?? []];
@@ -478,7 +490,9 @@ function missingCoverage(host, entry, body) {
       const key = [label, version, os].join('/');
       const checked = entry.coverage?.[key];
       for (const group of groups.split(', ')) {
-        if (checked?.includes(group) || group === 'admission' && checked?.includes('base')) continue;
+        const verified = entry.checked?.[key];
+        if (group === 'admission' ? checked?.includes('base') && verified &&
+          (verified === true || verified === notices.get(key)) : checked?.includes(group)) continue;
         if (!faults.some(f => f.key === key && f.target.version === target && f.groups.includes(group))) return true;
       }
     }
@@ -522,6 +536,46 @@ export async function notifyAdmission({ github, repo, rejected, runId, read = cu
     entry: { admissionOnly: true, snapshot, at: now, failed: false } });
 }
 
+function pendingNotices(comments) {
+  const boundary = comments.findLastIndex(c => /^(?:检查结果有变化。|宿主检查正常。|市场默认搜索检查已恢复正常。)/.test(c.body));
+  return comments.slice(boundary + 1).filter(c => c.body?.startsWith('<!-- dsh-monitor-pending -->\n'));
+}
+
+// Only bot-owned outstanding refusals can invalidate old passes. Never pass
+// Issue text to the matrix or use an Issue as positive evidence.
+export async function pendingAdmissions({ github, repo }) {
+  const issues = github.rest.issues;
+  const list = await github.paginate(issues.listForRepo, { ...repo, creator: bot, state: 'open', per_page: 100 });
+  const issue = list.find(i => !i.pull_request && i.state === 'open' && i.user?.login === bot &&
+    i.body?.startsWith('<!-- dsh-connector-host-alert-v1 -->\n'));
+  if (!issue) return [];
+  const comments = await github.paginate(issues.listComments, { ...repo, issue_number: issue.number, per_page: 100 });
+  const pending = pendingNotices(comments.filter(c => c.user?.login === bot));
+  return [...admissionNotices(issue, pending)];
+}
+
+function earlyNotice(body) {
+  const lines = body.split('\n').filter(line => line.startsWith('- '));
+  return lines.length > 0 && lines.every(line => line.endsWith(' · admission'));
+}
+
+// Match a pass to the exact refusal it followed, even if the other platform
+// is still pending. A later incident cannot borrow that pass.
+function admissionNotices(issue, pending) {
+  const notices = new Map();
+  for (const { body, id } of [issue, ...pending]) {
+    if (!body) continue;
+    const run = body.match(/\/actions\/runs\/(\d+)/)?.[1];
+    for (const [line, label, version, os] of body.matchAll(/^- (main|latest|next) \S+ · DSH ([\w.+-]+) · ((?:windows|ubuntu)-latest) · admission$/gm)) {
+      const key = [label, version, os].join('/');
+      if (!notices.has(key) || earlyNotice(body)) {
+        notices.set(key, createHash('sha256').update([id, run, line].join('/')).digest('hex'));
+      }
+    }
+  }
+  return notices;
+}
+
 export async function reconcileAlert({ github, repo, kind, entry, since, runId, now = Date.now() }) {
   if (!/^\d+$/.test(String(runId)) || !['host', 'market'].includes(kind)) throw new Error('Invalid alert');
   const host = kind === 'host';
@@ -543,16 +597,16 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
   // consider this bot's outstanding notices after its last reconciliation.
   const comments = existing?.state === 'open' && issues.listComments
     ? (await github.paginate(issues.listComments, { ...issue, per_page: 100 })).filter(c => c.user?.login === bot) : [];
-  const boundary = comments.findLastIndex(c => /^(?:检查结果有变化。|宿主检查正常。|市场默认搜索检查已恢复正常。)/.test(c.body));
-  const pending = comments.slice(boundary + 1).filter(c => c.body?.startsWith('<!-- dsh-monitor-pending -->\n'));
+  const pending = pendingNotices(comments);
   const outstanding = [existing?.body, ...pending.map(c => c.body)].join('\n');
-  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, outstanding) ||
+  const lacksEvidence = entry.admissionOnly || missingCoverage(host, entry, outstanding, host && admissionNotices(existing ?? {}, pending)) ||
     entry.failed && (!entry.at || entry.historyGap) ||
     host && entry.metadataOnly && / · DSH [^\n]+ · (?:windows|ubuntu)-latest · /.test(outstanding);
   if (existing?.state === 'open' && lacksEvidence) {
     const message = '<!-- dsh-monitor-pending -->\n暂未完成复核，保留原有故障。\n' +
       lines.map(line => '- ' + line).join('\n') + '\n\n';
-    const last = comments.at(-1);
+    // Early admission and final collection notices may alternate indefinitely.
+    const last = pending.findLast(c => earlyNotice(c.body) === Boolean(entry.admissionOnly));
     if (last?.body?.startsWith(message)) return 'quiet';
     await issues.createComment({ ...issue, body: message + link });
     return 'pending';
@@ -581,7 +635,7 @@ export async function reconcileAlert({ github, repo, kind, entry, since, runId, 
     const current = lines.map(line => '- ' + line);
     const added = current.filter(line => !previous.includes(line));
     if (added.length && previous.every(line => current.includes(line)) && added.every(line => line.endsWith(' · admission'))) {
-      const last = comments.at(-1)?.body;
+      const last = pending.findLast(c => earlyNotice(c.body))?.body;
       announced = last?.startsWith('<!-- dsh-monitor-pending -->\n') && added.every(line => last.split('\n').includes(line));
     }
   }

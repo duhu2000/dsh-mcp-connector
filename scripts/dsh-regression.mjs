@@ -39,6 +39,10 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
   }
   const slots = { ...prior?.slots };
   // A partial or recovered checkpoint may retain faults but cannot grant passes.
+  const retry = prior?.retry ?? {};
+  for (const [key, notice] of Object.entries(retry)) {
+    if (slots[key]?.pass && slots[key].notice !== notice) delete slots[key];
+  }
   if (prior?.recheck) for (const [key, slot] of Object.entries(slots)) slots[key] = { fault: slot.fault };
   const errors = [...scan.errors];
   const rows = [];
@@ -82,7 +86,7 @@ export function planRun({ scan, candidate, run, packages = {}, previous, suite, 
     if (proof && !rechecks.includes(h.version) && proof.integrity === h.integrity && proof.suite === suite &&
         same(proof.componentDigests, h.componentDigests) && same(proof.groups, h.groups)) reviews[h.version] = proof;
   }
-  return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog, ...(monitor && { reviews }),
+  return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog, ...(monitor && { reviews, retry }),
     hostChannels: scan.channels, hosts: scan.hosts, legacy: scan.legacy, review: scan.review, suite };
 }
 
@@ -97,6 +101,14 @@ function verify(row, report) {
     r.ok !== false && (r.ok !== true || !checkCases(r.group, row.version, r.names)));
   if (failed.length) return { status: 'failed', groups: failed.map(r => r.group), ...(incomplete && { incomplete }) };
   return { status: incomplete ? 'incomplete' : 'passed' };
+}
+
+// A known failure on a different host does not invalidate a full catalog
+// observation here. Unknown matrix errors and missing evidence still do.
+export function reviewable({ ok, errors, faults }, version) {
+  if (ok) return true;
+  if (!faults?.length || faults.some(f => f.key.split('/')[1] === version)) return false;
+  return errors.every(e => e === 'Matrix failure' || faults.some(f => e === 'Unverified ' + f.key));
 }
 
 export function summarize(plan, reports, packages = {}, matrixStatus = 'success') {
@@ -138,6 +150,7 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
         slots[key] = { fault: slots[key]?.fault };
       } else if (outcome.status === 'passed') {
         slots[key] = { pass: identity(row), source: run };
+        if (monitor && plan.retry?.[key]) slots[key].notice = plan.retry[key];
       } else {
         const prior = slots[key]?.fault;
         const keep = outcome.incomplete && same(prior?.target, row.target) ? prior.groups : [];
@@ -170,7 +183,8 @@ export function summarize(plan, reports, packages = {}, matrixStatus = 'success'
   const reviews = { ...plan.reviews };
   // A catalog review survives unrelated incremental package checks. Only
   // a complete observation in this attempt may create or replace one.
-  if (monitor && ok) for (const { version, integrity, groups, componentDigests } of plan.hosts) {
+  if (monitor) for (const { version, integrity, groups, componentDigests } of plan.hosts) {
+    if (!reviewable({ ok, errors, faults }, version)) continue;
     const full = platforms.every(os => expected.every(label => {
       const key = [label, version, os].join('/');
       return seen.has(key) && same(slots[key]?.source, run) && slots[key].pass?.integrity === integrity;

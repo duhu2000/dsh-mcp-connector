@@ -46,6 +46,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      issues: read
     outputs:
       host: ${{ steps.plan.outputs.host }}
       market: ${{ steps.plan.outputs.market }}
@@ -66,8 +67,14 @@ jobs:
         with:
           script: |
             const { pathToFileURL } = require('node:url')
-            const { findHistory } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const { findHistory, pendingAdmissions } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
             const history = await findHistory({ github, repo: context.repo, repositoryId: context.payload.repository.id })
+            try {
+              history.admissions = await pendingAdmissions({ github, repo: context.repo })
+            } catch {
+              core.warning('Cannot check pending host notices. Rechecking all hosts.')
+              history.unavailable = true
+            }
             history.candidates.forEach(({ id, runId }, index) => {
               core.setOutput('artifact' + index, String(id))
               core.setOutput('run' + index, String(runId))
