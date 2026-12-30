@@ -38,9 +38,9 @@ function makeLoader({ onCreate, onUpdate } = {}) {
   const entries = new Map();
   return {
     entries,
-    async create({ id, name, config, disabled }) {
+    async create({ id, name, config, disabled, inject }) {
       await onCreate?.({ id, name, config, disabled });
-      entries.set(id, { id, name, options: { config }, disabled });
+      entries.set(id, { id, name, options: { config, ...(inject && { inject }) }, disabled });
     },
     async update(id, patch) {
       const e = entries.get(id);
@@ -121,14 +121,14 @@ function makePluginContext({ shared, loaderHooks, workspaces, withWeb = false } 
       webRuntime: {}, webServer: { register(route) { routes.set(route.path, route.handler); return () => routes.delete(route.path); } },
     });
   };
-  async function webCall(method, params = {}) {
+  async function webCall(method, params = {}, handler = routes.get('/mcp-connector/api')) {
     const req = { method: 'POST', headers: { host: '127.0.0.1', origin: 'http://127.0.0.1' }, socket: { remoteAddress: '127.0.0.1' },
       async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ method, params })); } };
     let output;
-    await routes.get('/mcp-connector/api')(req, { writeHead() {}, end(body) { output = JSON.parse(body); } });
+    await handler(req, { writeHead() {}, end(body) { output = JSON.parse(body); } });
     return output;
   }
-  return { ctx, loader, tools, domain, tables, logs, disposers, webCall, legacyConnection };
+  return { ctx, loader, tools, domain, tables, logs, disposers, webCall, routes, legacyConnection };
 }
 
 function baseConfig(overrides = {}) {
@@ -5789,6 +5789,222 @@ test('重连保留记录，串行处理停用，并安全报告 provision 失败
     assert.equal((await tables.get('connections').get(key)).enabled, true);
   } finally { disposers.forEach((dispose) => dispose()); }
 });
+
+async function reconnectFixture(t, { loaderHooks, transport = 'stdio', bindLifetime = false } = {}) {
+  const host = makePluginContext({ withWeb: true, loaderHooks });
+  if (bindLifetime) host.ctx.provide = () => {};
+  const dispose = async () => { for (const fn of host.disposers.splice(0).reverse()) await fn(); };
+  t.after(dispose);
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig({ locale: 'en' }));
+  const serverName = 'reconnect-test';
+  const configured = await host.webCall('configure', transport === 'stdio'
+    ? { name: 'Reconnect', serverName, transport, command: 'node', args: ['first.js'] }
+    : { name: 'Reconnect', serverName, url: 'https://reconnect.example.test/mcp', authMode: 'none' });
+  assert.equal(configured.ok, true, configured.message);
+  const { key } = configured.detail;
+  const handler = host.routes.get('/mcp-connector/api');
+  const { execute: toolReconnect } = host.tools.defs.get('mcp_connector_reconnect');
+  return { ...host, dispose, key, serverName,
+    status: async () => (await host.webCall('status', {}, handler)).detail.items.find(row => row.key === key),
+    panelReconnect: () => host.webCall('reconnect', { key }), toolReconnect: () => toolReconnect({ key }),
+    entry: () => host.loader.entries.get(`mcp-${key}`) };
+}
+
+for (const [firstEntry, next] of [
+  ['panel', 'panel'], ['panel', 'tool'], ['tool', 'panel'],
+  ['panel', 'edit'], ['panel', 'disable'], ['panel', 'disconnect'],
+]) {
+  test(`#442 reconnect preserves the same-key queue: ${firstEntry} then ${next}`, { timeout: 5000 }, async t => {
+    const blocked = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const updates = [];
+    const host = await reconnectFixture(t, { loaderHooks: { async onUpdate({ patch }) {
+      updates.push({ disabled: patch.disabled, args: patch.config?.args });
+      if (updates.length === 1) { started.resolve(); await blocked.promise; }
+    } } });
+    host.tools.register({ name: `mcp__${host.serverName}__lookup`, parameters: {} });
+    const { key } = host;
+    const document = JSON.parse((await host.webCall('editableConnectionConfig', { key })).detail.json);
+    document.connections[0].args = ['second.js'];
+    const first = firstEntry === 'panel' ? host.panelReconnect() : host.toolReconnect();
+    let other, last;
+    try {
+      await started.promise;
+      if (next === 'panel') other = host.panelReconnect();
+      else if (next === 'tool') other = host.toolReconnect();
+      else {
+        other = next === 'edit' ? host.webCall('reconfigureConnection', { key, json: JSON.stringify(document) })
+          : next === 'disable' ? host.webCall('setEnabled', { key, enabled: false }) : host.webCall('disconnect', { key });
+        last = host.panelReconnect();
+      }
+      // Let the panel requests enter the API queue before unblocking the first action.
+      await new Promise(resolve => setImmediate(resolve));
+    } finally { blocked.resolve(); }
+    const [reconnected, intervening, subsequent] = await Promise.all([first, other, last]);
+    assert.equal(reconnected.ok, true, reconnected.message);
+    if (!last) {
+      assert.deepEqual(updates.map(update => update.disabled), [true, false]);
+      assert.equal(intervening.ok, false);
+      assert.equal(intervening.detail.kind, 'reconnect-in-progress');
+    } else {
+      assert.equal(intervening.ok, true, intervening.message);
+      if (next === 'edit') {
+        assert.equal(subsequent.ok, true, subsequent.message);
+        assert.deepEqual(updates[1].args, ['first.js']);
+        assert.deepEqual(updates.slice(-2), [{ disabled: true, args: undefined }, { disabled: false, args: ['second.js'] }]);
+        assert.deepEqual(host.entry().options.config.args, ['second.js']);
+      } else {
+        assert.equal(subsequent.ok, false);
+        assert.match(subsequent.message, next === 'disable' ? /disabled/ : /does not exist/);
+        assert.deepEqual(updates.map(update => update.disabled), next === 'disable' ? [true, false, true] : [true, false]);
+        if (next === 'disable') assert.equal(host.entry().disabled, true);
+        else assert.equal(host.entry(), undefined);
+      }
+    }
+  });
+}
+
+test('#442 reconnect stops waiting for stdio registration after unload', { timeout: 5000 }, async t => {
+  const host = await reconnectFixture(t, { bindLifetime: true });
+  const before = await host.status();
+  assert.notEqual(before.connectionState, 'healthy');
+  const firstPoll = Promise.withResolvers();
+  let reads = 0;
+  const schemas = host.tools.schemas.bind(host.tools);
+  host.tools.schemas = () => { reads++; firstPoll.resolve(); return schemas(); };
+  const reconnecting = host.panelReconnect();
+  await firstPoll.promise;
+  await host.dispose();
+  assert.equal(host.loader.entries.size, 0);
+  // The retired Host could still report a late registration on the next poll.
+  host.tools.register({ name: `mcp__${host.serverName}__late`, parameters: {} });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  const result = await reconnecting;
+  assert.equal(result.ok, false);
+  assert.match(result.message, /unloaded/i);
+  assert.equal(reads, 1, 'must not poll the retired registry or discover tools again');
+  assert.deepEqual(await host.status(), before, 'must not overwrite the health observation');
+  assert.equal(host.tables.get('tool_catalog').entries().next().done, true);
+});
+
+for (const step of ['disable', 'provision']) {
+  test(`#442 reconnect stops after unload during ${step}`, { timeout: 5000 }, async t => {
+    const started = Promise.withResolvers();
+    const blocked = Promise.withResolvers();
+    const updates = [];
+    let reconnectStarted = false;
+    let creates = 0;
+    const host = await reconnectFixture(t, { bindLifetime: true, loaderHooks: {
+      onCreate() { if (reconnectStarted) creates++; },
+      async onUpdate({ patch }) {
+        if (!reconnectStarted) return;
+        updates.push(patch.disabled);
+        if (patch.disabled === (step === 'disable')) { started.resolve(); await blocked.promise; }
+      },
+    } });
+    const before = await host.status();
+    assert.notEqual(before.connectionState, 'healthy');
+    const schemas = t.mock.method(host.tools, 'schemas');
+    reconnectStarted = true;
+    const reconnecting = host.panelReconnect();
+    try {
+      await started.promise;
+      await host.dispose();
+      assert.equal(host.loader.entries.size, 0);
+      host.tools.register({ name: `mcp__${host.serverName}__late`, parameters: {} });
+    } finally { blocked.resolve(); }
+    const result = await reconnecting;
+    assert.equal(result.ok, false);
+    assert.notEqual(result.detail?.connectionState, 'healthy');
+    assert.match(result.message, /unloaded/i);
+    assert.deepEqual(updates, step === 'disable' ? [true] : [true, false]);
+    assert.equal(creates, 0, 'must not create another Host entry after unload');
+    assert.equal(host.loader.entries.size, 0);
+    assert.equal(schemas.mock.callCount(), 0, 'must not probe registration or discover tools after unload');
+    assert.deepEqual(await host.status(), before, 'must not overwrite the health observation');
+    assert.equal(host.tables.get('tool_catalog').entries().next().done, true);
+  });
+}
+
+for (const interruption of ['unload', 'disabled', 'record replacement']) {
+  test(`#442 reconnect ignores a late HTTP health probe after ${interruption}`, { timeout: 5000 }, async t => {
+    const probe = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const requests = [];
+    let probing = false;
+    mockDiscoveryFetch(t, async request => {
+      requests.push(request.method);
+      if (probing && request.method === 'initialize') { started.resolve(); await probe.promise; }
+    });
+    const host = await reconnectFixture(t, { transport: 'http', bindLifetime: true });
+    await waitFor(() => host.tables.get('tool_catalog').entries().next().value);
+    if (interruption !== 'unload') {
+      // Expose the record published by rename so a change outside the normal
+      // API queue can race the probe.
+      const { ConnectionStore } = await import('../lib/stores.js');
+      const put = ConnectionStore.prototype.put;
+      t.mock.method(ConnectionStore.prototype, 'put', async function (record) {
+        await put.call(this, record);
+        return this.get(record.key);
+      });
+    }
+    const renamed = await host.webCall('renameConnection', { key: host.key, name: 'Before probe' });
+    assert.equal(renamed.ok, true, renamed.message);
+    const before = await host.status();
+    assert.notEqual(before.connectionState, 'healthy');
+    let connections, capture, oldRecord;
+    if (interruption === 'record replacement') {
+      oldRecord = await host.tables.get('connections').get(host.key);
+      const get = Map.prototype.get;
+      // Capture the live map from reconnect's read, not from the fake table.
+      capture = t.mock.method(Map.prototype, 'get', function (key) {
+        const value = get.call(this, key);
+        if (key === host.key && value === oldRecord) connections ??= this;
+        return value;
+      });
+    }
+    requests.length = 0;
+    probing = true;
+    const reconnecting = host.toolReconnect();
+    const healthWrites = [];
+    let expected;
+    try {
+      await started.promise;
+      if (interruption === 'unload') {
+        await host.dispose();
+        assert.equal(host.loader.entries.size, 0);
+      } else if (interruption === 'disabled') {
+        const row = await host.tables.get('connections').get(host.key);
+        row.enabled = false;
+        assert.equal((await host.status()).connectionState, 'disabled');
+      } else {
+        capture.mock.restore();
+        assert.ok(connections, 'must capture the live connection map');
+        connections.set(host.key, { ...oldRecord, name: 'Replacement' });
+        const replacement = await host.status();
+        assert.equal(replacement.name, 'Replacement', 'status must read the new in-memory record');
+        assert.equal(replacement.enabled, true, 'must invalidate by identity, not by disabling');
+        const set = Map.prototype.set;
+        t.mock.method(Map.prototype, 'set', function (key, value) {
+          if ((key === oldRecord.connectorId && value?.connectionState) || (key === host.key && value?.record === oldRecord && value.summary)) {
+            healthWrites.push(key);
+          }
+          return set.call(this, key, value);
+        });
+      }
+      expected = await host.status();
+    } finally { probe.resolve(); }
+    const result = await reconnecting;
+    assert.equal(result.ok, false);
+    assert.notEqual(result.detail?.connectionState, 'healthy');
+    assert.match(result.message, interruption === 'unload' ? /unloaded/i : /configuration changed/i);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.deepEqual(requests, ['initialize'], 'must not trigger a follow-up discovery');
+    assert.deepEqual(await host.status(), expected, 'must not overwrite the health observation');
+    assert.deepEqual(healthWrites, [], 'must not write a health cache entry for the retired record');
+  });
+}
 
 test('stdio 市场连接、自定义配置与 JSON 导入均透传给 dsh-mcp-client', { timeout: 15000 }, async () => {
   const httpServer = createServer(async (req, res) => {
