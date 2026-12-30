@@ -228,23 +228,32 @@ test('B1 wake coalesces single-flight and B2 stop enforces fail-closed guards', 
     assert.equal(blockedPersistent.reason, 'persistent-mode');
     rec.processMode = 'on-demand';
 
-    // Unconfirmed verifyStopped stays unknown
-    verifyResult = false;
-    const unconfirmed = await ctrl.stop('srv');
-    assert.equal(unconfirmed.ok, false);
-    assert.equal(unconfirmed.unconfirmed, true);
-    assert.equal(ctrl.statusOf('srv').state, 'unknown');
-
-    // disableEntry throw marks failed honestly
-    verifyResult = true;
+    // A disable exception is not a completed stop.
     disableError = new Error('boom');
     const failed = await ctrl.stop('srv');
     assert.equal(failed.ok, false);
     assert.equal(failed.reason, 'stop-failed');
     assert.equal(ctrl.statusOf('srv').state, 'failed');
 
+    // An explicit negative verification cannot make the connection dormant.
+    disableError = null;
+    verifyResult = false;
+    const unconfirmed = await ctrl.stop('srv');
+    assert.equal(unconfirmed.ok, false);
+    assert.equal(unconfirmed.unconfirmed, true);
+    assert.equal(unconfirmed.state, 'unverified');
+    assert.equal(unconfirmed.verified, false);
+    assert.equal(unconfirmed.processReleased, false);
+    assert.equal(ctrl.statusOf('srv').state, 'unverified');
+
+    // A failing retry cannot remove the guard against restarting.
+    disableError = new Error('retry failed');
+    assert.equal((await ctrl.stop('srv')).reason, 'stop-failed');
+    assert.equal(ctrl.statusOf('srv').state, 'unverified');
+
     // Clean confirmed stop returns to deferred; HTTP has no local process to free.
     disableError = null;
+    verifyResult = true;
     const stopped = await ctrl.stop('srv');
     assert.equal(stopped.ok, true);
     assert.equal(stopped.state, 'deferred');
@@ -253,6 +262,43 @@ test('B1 wake coalesces single-flight and B2 stop enforces fail-closed guards', 
     assert.equal(ctrl.isDeferred('srv'), true);
   } finally {
     ctrl.dispose();
+  }
+});
+
+test('manual stop and idle reclaim fail closed without explicit in-flight coverage', async (t) => {
+  const rec = { key: 'unproven', serverName: 'unproven', transport: 'streamable-http', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const cases = [
+    ['missing count', () => ({ activeSessions: 0 })],
+    ['null count', () => ({ activeSessions: 0, inFlight: null })],
+    ['partial signal', () => ({ activeSessions: 0, inFlight: 0, inFlightUnknown: true })],
+    ['exception', () => { throw new Error('consumer data unavailable'); }],
+    ['async result', async () => ({ activeSessions: 0, inFlight: 0 })],
+  ];
+  for (const [name, checkConsumers] of cases) {
+    await t.test(name, async () => {
+      let disables = 0;
+      const ctrl = createLazySpawnController({
+        idleReclaimMs: 30,
+        getLatestRecord: () => rec,
+        getAllRecords: () => [rec],
+        getScopeBinding: () => ({ global: true, projects: [] }),
+        isRecordVisible: () => true,
+        provisionRecord: async () => ({ status: 'mounted' }),
+        checkConsumers,
+        disableEntry: async () => { disables += 1; },
+        verifyStopped: async () => true,
+      });
+      try {
+        assert.equal((await ctrl.wake(rec, { agent: { id: 'a' } })).ok, true);
+        assert.deepEqual(ctrl.notifyConsumersChanged(rec.key), { scheduled: false, reason: 'consumers-unknown' });
+        assert.equal(ctrl.getStatusView(rec).inFlightCalls, null);
+        assert.equal((await ctrl.stop(rec)).reason, 'consumers-unknown');
+        assert.equal((await ctrl.reclaim(rec)).reason, 'consumers-unknown');
+        assert.equal(disables, 0);
+      } finally {
+        ctrl.dispose();
+      }
+    });
   }
 });
 
@@ -282,6 +328,86 @@ test('stop() reports processReleased only for stdio', async () => {
   } finally {
     ctrl.dispose();
   }
+});
+
+test('an idle timer rechecks dispatch coverage at expiry', async () => {
+  const record = { key: 'idle-proof', serverName: 'idle-proof', transport: 'streamable-http', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  let proof = { activeSessions: 0, inFlight: 0 };
+  let disables = 0;
+  const ctrl = createLazySpawnController({
+    idleReclaimMs: 20,
+    getLatestRecord: () => record,
+    getAllRecords: () => [record],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    provisionRecord: async () => ({ status: 'mounted' }),
+    checkConsumers: () => proof,
+    disableEntry: async () => { disables += 1; },
+    verifyStopped: async () => true,
+  });
+  try {
+    assert.equal((await ctrl.wake(record, { agent: { id: 'a' } })).ok, true);
+    assert.equal(ctrl.notifyConsumersChanged(record.key).scheduled, true);
+    proof = { activeSessions: 0, inFlightUnknown: true };
+    await delay(60);
+    assert.equal(ctrl.getStatusView(record).lastBlockReason, 'consumers-unknown');
+    assert.equal(ctrl.getStatusView(record).state, 'mounted');
+    assert.equal(disables, 0);
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('only literal true verifies exit; a cancelled stop cannot overwrite a reconnect', async (t) => {
+  const record = { key: 'stop-proof', serverName: 'stop-proof', transport: 'stdio', enabled: true, injectionMode: 'session', processMode: 'on-demand' };
+  const create = () => createLazySpawnController({
+    getLatestRecord: () => record,
+    getAllRecords: () => [record],
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+  });
+  for (const [name, verifyStopped] of [
+    ['truthy non-boolean', async () => ({ exited: true })],
+    ['verification timeout', async () => { throw new DOMException('Exit attestation timed out', 'TimeoutError'); }],
+  ]) {
+    await t.test(name, async () => {
+      const ctrl = create();
+      try {
+        const result = await ctrl.stop(record, { verifyStopped });
+        assert.equal(result.state, 'unverified');
+        assert.equal(result.verified, false);
+        assert.equal(result.processReleased, false);
+        assert.equal(ctrl.beginTransition(record.key).reason, 'stop-unconfirmed');
+      } finally { ctrl.dispose(); }
+    });
+  }
+  await t.test('forgotten during verification, then reconnected', async () => {
+    const ctrl = create();
+    let entered;
+    let releaseProof;
+    const enteredPromise = new Promise((resolve) => { entered = resolve; });
+    const lateProof = new Promise((resolve) => { releaseProof = resolve; });
+    try {
+      const stop = ctrl.stop(record, { verifyStopped: () => {
+        entered();
+        return lateProof;
+      } });
+      await enteredPromise;
+      assert.equal((await ctrl.reclaim(record)).reason, 'busy');
+      assert.equal(ctrl.beginTransition(record.key).reason, 'transition-in-progress');
+      ctrl.forget(record.key);
+      const reconnect = ctrl.beginTransition(record.key);
+      assert.equal(reconnect.ok, true);
+      ctrl.noteProvisionOutcome(record, { status: 'mounted', expectedEpoch: reconnect.epoch });
+      releaseProof(true);
+      assert.equal((await stop).reason, 'superseded-by-transition');
+      assert.equal(ctrl.statusOf(record.key).state, 'mounted');
+      assert.equal(ctrl.checkTransitionOwnership(record.key, reconnect).ok, true);
+    } finally {
+      releaseProof(false);
+      ctrl.dispose();
+    }
+  });
 });
 
 test('exclusive gate blocks stop while wake is in flight', async () => {
@@ -1027,6 +1153,7 @@ test('getStatusView exposes stopping during stop(), and stop() reports verified/
   };
   let releaseDisable = null;
   let disableEntered = null;
+  let provisions = 0;
   const enteredPromise = new Promise((resolve) => { disableEntered = resolve; });
 
   const ctrlNoVerify = createLazySpawnController({
@@ -1041,7 +1168,8 @@ test('getStatusView exposes stopping during stop(), and stop() reports verified/
       disableEntered();
       await new Promise((resolve) => { releaseDisable = resolve; });
     },
-    provisionRecord: async () => ({ status: 'mounted' }),
+    readRegisteredTools: () => ({ supported: true, tools: [{ name: 'read' }] }),
+    provisionRecord: async () => { provisions += 1; return { status: 'mounted' }; },
   });
   try {
     await ctrlNoVerify.wake(stdioRec, { agent: { id: 'a1' } });
@@ -1056,8 +1184,18 @@ test('getStatusView exposes stopping during stop(), and stop() reports verified/
     releaseDisable();
     const unverifiedStop = await stopPromise;
     assert.equal(unverifiedStop.ok, true);
+    assert.equal(unverifiedStop.state, 'unverified');
     assert.equal(unverifiedStop.verified, false);
     assert.equal(unverifiedStop.processReleased, false);
+    const view = ctrlNoVerify.getStatusView(stdioRec);
+    assert.equal(view.state, 'unverified');
+    assert.equal(view.dormant, false);
+    assert.equal(view.verified, false);
+    assert.equal(view.processReleased, false);
+    assert.equal((await ctrlNoVerify.wake(stdioRec, { agent: { id: 'a1' } })).reason, 'stop-unconfirmed');
+    assert.equal((await ctrlNoVerify.reevaluateRecord(stdioRec)).reason, 'stop-unconfirmed');
+    assert.equal(ctrlNoVerify.beginTransition(stdioRec.key).reason, 'stop-unconfirmed');
+    assert.equal(provisions, 1);
   } finally {
     ctrlNoVerify.dispose();
   }

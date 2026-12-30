@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
+import { createLazySpawnController } from '../lib/lazy-spawn.js';
 import { parseSlashInput, registerSlashMcp } from '../lib/slash-mcp.js';
 
 function createSessionHost(initialNames) {
@@ -189,6 +190,45 @@ function createLifecycleHarness({ records = [], toolNames = [], groups = [], hoo
   };
 }
 
+test('slash-mcp: a stop without exit proof cannot advertise dormancy or wake again', async () => {
+  const record = { ...crmRecord(), transport: 'stdio', processMode: 'on-demand' };
+  let starts = 0;
+  const controller = createLazySpawnController({
+    getLatestRecord: () => record,
+    getAllRecords: () => [record],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isStdioConfirmed: () => true,
+    readRegisteredTools: () => ({ supported: true, tools: [{ name: 'read' }] }),
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: async () => {},
+    provisionRecord: async () => { starts += 1; return { status: 'mounted' }; },
+  });
+  const harness = createLifecycleHarness({
+    records: [record],
+    toolNames: ['mcp__crm__read'],
+    hooks: {
+      stopConnection: controller.stop,
+      getLifecycleStatus: controller.getStatusView,
+      ensureWoken: controller.wake,
+    },
+  });
+  try {
+    assert.equal((await controller.wake(record, { agent: harness.agent })).ok, true);
+    const stop = await harness.run('/mcp stop crm');
+    assert.match(stop.text, /进程退出未验证/);
+    const list = await harness.run('/mcp');
+    assert.match(list.text, /stop-unconfirmed/);
+    assert.doesNotMatch(stop.text + list.text, /休眠|0\s*进程|已释放进程/);
+    const add = await harness.run('/mcp add crm');
+    assert.match(add.text, /stop-unconfirmed/);
+    assert.equal(starts, 1);
+  } finally {
+    harness.dispose();
+    controller.dispose();
+  }
+});
+
 test('slash-mcp: /mcp add wakes sleeping session connections and isolates per-target wake failures', async () => {
   const records = [
     { key: 'k-crm', name: 'CRM', serverName: 'crm', enabled: true, injectionMode: 'session' },
@@ -241,7 +281,7 @@ test('slash-mcp: /mcp stop calls stopConnection, reports blocked results honestl
       stopConnection: async (record, options) => {
         stopCalls.push({ serverName: record.serverName, options });
         if (record.serverName === 'docs') return { ok: false, reason: '仍有 2 个活跃会话' };
-        return { ok: true };
+        return { ok: true, verified: true, processReleased: true };
       },
     },
   });

@@ -6591,6 +6591,52 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
+test('plugin lifecycle refuses manual and idle stop without Host-wide dispatch coverage', async (t) => {
+  const { apply } = await import('../lib/index.js');
+  const disabled = [];
+  const host = makePluginContext({ loaderHooks: {
+    onUpdate: ({ id, patch }) => { if (patch.disabled) disabled.push(id); },
+  } });
+  const { ctx, tools, tables, loader, disposers } = host;
+  t.after(async () => { for (const dispose of disposers.splice(0).reverse()) await dispose(); });
+  tools.restrict = () => () => {};
+  const agent = { id: 'lifecycle-fixture', ctx: { tools } };
+  const listeners = new Set();
+  let command;
+  ctx.inject = (deps, callback) => {
+    if (deps.length !== 1) return;
+    if (deps[0] === 'commands') return callback({ commands: { register(def) { command = def; return () => {}; } } });
+    if (deps[0] === 'agents') return callback({
+      effect: ctx.effect,
+      agents: { list: () => [agent] },
+      on(event) { listeners.add(event); return () => listeners.delete(event); },
+    });
+  };
+  const record = {
+    key: 'unproven', connectorId: 'unproven', kind: 'manual', name: 'Unproven', serverKey: 'main',
+    serverName: 'unproven', transport: 'streamable-http', url: 'https://unproven.example.test/mcp',
+    processMode: 'on-demand', injectionMode: 'session', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  await tables.get('connections').put(record.key, record);
+  tools.register({ name: 'mcp__unproven__read', parameters: { type: 'object' } });
+  await apply(ctx, baseConfig({ persistSecrets: false, lazyIdleReclaimMinutes: 0.001 }));
+  assert.ok(listeners.has('tools/change'), 'a mounted listener is not dispatch evidence');
+  const run = (rawInput) => command.handler({ rawInput, agent });
+  const added = await run('add unproven');
+  assert.equal(added.kind, 'success', added.text);
+  assert.match(added.text, /unproven\(1工具\)/);
+  assert.equal(loader.entries.get('mcp-unproven')?.disabled, false);
+  const dropped = await run('drop unproven');
+  assert.equal(dropped.kind, 'success', dropped.text);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const idleDisables = [...disabled];
+  const stopped = await run('stop unproven');
+  assert.deepEqual(idleDisables, [], 'the idle timer must not disable the connection');
+  assert.equal(stopped.kind, 'error', stopped.text);
+  assert.match(stopped.text, /consumers-unknown/);
+  assert.deepEqual(disabled, [], 'manual stop must not disable the connection');
+});
+
 async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, sessionIdleMinutes, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
