@@ -124,6 +124,7 @@ async function prepare(directory, run) {
     catch { note(['Cannot inspect retained catalogs. Retry conflict review on the next poll.']); }
   }
   const plan = planRun({ scan, candidate, run, pr, previous, packages: channels, suite: suiteId(), rechecks });
+  if (run.mode === 'pr') note(['Isolated PR run for cancellation testing.']);
   if (run.mode !== 'monitor') {
     plan.dependencies = dependencies();
     plan.node = process.versions.node;
@@ -179,9 +180,6 @@ function execute(directory, plan) {
   const report = runRow(row, fixture);
   save(join(env.RUNNER_TEMP, 'report.json'), report);
   if (!report.results.every(r => r.ok)) process.exitCode = 1;
-  if (plan.run.mode === 'pr' && row === plan.rows.find(r => r.os === 'windows-latest')) {
-    assert.fail('Intentional Windows job failure after writing the receipt');
-  }
 }
 
 async function collect(plan) {
