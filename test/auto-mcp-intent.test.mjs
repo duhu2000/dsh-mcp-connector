@@ -84,7 +84,7 @@ test('parses quoted selectors, group aliases, priority, deduplication and cap', 
     { alias: '@scholars abroad', servers: ['pubmed', 'git'] },
     { alias: '@browse', servers: ['scrapling'] },
   ];
-  const text = 'use wiki-local; @browse; @DEV; GROUP:"scholars abroad"; SeRvEr:\'page index\'; use git';
+  const text = 'GROUP:"scholars abroad"; SeRvEr:\'page index\'; @browse; @DEV; server:wiki-local; server:git';
   const result = parseAutoMcpIntent(text, { records, groups, maxTargets: 4 });
   assert.deepEqual(result, {
     matched: true, genericMcpMention: false, ambiguousCandidates: [], truncated: true, reason: 'matched',
@@ -102,20 +102,35 @@ test('parses quoted selectors, group aliases, priority, deduplication and cap', 
   assert.equal(parseAutoMcpIntent('server:git, server:git', { records, maxTargets: 1 }).truncated, false);
 });
 
-test('matches Chinese and English cues and distinctive display names without matching substrings', () => {
+test('suggests distinctive names from Chinese and English cues without granting them', () => {
   const records = [record('git', { name: ' History Search ' }), record('pubmed', { name: 'API' }),
     record('rcsb', { name: 'UI' }), record('api')];
   for (const text of ['调用一下本地 `git`', '试试这个工具 git', 'git 这个 MCP', '通过 `git` mcp',
     'USE the MCP `GIT`', 'via git', 'git MCP', 'invoke `History Search`']) {
     const result = parseAutoMcpIntent(text, { records });
-    assert.equal(result.reason, 'matched', text);
-    assert.equal(result.targets[0].serverName, 'git', text);
-    assert.equal(result.targets[0].source, 'server-cue');
+    assert.equal(result.reason, 'mention-only', text);
+    assert.deepEqual(result.suggestedCandidates, ['git'], text);
+    assert.deepEqual(result.targets, [], text);
+    assert.equal(result.matched, false, text);
   }
   for (const text of ['use rapid', 'call digital', 'use git-other', 'call git_extra', '用somegit', 'call UI']) {
     assert.equal(parseAutoMcpIntent(text, { records }).reason, 'no-match', text);
   }
-  assert.deepEqual(parseAutoMcpIntent('call API', { records }).targets.map(t => t.serverName), ['api']);
+  assert.deepEqual(parseAutoMcpIntent('call API', { records }).suggestedCandidates, ['api']);
+});
+
+test('requires the entire message to be explicit selector tokens, and ignores nested quoted selectors', () => {
+  const records = [record('git'), record('rcsb'), record('server:rcsb')];
+  const groups = [{ alias: '@code', servers: ['git'] }];
+  const ctx = { records, groups };
+  for (const text of ['What does `server:git` mean?', 'server:git?', 'please use @code', 'do not enable server:git',
+    'server:git; explain the config', 'server:git. server:rcsb', 'Explain: group:code', '`server:git`']) {
+    const result = parseAutoMcpIntent(text, ctx);
+    assert.equal(result.matched, false, text);
+    assert.deepEqual(result.targets, [], text);
+  }
+  assert.deepEqual(parseAutoMcpIntent('server:"server:rcsb"', ctx).targets.map(t => t.serverName), ['server:rcsb']);
+  assert.deepEqual(parseAutoMcpIntent('server:git,\nserver:rcsb', ctx).targets.map(t => t.serverName), ['git', 'rcsb']);
 });
 
 test('rejects unavailable session targets, including duplicates that would otherwise be hidden', () => {
@@ -148,22 +163,22 @@ test('filters negated matches and resets the guard at sentence breaks', () => {
     assert.equal(parseAutoMcpIntent(text, ctx).reason, 'negated', text);
   }
   for (const punctuation of ['。', '！', '!', '？', '?', '；', ';', '\n']) {
-    assert.deepEqual(parseAutoMcpIntent(`不要用 git${punctuation} call rcsb`, ctx).targets.map(t => t.serverName), ['rcsb']);
+    assert.deepEqual(parseAutoMcpIntent(`不要用 git${punctuation} call rcsb`, ctx).suggestedCandidates, ['rcsb']);
   }
-  assert.equal(parseAutoMcpIntent('unstoppable use git', ctx).matched, true);
-  assert.equal(parseAutoMcpIntent('stop 12345678901234567 use git', ctx).matched, true);
+  assert.equal(parseAutoMcpIntent('unstoppable use git', ctx).reason, 'mention-only');
+  assert.equal(parseAutoMcpIntent('stop 12345678901234567 use git', ctx).reason, 'mention-only');
 });
 
-test('generic MCP chooses only a sole eligible workspace-bound target', () => {
+test('generic MCP only reports candidates even with a sole eligible workspace-bound target', () => {
   const records = [record('git'), record('rcsb'), record('always', { injectionMode: 'always' }), record('hidden')];
   const ctx = { records, isRecordVisible: r => r.serverName !== 'hidden',
     scopeBindingForKey: key => ({ global: key === 'key-rcsb' }) };
   for (const text of ['直接用一下 MCP', '打开这个 mcp', 'use the mcp', 'call mcp']) {
     const result = parseAutoMcpIntent(text, ctx);
-    assert.equal(result.matched, true, text);
+    assert.equal(result.matched, false, text);
     assert.equal(result.genericMcpMention, true);
-    assert.equal(result.targets[0].serverName, 'git');
-    assert.equal(result.targets[0].source, 'sole-workspace-bound');
+    assert.deepEqual(result.targets, []);
+    assert.deepEqual(result.ambiguousCandidates, ['git']);
   }
   assert.equal(parseAutoMcpIntent('use mcp server', ctx).reason, 'no-match');
   assert.equal(parseAutoMcpIntent('call mcp connector', ctx).reason, 'no-match');

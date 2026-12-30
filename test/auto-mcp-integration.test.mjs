@@ -19,6 +19,7 @@ const message = (text, source = { kind: 'user', rpcId: 'rpc-owner-1' }) => ({
 
 function fixture(t, {
   records = [scraper], dormant = [], enabled = true, origin, waitForWake,
+  sessionIdleMinutes, policy = {},
 } = {}) {
   const listeners = new Map();
   const guards = new Set();
@@ -29,7 +30,10 @@ function fixture(t, {
   const wakeCalls = [];
   const agent = {
     id: 'session-auto-mcp', workspaceId: WORKSPACE,
-    session: { id: 'session-auto-mcp', header: { id: 'session-auto-mcp', origin } },
+    session: {
+      id: 'session-auto-mcp', header: { id: 'session-auto-mcp', origin },
+      firstLiveSeq: 0, seq: 0, isOwnSeq: seq => seq >= 0 && seq < agent.session.seq,
+    },
     ctx: { tools: {
       restrict({ deny }) {
         const mask = new Set(deny);
@@ -38,8 +42,10 @@ function fixture(t, {
       },
     } },
   };
+  let boundary = { openTurnStartSeq: null, lastTurn: 0 };
+  let clock = 1_000;
   const ctx = {
-    agents: { list: () => [agent] },
+    agents: { list: () => [agent], get: id => id === agent.id ? agent : undefined, turnBoundaryOf: () => boundary },
     on(type, handler) {
       if (!listeners.has(type)) listeners.set(type, new Set());
       listeners.get(type).add(handler);
@@ -53,16 +59,20 @@ function fixture(t, {
   };
   const workspaceIdForAgent = (target) => target.workspaceId;
   const scopeBindingForKey = (key) => ({ connectionKey: key, global: false, projects: [WORKSPACE] });
-  const isRecordVisible = ({ key }, target) => connectionVisibleInWorkspace(
+  const isRecordVisible = ({ key }, target) => policy.visible !== false && connectionVisibleInWorkspace(
     scopeBindingForKey(key), workspaceIdForAgent(target),
   );
   const getRecords = () => records.values();
-  const emit = (type, payload) => {
-    for (const handler of listeners.get(type) ?? []) handler(payload);
+  const emit = (type, ...args) => {
+    for (const handler of listeners.get(type) ?? []) handler(...args);
   };
   const sessionInjection = createSessionToolInjectionController(ctx, {
     getRecords, isRecordVisible, workspaceIdForAgent,
-    checkLazyActivationBlock: ({ key }) => sleeping.has(key) ? { reason: 'connection-deferred' } : null,
+    idleMinutes: Config({ sessionIdleMinutes }).sessionIdleMinutes,
+    now: () => clock, monotonicNow: () => clock,
+    isToolAllowed: () => policy.allowed !== false,
+    checkLazyActivationBlock: ({ key }) => sleeping.has(key) ? { reason: 'connection-deferred' }
+      : policy.stdioConfirmed === false ? { reason: 'stdio-confirmation-required' } : null,
   });
   sessionInjection.mountAgents(ctx);
   const listenerSnapshot = () => [...listeners].flatMap(([type, handlers]) => (
@@ -71,7 +81,7 @@ function fixture(t, {
   const baselineListeners = listenerSnapshot();
   const dispose = registerAutoMcpActivator(ctx, {
     enabled, getRecords, isRecordVisible, scopeBindingForKey, sessionInjection,
-    isToolAllowed: () => true,
+    isToolAllowed: () => policy.allowed !== false,
     getDomainGroups: () => [{ id: 'scrapers', alias: '@爬虫', servers: ['scrapling'] }],
     cachedToolsForRecord: ({ serverName }) => ({
       entry: { tools: [{ name: 'fetch', publicName: `mcp__${serverName}__fetch` }] }, stale: false,
@@ -84,7 +94,7 @@ function fixture(t, {
       wakeCalls.push({ target, options });
       if (waitForWake) await waitForWake;
       sleeping.delete(target.key);
-      names.add(`mcp__${target.serverName}__fetch`);
+      if (policy.register !== false) names.add(`mcp__${target.serverName}__fetch`);
       emit('tools/change');
       return { ok: true };
     },
@@ -99,22 +109,30 @@ function fixture(t, {
   };
   return {
     agent, wakeCalls, claim, step, dispose, listenerSnapshot, baselineListeners,
+    status: () => sessionInjection.status(agent),
     active: () => sessionInjection.status(agent).active.map(({ publicName }) => publicName),
     masked: (name) => [...masks].some((mask) => mask.has(name)),
     guardDenial: (name) => [...guards].map((guard) => guard({ name, agent })).find(Boolean),
+    turn(type, turn) {
+      const seq = agent.session.seq++;
+      boundary = { lastTurn: turn, openTurnStartSeq: type === 'turn/start' ? seq : null };
+      emit('session/event', agent.session, { type, seq, data: { turn } });
+    },
+    advance: ms => (clock += ms),
   };
 }
 
-test('Config defaults autoActivateOnUserMessage to true and accepts false', () => {
-  assert.equal(Config({}).autoActivateOnUserMessage, true);
+test('Config defaults autoActivateOnUserMessage to false and accepts opt-in', () => {
+  assert.equal(Config({}).autoActivateOnUserMessage, false);
   assert.equal(Config({ autoActivateOnUserMessage: false }).autoActivateOnUserMessage, false);
+  assert.equal(Config({ autoActivateOnUserMessage: true }).autoActivateOnUserMessage, true);
 });
 
 test('a trusted claim unmasks and activates the observed connection synchronously', (t) => {
   const f = fixture(t);
   assert.equal(f.masked(SCRAPER), true);
   assert.ok(f.guardDenial(SCRAPER));
-  f.claim(message('用 scrapling 抓一下页面'));
+  f.claim(message('server:scrapling'));
   assert.deepEqual(f.active(), [SCRAPER]);
   assert.equal(f.masked(SCRAPER), false);
   assert.equal(f.guardDenial(SCRAPER), undefined);
@@ -125,7 +143,7 @@ test('a dormant group wakes on claim and activates before pre-step continues', a
   let finishWake;
   const waitForWake = new Promise((resolve) => { finishWake = resolve; });
   const f = fixture(t, { dormant: [scraper], waitForWake });
-  f.claim(message('用 @爬虫 抓一下'));
+  f.claim(message('@爬虫'));
   assert.equal(f.wakeCalls.length, 1);
   assert.equal(f.wakeCalls[0].target, scraper);
   assert.equal(f.wakeCalls[0].options.agent, f.agent);
@@ -152,7 +170,7 @@ for (const [label, options, source] of [
 ]) {
   test(`does not wake a connection for an untrusted claim (${label})`, async (t) => {
     const f = fixture(t, { ...options, dormant: [scraper] });
-    f.claim(message('用 scrapling 抓一下页面', source));
+    f.claim(message('server:scrapling', source));
     await f.step();
     assert.deepEqual(f.wakeCalls, []);
     assert.deepEqual(f.active(), []);
@@ -160,8 +178,11 @@ for (const [label, options, source] of [
 }
 
 for (const [label, text] of [
-  ['markdown quotation', '> 用 scrapling 抓一下页面'],
-  ['fenced code', '```text\n用 @爬虫 抓一下\n```'],
+  ['markdown quotation', '> server:scrapling'],
+  ['fenced code', '```text\n@爬虫\n```'],
+  ['mixed fenced code and selector', '```explain the configuration```server:scrapling'],
+  ['selector following a quote', '> only explain the configuration\nserver:scrapling'],
+  ['oversized selector list', `server:scrapling;${' '.repeat(9000)}server:scrapling`],
 ]) {
   test(`does not activate a mention inside a ${label}`, async (t) => {
     const f = fixture(t);
@@ -180,17 +201,66 @@ test('generic MCP intent does not wake several workspace-bound connections', asy
   assert.deepEqual(f.active(), []);
 });
 
-test('generic MCP intent activates the sole workspace-bound session connection', async (t) => {
-  const f = fixture(t);
-  f.claim(message('用 mcp 查一下'));
-  await f.step();
+for (const text of [
+  'What does server:docs mean?',
+  'Please do not enable docs. Just explain the configuration.',
+  'Use docs to look up the title.',
+  'Use MCP to look up the title.',
+  '/mcp add docs',
+]) {
+  test(`does not auto-wake or activate sole docs connection: ${text}`, async (t) => {
+    for (const dormant of [[], [docs]]) {
+      const f = fixture(t, { records: [docs], dormant });
+      f.claim(message(text));
+      await f.step();
+      assert.deepEqual(f.wakeCalls, []);
+      assert.deepEqual(f.active(), []);
+      assert.equal(f.status().revision, 0);
+    }
+  });
+}
+
+for (const change of ['register', 'visible', 'allowed', 'stdioConfirmed']) {
+  test(`rechecks ${change} in the real session controller before committing a wake`, async (t) => {
+    let finishWake;
+    const waitForWake = new Promise(resolve => { finishWake = resolve; });
+    const policy = {};
+    const f = fixture(t, { dormant: [scraper], waitForWake, policy });
+    f.claim(message('server:scrapling'));
+    assert.equal(f.wakeCalls.length, 1);
+    const step = f.step();
+    policy[change] = false;
+    finishWake();
+    await step;
+    assert.deepEqual(f.active(), []);
+    assert.equal(f.status().revision, 0);
+  });
+}
+
+test('auto-activation uses sessionIdleMinutes=60 without passing a fixed TTL', (t) => {
+  const f = fixture(t, { sessionIdleMinutes: 60 });
+  f.turn('turn/start', 1);
+  f.claim(message('server:scrapling'));
+  const [active] = f.status().active;
+  assert.equal(active.publicName, SCRAPER);
+  assert.equal(active.expiryMode, 'turn-idle');
+  assert.equal(active.idleMinutes, 60);
+  assert.equal(active.expiresAt, null);
+  f.advance(90 * 60_000);
+  assert.equal(f.status().active[0].expiresAt, null);
+  f.turn('turn/end', 1);
+  assert.equal(f.status().active[0].expiresAt, 1_000 + 150 * 60_000);
+  f.advance(60 * 60_000 - 1);
   assert.deepEqual(f.active(), [SCRAPER]);
+  f.advance(1);
+  assert.deepEqual(f.active(), []);
+  assert.equal(f.masked(SCRAPER), true);
 });
 
 test('disabled auto-activation does not subscribe or start wake', async (t) => {
   const f = fixture(t, { enabled: false, dormant: [scraper] });
   assert.deepEqual(f.listenerSnapshot(), f.baselineListeners);
-  f.claim(message('用 scrapling 抓一下页面'));
+  f.claim(message('server:scrapling'));
   await f.step();
   assert.deepEqual(f.wakeCalls, []);
   assert.deepEqual(f.active(), []);
@@ -201,7 +271,7 @@ test('disposing the activator removes its listeners without removing Host inject
   assert.ok(f.listenerSnapshot().length > f.baselineListeners.length);
   f.dispose();
   assert.deepEqual(f.listenerSnapshot(), f.baselineListeners);
-  f.claim(message('用 scrapling 抓一下页面'));
+  f.claim(message('server:scrapling'));
   await f.step();
   assert.deepEqual(f.active(), []);
   assert.equal(f.masked(SCRAPER), true);

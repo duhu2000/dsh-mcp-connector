@@ -24,7 +24,7 @@ function fixture(t, overrides = {}) {
   const activations = [];
   const statusCalls = [];
   const states = new WeakMap();
-  const agent = { id: 'main' };
+  const agent = { id: 'main', workspaceId: 'ws-a' };
   const next = t.mock.fn(() => ({ kind: 'continue' }));
   function state(agent) {
     if (!states.has(agent)) states.set(agent, { revision: 0, active: [] });
@@ -47,7 +47,7 @@ function fixture(t, overrides = {}) {
   f.sessionInjection = {
     status(who) {
       statusCalls.push(who);
-      return { ...state(who) };
+      return { workspaceId: who.workspaceId ?? null, ...state(who) };
     },
     activate(who, params) {
       const st = state(who);
@@ -55,10 +55,11 @@ function fixture(t, overrides = {}) {
       st.revision++;
       st.active.push(...params.publicNames.map(publicName => ({ publicName, connectionKey: params.connectionKey })));
       activations.push(params);
-      return { partial: false };
+      return { partial: false, mutationRevision: st.revision };
     },
   };
   f.dispose = registerAutoMcpActivator(f.ctx, {
+    enabled: true,
     getRecords: () => f.records,
     scopeBindingForKey: () => ({ global: false }),
     sessionInjection: f.sessionInjection,
@@ -163,17 +164,17 @@ test('thenable loader-applied lifecycle waits before wake, then activates only f
   life.resolve({ state: 'loader-applied' });
   const [target, options] = await wakeStarted.promise;
   assert.equal(target.key, 'alpha');
-  assert.deepEqual(options, { agent: f.agent, explicit: true, publicNames: [tool('alpha', 'cached')] });
+  assert.deepEqual(options, { agent: f.agent, signal: options.signal, explicit: true, publicNames: [tool('alpha', 'cached')] });
+  assert.equal(options.signal.aborted, false);
   assert.equal(f.next.mock.callCount(), 0);
   f.names = [tool('alpha', 'fresh'), tool('alpha', 'blocked'), tool('alpha__nested')];
-  f.state(f.agent).revision = 7;
   wake.resolve({ ok: true });
   assert.equal((await step).kind, 'continue');
-  expectActivation(f.activations[0], 'alpha', [tool('alpha', 'fresh')], 7);
+  expectActivation(f.activations[0], 'alpha', [tool('alpha', 'fresh')]);
   assert.equal(f.dispose.getLastOutcome(f.agent)?.status, 'activated');
 });
 
-test('concurrent claims serialize wakes per agent and re-read revisions', async t => {
+test('concurrent claims do not inherit a newer revision while queued', async t => {
   const firstStarted = deferred();
   const first = deferred();
   const wakes = [];
@@ -194,7 +195,18 @@ test('concurrent claims serialize wakes per agent and re-read revisions', async 
   const step = f.preStep();
   first.resolve({ ok: true });
   await step;
-  assert.deepEqual(wakes, ['alpha', 'beta']);
+  assert.deepEqual(wakes, ['alpha']);
+  assert.equal(f.activations.length, 1);
+  expectActivation(f.activations[0], 'alpha', [tool('alpha')]);
+});
+
+test('one explicit batch advances only across its own confirmed commits', async t => {
+  const f = fixture(t, { getLifecycleStatus: () => ({ dormant: true }), ensureWoken: () => ({ ok: true }) });
+  f.records.push(record('beta'));
+  f.names.push(tool('beta'));
+  f.claim(input('server:alpha; server:beta'));
+  await f.preStep();
+  assert.equal(f.activations.length, 2);
   expectActivation(f.activations[0], 'alpha', [tool('alpha')]);
   expectActivation(f.activations[1], 'beta', [tool('beta')], 1);
 });
@@ -250,20 +262,56 @@ test('post-wake visibility, config mutation, and disposal prevent late grants', 
   }
 });
 
-test('aborted waits reject and timeout waits open without an unbounded pre-step', async t => {
-  const wake = deferred();
-  const f = fixture(t, { getLifecycleStatus: () => ({ state: 'waking' }), ensureWoken: () => wake.promise, wakeTimeoutMs: 10 });
+for (const scenario of ['timeout', 'timeout then revision changes', 'abort', 'revision changes', 'workspace changes', 'agent replaced']) {
+  test(`discards a successful late wake (${scenario})`, async t => {
+    const wake = deferred();
+    let currentAgent;
+    let wakeSignal;
+    const f = fixture(t, {
+      getLifecycleStatus: () => ({ state: 'waking' }),
+      isCurrentAgent: agent => currentAgent === agent,
+      ensureWoken: (record, { signal }) => { wakeSignal = signal; return wake.promise; }, wakeTimeoutMs: 10,
+    });
+    currentAgent = f.agent;
+    f.claim();
+    const ctl = new AbortController();
+    const step = f.preStep(ctl.signal);
+    if (scenario.startsWith('timeout')) {
+      assert.equal((await step).kind, 'continue');
+      assert.equal(f.dispose.getLastOutcome(f.agent)?.status, 'timeout');
+    }
+    if (scenario === 'abort') {
+      ctl.abort();
+      assert.deepEqual(await step, { kind: 'reject' });
+      assert.equal(f.next.mock.callCount(), 0);
+    }
+    if (scenario.includes('revision changes')) f.state(f.agent).revision++;
+    if (scenario === 'workspace changes') f.agent.workspaceId = 'ws-b';
+    if (scenario === 'agent replaced') currentAgent = { ...f.agent };
+    assert.equal(wakeSignal.aborted, scenario === 'abort' || scenario.startsWith('timeout'));
+    wake.resolve({ ok: true });
+    await step;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.activations.length, 0);
+    assert.equal(f.notices.length, 0);
+    if (scenario.startsWith('timeout')) assert.equal(f.dispose.getLastOutcome(f.agent)?.status, 'timeout');
+  });
+}
+
+test('a cancelled lifecycle wait cannot start a wake or wake queued claims', async t => {
+  const life = deferred();
+  const wake = t.mock.fn(() => ({ ok: true }));
+  const f = fixture(t, { getLifecycleStatus: () => life.promise, ensureWoken: wake });
+  f.claim();
   f.claim();
   const ctl = new AbortController();
   const step = f.preStep(ctl.signal);
   ctl.abort();
   assert.deepEqual(await step, { kind: 'reject' });
-  assert.equal(f.next.mock.callCount(), 0);
-  assert.equal((await f.preStep()).kind, 'continue');
-  assert.equal(f.dispose.getLastOutcome(f.agent)?.status, 'timeout');
-  assert.equal(f.warnings.length, 1);
-  wake.resolve({ ok: false });
-  await f.preStep();
+  life.resolve({ dormant: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wake.mock.callCount(), 0);
+  assert.equal(f.activations.length, 0);
 });
 
 test('status failures fail open, and throwing observers cannot break the claim hook', async t => {
@@ -284,7 +332,7 @@ test('registration rolls back in reverse, tolerates failed disposers and ignores
     if (event === disposedEvent) throw new Error('secret-from-registration-provider');
     return () => { stops.push(event); if (event === preStepEvent) throw new Error('secret-from-cleanup-provider'); };
   } };
-  const dispose = registerAutoMcpActivator(ctx, { sessionInjection: {}, logger: { warn: text => warnings.push(text) } });
+  const dispose = registerAutoMcpActivator(ctx, { enabled: true, sessionInjection: {}, logger: { warn: text => warnings.push(text) } });
   assert.deepEqual(stops, [preStepEvent, claimEvent]);
   assert.doesNotThrow(() => leaked({ agent: {}, message: input() }));
   assert.equal(dispose.getLastOutcome({}), null);
@@ -325,9 +373,10 @@ test('disabled and missing host callbacks are harmless, and non-function dispose
   const fail = () => { assert.fail('must not subscribe'); };
   for (const dispose of [
     registerAutoMcpActivator({ on: fail }, { enabled: false, sessionInjection: {} }),
-    registerAutoMcpActivator({ on: fail }),
-    registerAutoMcpActivator({}, { sessionInjection: {} }),
-    registerAutoMcpActivator({ on: () => undefined }, { sessionInjection: {} }),
+    registerAutoMcpActivator({ on: fail }, { sessionInjection: {} }),
+    registerAutoMcpActivator({ on: fail }, { enabled: true }),
+    registerAutoMcpActivator({}, { enabled: true, sessionInjection: {} }),
+    registerAutoMcpActivator({ on: () => undefined }, { enabled: true, sessionInjection: {} }),
   ]) {
     assert.equal(dispose.getLastOutcome({}), null);
     assert.doesNotThrow(dispose);
