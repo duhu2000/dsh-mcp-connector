@@ -1,0 +1,43 @@
+name: DSH host notification
+
+on:
+  workflow_call:
+    inputs:
+      admission:
+        type: string
+      host:
+        type: string
+      since:
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'duhu2000/dsh-mcp-connector' && github.ref == 'refs/heads/main' &&
+      github.workflow == 'DSH host and market monitoring'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ADMISSION: ${{ inputs.admission }}
+          HOST: ${{ inputs.host }}
+          SINCE: ${{ inputs.since }}
+        with:
+          script: |
+            const { pathToFileURL } = require('node:url')
+            const { notifyAdmission, reconcileAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const args = { github, repo: context.repo, runId: context.runId }
+            if (process.env.ADMISSION) {
+              core.info(await notifyAdmission({ ...args, rejected: JSON.parse(process.env.ADMISSION) }))
+            } else {
+              core.info(await reconcileAlert({ ...args, kind: 'host',
+                entry: JSON.parse(process.env.HOST), since: Number(process.env.SINCE) }))
+            }

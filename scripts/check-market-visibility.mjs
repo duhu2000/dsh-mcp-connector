@@ -5,7 +5,9 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import semver from 'semver';
 import { DEFAULT_QUERIES } from './check-market-search-rank.mjs';
-import { npmJson, testedHosts } from './check-dsh-hosts.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { host as hostPackage, npmJson } from './check-dsh-hosts.mjs';
+import { planHosts } from './dsh-host-plan.mjs';
 
 const name = 'dsh-mcp-connector';
 const repository = 'https://github.com/duhu2000/dsh-mcp-connector';
@@ -212,16 +214,36 @@ export async function inspectMarket({ host, market, candidate, request = fetch }
     ok: results.every(r => r.ok) };
 }
 
+export function verifyMarketHost(plan, run, expected, installed, integrity) {
+  const matches = plan.hosts.filter(h => h.version === expected);
+  if (run.mode !== 'monitor' || !isDeepStrictEqual(plan.run, run) || matches.length !== 1 ||
+      expected !== installed || !integrity || matches[0].integrity !== integrity ||
+      plan.catalog[installed] !== integrity) throw new Error('Unexpected DSH market runtime');
+  return installed;
+}
+
+export async function marketPlan(env, candidate, request) {
+  if (env.GITHUB_ACTIONS !== 'true') {
+    const run = { mode: 'monitor', local: true };
+    const metadata = await npmJson(encodeURIComponent(hostPackage), request);
+    return { run, plan: { ...planHosts(metadata, candidate), run } };
+  }
+  const run = { mode: 'monitor', id: env.GITHUB_RUN_ID, number: Number(env.GITHUB_RUN_NUMBER),
+    attempt: env.GITHUB_RUN_ATTEMPT, sha: env.GITHUB_SHA };
+  return { run, plan: manifest(join(env.RUNNER_TEMP, 'dsh-plan', 'plan.json')) };
+}
+
 async function main() {
   const runtime = resolve(process.env.DSH_MARKET_RUNTIME || '.market-runtime');
   const anchor = resolve(process.env.DSH_HOST_INTEGRATION_ANCHOR || '.host-runtime-fixture/package.json');
   const require = createRequire(anchor);
   const hostManifest = require.resolve('@deepseek-ai/dsh/package.json');
   const version = manifest(hostManifest).version;
-  if (!testedHosts.includes(version) || (process.env.DSH_SESSION_HOST_VERSION && version !== process.env.DSH_SESSION_HOST_VERSION)) {
-    throw new Error('Unexpected DSH runtime');
-  }
   const candidate = manifest(new URL('../package.json', import.meta.url));
+  const { run, plan } = await marketPlan(process.env, candidate);
+  const lock = manifest(resolve(anchor, '..', 'package-lock.json'));
+  verifyMarketHost(plan, run, process.env.DSH_SESSION_HOST_VERSION ?? (run.local ? version : null), version,
+    lock.packages['node_modules/@deepseek-ai/dsh']?.integrity);
   const home = mkdtempSync(join(tmpdir(), 'connector-market-'));
   try {
     Object.assign(process.env, { DSH_HOME: home, HOME: home, USERPROFILE: home });
@@ -230,7 +252,7 @@ async function main() {
     if (!host.packages.has('@deepseek-ai/dsh-mcp-client')) throw new Error('Incomplete DSH installation');
     const report = await inspectMarket({ host, market, candidate });
     if (process.env.DSH_MARKET_OBSERVATION) {
-      writeFileSync(process.env.DSH_MARKET_OBSERVATION, JSON.stringify(marketObservation(report)));
+      writeFileSync(process.env.DSH_MARKET_OBSERVATION, JSON.stringify({ ...marketObservation(report), run }));
     }
     console.log(JSON.stringify(report, null, 2));
     if (process.env.GITHUB_STEP_SUMMARY) {

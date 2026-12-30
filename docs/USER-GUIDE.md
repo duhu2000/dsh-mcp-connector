@@ -201,12 +201,14 @@ Desktop 与 `dsh web` 并发时，插件使用跨进程锁串行轮换，并从�
 }
 ```
 
-导入前请把示例占位符替换为自己的值。凭据只应在本机导入，不要把含真实 Token、API Key、密码或 Cookie 的 JSON 提交到 Git、Issue 或聊天。导入私有 IP 的明文 HTTP 端点时，必须在对应 Server 条目中显式增加 `"allowInsecurePrivateNetwork": true`；该标记会跟随脱敏导出保留。
+导入前请把示例占位符替换为自己的值。凭据只应在本机导入，不要把含真实 Token、API Key、密码或 Cookie 的 JSON 提交到 Git、Issue 或聊天。导入私有 IP 或 CGNAT 共享地址的明文 HTTP 端点时，请先核实网络路径，再在对应 Server 条目中显式增加 `"allowInsecurePrivateNetwork": true`。脱敏导出会保留该标记。
 
 ### 6.2 手动配置
 
-- **HTTP/SSE**：填写名称、HTTPS MCP URL、可选 Header 和传输方式。旧版服务请选择 `SSE (HTTP + SSE)`，不要将其当作 Streamable HTTP。回环 HTTP 可直接使用；局域网私有 IP 明文 HTTP 需勾选风险确认。
+- **HTTP/SSE**：填写名称、HTTPS MCP URL、可选 Header 和传输方式。旧版服务请选择 `SSE (HTTP + SSE)`，不要将其当作 Streamable HTTP。回环 HTTP 可直接使用。私有 IP 或 CGNAT 共享地址使用明文 HTTP 需勾选风险确认。
 - **stdio**：填写本机命令、参数、环境变量和可选工作目录。
+
+**使用 Tailscale 时**，请先确认目标设备和实际路由。运营商也可能使用 `100.64.0.0/10`，仅凭 IP 无法判断流量是否经过 Tailscale。确认可信后，直接填写设备 IP、端口和 MCP 路径。若通过「编辑配置」修改已有连接，请在该条连接的 `url` 同级添加 `"allowInsecurePrivateNetwork": true`。使用 MagicDNS 域名时仍需 HTTPS。
 
 stdio 进程由 `@deepseek-ai/dsh-mcp-client` 管理，插件透传 `command`、`args`、`env`、`cwd`，并等待 Host 完成首次 MCP 初始化和工具同步。stdio 会以当前用户权限启动本机进程，只运行你信任的软件包和命令。手动 HTTP 配置也会在保存前执行 `initialize` 校验；验证失败时表单内容仍保留，且不会生成无效连接记录。
 
@@ -335,7 +337,7 @@ Select sessions again after importing a redacted configuration. A local snapshot
 | 能力 | 当前支持 | 说明 |
 |---|---|---|
 | DSH 宿主 | Desktop / `web` profile | Node.js 20+；连接保存于当前 profile |
-| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列仅支持 `0.4.0-alpha.1`，已用宿主源码验证。 |
+| 官方 MCP 客户端 | `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](../package.json) | 负责连接生命周期、stdio 进程和工具注册。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列的版本预检范围为 `>=0.4.0-alpha.1 <0.5.0-0`。已实测 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3` 和 `0.4.0-rc.1`。范围内的其他版本仍需验证。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio | 厂商 `type: "sse"` 配置直接导入，由插件自动适配宿主 |
 | 鉴权 | 无鉴权、Bearer、API Key、OAuth 2.0 PKCE | OAuth 支持动态客户端注册和 Grant 共享 |
 | 配置交换 | JSON 导入、脱敏导出、本机快照 | 占位符需重填；恢复原子执行；OAuth 撤销后需重新授权 |
@@ -367,7 +369,7 @@ Select sessions again after importing a redacted configuration. A local snapshot
 - 凭据仅保存在 DSH storage domain，不进入市场目录、Git 仓库或对话历史。
 - stdio 目录只能声明凭据字段与 env 映射，不能给出真实值；Registry 探针不会执行目录中的本地命令。
 - OAuth 动态注册返回的 `client_secret` 不出现在目录、连接状态或日志中；断开连接时与 Refresh Token 一起尽力撤销并删除本机记录。
-- 外部地址默认必须使用 HTTPS，本机回环地址允许 HTTP。用户自建连接只有在显式确认风险后，才允许 RFC1918 IPv4（`10/8`、`172.16/12`、`192.168/16`）或 RFC4193 IPv6 ULA 字面量使用明文 HTTP。域名、公网 HTTP、链路本地与云元数据地址仍拒绝；开启后凭据和工具数据可能被同网段监听或篡改。
+- 外部地址默认必须使用 HTTPS，本机回环地址允许 HTTP。自建连接只有在显式确认风险后，才允许 RFC1918 IPv4（`10/8`、`172.16/12`、`192.168/16`）、IPv6 ULA 或 CGNAT（`100.64.0.0/10`）的 IP 字面量使用明文 HTTP。域名、公网 IP、链路本地、云元数据和 [Tailscale 保留服务地址](https://tailscale.com/docs/reference/reserved-ip-addresses)不适用此选项。明文传输的凭据和工具数据可能被监听或篡改。
 - Registry 健康探针不持有用户凭据，也绝不会执行目录里的 stdio 命令。
 - 连接器能看到的数据和能执行的操作取决于你授予的账户权限；优先使用最小权限 Token/API Key。
 - 生成、付费、写入、发布、删除、停止任务等有副作用的工具，应在执行前再次确认参数和影响。

@@ -124,6 +124,8 @@ test('installed rows localize pending visibility and retry only the current conn
     assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false }), /retrySessionVisibility/);
     assert.match(rowHtml({ ...record, sessionVisibilityPending: false, sessionInjectionIssue: 'unsupported' }),
       /<option value="session"[^>]*disabled/);
+    assert.doesNotMatch(rowHtml({ ...record, sessionVisibilityPending: false, sessionInjectionMissingCapabilities: [] }),
+      /<option value="session-allowlist"[^>]*disabled/);
     const control = {};
     await retrySessionVisibility(record.key, control);
     assert.equal(control.disabled, false, 'failed retries can be repeated');
@@ -136,12 +138,12 @@ test('installed rows localize pending visibility and retry only the current conn
   }
 });
 
-async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previous = 'session-allowlist') {
-  const helpers = ['esc', 'injectionModeName', 'showInjectionResult', 'editSessionAllowlist']
+async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previous = 'session-allowlist', sessionInjection, confirmations = []) {
+  const helpers = ['esc', 'injectionModeName', 'sessionExpiryText', 'showInjectionResult', 'editSessionAllowlist']
     .map(name => uiSource.match(new RegExp('^  (?:async )?function ' + name + '\\([^]*?^  }', 'm'))[0]).join('\n');
   const change = uiSource.match(/^    async changeInjectionMode\([^]*?^    },/m)[0];
-  const panel = new Function('t', '$', 'call', 'showToast', 'closeModal', 'refresh', 'installedItems', helpers + `
-    const openModal = () => {}, confirmDialog = async () => true;
+  const panel = new Function('t', '$', 'call', 'showToast', 'closeModal', 'refresh', 'installedItems', 'sessionInjection', 'confirmations', helpers + `
+    const openModal = () => {}, confirmDialog = async ({ message }) => { confirmations.push(message); return true; };
     const requestSessionOptions = async () => ({ items: [{ id: 'first' }] });
     return { ${change} };`);
   const nodes = new Map();
@@ -159,7 +161,7 @@ async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previ
     saves.push(params);
     return result;
   }, (message, ok) => toasts.push({ message, ok }), () => { closed = true; }, () => refreshed++,
-    [{ key: 'reports', name: 'Reports', injectionMode: previous }]);
+    [{ key: 'reports', name: 'Reports', injectionMode: previous }], sessionInjection, confirmations);
   const select = { value: mode };
   await actions.changeInjectionMode('reports', mode, select);
   if (previous === 'session-allowlist') {
@@ -179,6 +181,26 @@ async function saveInjectionInPanel(t, result, mode = 'session-allowlist', previ
   assert.equal(toasts.length, 1);
   return toasts[0];
 }
+
+test('both per-session confirmations explain the configured expiry in Chinese and English', async () => {
+  const dictionary = uiSource.match(/MESSAGES\.en\s*=\s*(\{[\s\S]*?)\n[ \t]*\};/)[1];
+  const en = createTranslator('en', { en: new Function('return ' + dictionary + '};')() });
+  for (const previous of ['always', 'session-allowlist']) {
+    for (const [t, fixed, idle] of [
+      [tZh, /最长 30 分钟/, /轮次结束后.*47 分钟.*到期前.*新轮次.*重新计时/],
+      [en, /up to 30 minutes/, /47-minute.*turn ends.*new turn.*before expiry.*restart/i],
+    ]) {
+      for (const policy of [{ maxTtlMinutes: 30 }, { expiryMode: 'turn-idle', idleMinutes: 47 }]) {
+        const messages = [];
+        await saveInjectionInPanel(t, { ok: true }, 'session', previous, policy, messages);
+        assert.equal(messages.length, 1);
+        assert.match(messages[0], policy.idleMinutes ? idle : fixed);
+        if (policy.idleMinutes) assert.doesNotMatch(messages[0], fixed);
+        if (t === en) assert.doesNotMatch(messages[0], /\p{Script=Han}/u);
+      }
+    }
+  }
+});
 
 test('session allowlist editor preserves write lock warnings when saving or leaving the allowlist', async () => {
   const message = '写锁清理异常，权限已保存并生效。若后续保存受阻，请检查共享存储的 Host。';
@@ -507,6 +529,10 @@ test('授权和本地启动错误不追加 API Key、JSON 或 URL 建议', () =>
   }
   assert.match(guide('fetch failed'), /检查网络/);
   assert.match(guide('JSON 格式错误'), /检查引号/);
+  const consent = guide('更新配置失败，已保留原连接和配置: insecure private-network HTTP requires explicit confirmation: http://100.96.1.2/mcp');
+  assert.match(consent, /勾选明文 HTTP 风险确认/);
+  assert.match(consent, /"allowInsecurePrivateNetwork": true/);
+  assert.match(guide('url protocol not allowed'), /请使用 HTTPS/);
 });
 
 test('连接说明明确区分 CLI 授权、运行位置与权限，不把 none 宣传为免授权', () => {
@@ -548,7 +574,7 @@ test('已安装连接可选始终注入或按会话启用，并明确不会断�
   assert.match(uiSource, /\$\{t\('按会话启用（实验）'\)\}<\/option>/);
   assert.match(uiSource, /t\('按会话模式不会断开连接，只会默认隐藏业务工具 schema'\)/);
   assert.match(uiSource, /call\('setInjectionMode', \{ key, mode \}\)/);
-  assert.match(uiSource, /最长 30 分钟/);
+  assert.match(uiSource, /sessionInjection = r\.detail\?\.sessionInjection/);
 });
 
 test('参数摘要保留必填、嵌套与约束，转义所有远端文本并对复杂结构降级', () => {
@@ -733,13 +759,14 @@ test('手动配置支持 stdio 并区分 URL 与本地进程字段', () => {
   assert.match(uiSource, /Host 已完成 stdio 初始化，但该 Server 当前没有可展示的工具/);
 });
 
-test('局域网明文 HTTP 需用户显式确认且告知限定范围', () => {
+test('内网和 CGNAT 明文 HTTP 需用户显式确认且告知限定范围', () => {
   assert.match(uiSource, /id="cfg-allow-insecure-lan" type="checkbox"/);
-  assert.match(uiSource, /接受 HTTP 传输可被同网段监听或篡改的风险/);
-  assert.match(uiSource, /10\/8、172\.16\/12、192\.168\/16 和 IPv6 ULA/);
+  assert.match(uiSource, /接受明文 HTTP 可能被监听或篡改的风险/);
+  assert.match(uiSource, /10\/8、172\.16\/12、192\.168\/16、IPv6 ULA 和 100\.64\.0\.0\/10/);
+  assert.match(uiSource, /仅凭 IP 无法确认流量经过 Tailscale/);
   assert.match(uiSource, /allowInsecurePrivateNetwork: transport !== 'stdio'/);
   assert.match(uiSource, /private-network HTTP requires explicit confirmation/);
-  assert.match(uiSource, /局域网 HTTP 风险已确认/);
+  assert.match(uiSource, /明文 HTTP 风险已确认/);
 });
 
 test('连接、健康检查与工具加载均有有限超时和可重试提示', () => {

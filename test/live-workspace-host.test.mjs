@@ -62,8 +62,10 @@ async function fixture(t, { withDirectory = true, nestedProject = false } = {}) 
   const projectA = await registry.create(a, 'A');
   const projectB = await registry.create(nestedProject ? sub : b, 'B');
   const modern = typeof registry.resolveBySession === 'function';
-  if (version === '0.4.0-alpha.1') {
+  if (version.split('.', 2).join('.') === '0.4') {
     assert.equal(modern, true);
+    assert.equal(typeof registry.environments?.setResources, 'function');
+    assert.equal(typeof projectA.detachSession, 'function');
     assert.equal('path' in projectA, false);
   }
   if (modern) {
@@ -200,22 +202,23 @@ test('real DSH reconciles membership and resource changes without a directory ev
   await f.projectA.attachSession(agent.id);
   await nextTurn();
   await f.check(agent, f.projectA, toolA);
-  if (!f.modern) return;
-  const setRoots = (workspace, ...paths) => f.registry.environments.setResources(
-    workspace.defaultEnvironmentId, paths.map(path => ({ kind: 'dir', path })),
-  );
-  await setRoots(f.projectA, f.a, f.extra);
-  await f.ctx.workingDirectory.set(agent, f.extra);
-  await f.check(agent, f.projectA, toolA);
-  await setRoots(f.projectA, f.a);
-  await f.check(agent, undefined);
-  await setRoots(f.projectB, f.a);
-  await f.ctx.workingDirectory.set(agent, f.sub);
-  await f.check(agent, f.projectA, toolA);
-  await f.projectA.detachSession(agent.id);
-  await f.check(agent, undefined);
-  await f.projectB.attachSession(agent.id);
-  await f.check(agent, f.projectB, toolB);
+  if (f.modern) await t.test('resource removal, subdirectory access and project switch', async () => {
+    const setRoots = (workspace, ...paths) => f.registry.environments.setResources(
+      workspace.defaultEnvironmentId, paths.map(path => ({ kind: 'dir', path })),
+    );
+    await setRoots(f.projectA, f.a, f.extra);
+    await f.ctx.workingDirectory.set(agent, f.extra);
+    await f.check(agent, f.projectA, toolA);
+    await setRoots(f.projectA, f.a);
+    await f.check(agent, undefined);
+    await setRoots(f.projectB, f.a);
+    await f.ctx.workingDirectory.set(agent, f.sub);
+    await f.check(agent, f.projectA, toolA);
+    await f.projectA.detachSession(agent.id);
+    await f.check(agent, undefined);
+    await f.projectB.attachSession(agent.id);
+    await f.check(agent, f.projectB, toolB);
+  });
 });
 
 test('real DSH never sends revoked declarations to the next step of the same turn', options, async t => {

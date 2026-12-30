@@ -1,0 +1,47 @@
+name: DSH host matrix
+on:
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+      matrix:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+env:
+  MODE: ${{ inputs.mode }}
+
+jobs:
+  regression:
+    name: DSH ${{ matrix.kind }} · ${{ matrix.version }} · ${{ matrix.os }} · ${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - id: exercise
+        env:
+          ROW_ID: ${{ matrix.id }}
+        run: node scripts/run-dsh-regression.mjs run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: "!cancelled() && steps.exercise.outcome != 'skipped'"
+        with:
+          name: dsh-regression-row-${{ github.run_attempt }}-${{ matrix.id }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: error
+          retention-days: 3

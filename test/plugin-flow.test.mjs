@@ -589,6 +589,43 @@ test('stdio first discovery becomes ready automatically without a manual recheck
   } finally { for (const dispose of host.disposers) await dispose(); }
 });
 
+test('startup provision records a failed mount, continues other keys and releases the transition gate', async t => {
+  const { apply } = await import('../lib/index.js');
+  const first = makePluginContext({ withWeb: true });
+  const keys = [];
+  try {
+    await apply(first.ctx, baseConfig());
+    for (const name of ['startup-failed', 'startup-ready']) {
+      const configured = await first.webCall('configure', {
+        name, serverName: name, transport: 'stdio', command: 'node', args: ['server.js'],
+      });
+      assert.equal(configured.ok, true, configured.message);
+      keys.push(configured.detail.key);
+    }
+  } finally { for (const dispose of first.disposers) await dispose(); }
+
+  let fail = true;
+  const created = [];
+  const restarted = makePluginContext({ shared: first, withWeb: true, loaderHooks: {
+    onCreate({ id }) {
+      created.push(id);
+      if (fail && id === 'mcp-' + keys[0]) throw new Error('simulated startup provision failure');
+    },
+  } });
+  t.after(async () => { for (const dispose of restarted.disposers) await dispose(); });
+  await apply(restarted.ctx, baseConfig());
+  const states = async () => new Map((await restarted.webCall('status')).detail.items.map((item) => [item.key, item.lifecycleState]));
+  assert.deepEqual(created, keys.map((key) => 'mcp-' + key));
+  assert.equal((await states()).get(keys[0]), 'failed');
+  assert.equal((await states()).get(keys[1]), 'mounted');
+
+  fail = false;
+  restarted.tools.register({ name: 'mcp__startup-failed__read', parameters: {} });
+  const result = await restarted.webCall('reconnect', { key: keys[0] });
+  assert.equal(result.ok, true, result.message);
+  assert.equal((await states()).get(keys[0]), 'mounted');
+});
+
 test('精简工具配置保持旧默认；开启后仅两个入口且图形 API 仍可用（#161）', async () => {
   const { apply, Config } = await import('../lib/index.js');
   assert.equal(Config({}).compactManagementTools, false);
@@ -5365,8 +5402,7 @@ for (const [status, reason] of [[401, 'auth'], [429, 'rate-limit'], [503, 'retry
   });
 }
 
-// Run the real detail handlers against the Web route. Stub rendering only;
-// showDetail, not the fixture, decides whether the retry button reconnects.
+// Run the detail handlers and tool list renderer against the Web route.
 async function discoveryDetailPanel(call, installedItems, view) {
   const html = (await readFile(new URL('../ui/index.html', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
   const method = name => html.match(new RegExp('^    async ' + name + '\\([^]*?^    },', 'm'))[0];
@@ -5376,24 +5412,78 @@ async function discoveryDetailPanel(call, installedItems, view) {
   const nodes = new Map();
   const $ = id => {
     if (!nodes.has(id)) nodes.set(id, {
-      style: {}, classList: { contains: () => true }, insertAdjacentHTML() {},
+      value: '', style: {}, classList: { contains: () => true },
+      insertAdjacentHTML(position, block) { assert.equal(position, 'afterbegin'); this.innerHTML = block + this.innerHTML; },
       addEventListener(event, handler) { this[event] = handler; },
     });
     return nodes.get(id);
   };
   return new Function('call', 'installedItems', 'view', '$', `
-    const t = x => x, esc = String, isImageIcon = () => false, connectionLabels = () => [];
+    ${helper('interpolate')}
+    const t = interpolate, esc = String, isImageIcon = () => false, connectionLabels = () => [];
     const marketItems = {}, workspaceParams = () => ({ workspaceId: 'workspace-1' });
     const noop = () => {}, refresh = noop, loadMarket = noop, showToast = noop, setDetailOpen = noop,
       cancelToolParameters = noop, renderPromptPage = noop, resetDetailTools = noop, syncGovernanceBar = noop,
-      recordLocalConversion = noop, renderTools = noop, sessionInjectionIssueText = () => '';
+      recordLocalConversion = noop, sessionInjectionIssueText = () => '';
+    const detailToolSources = new Map(), toolRenderLimit = 50;
+    ${['isDeprecatedTool', 'policyOptions', 'policySelect', 'policyBadge'].map(helper).join('\n')}
+    ${html.slice(html.indexOf('  function normalizeToolSearchText('), html.indexOf('  function openModal('))}
     let detailConnector, detailFailureState, detailNeedsReconfigure, detailReconnectKey, detailPrompts,
       promptPage, detailGovernance, detailToolServers, detailLoadId = 0;
     ${['isDetailOpenFor', 'detailTryLabel', 'refreshOpenToolDetail'].map(helper).join('\n')}
     const window = { __mcp: { ${['showDetail', 'showConnectionTools', 'reconnect'].map(method).join('\n')} } };
     ${listener}
-    return { ...window.__mcp, button: $('#detail-try-btn'), server: () => detailToolServers[0] };
+    return { ...window.__mcp, refreshOpenToolDetail, list: $('#detail-tools'), button: $('#detail-try-btn'), server: () => detailToolServers[0] };
   `)(call, installedItems, view, $);
+}
+
+for (const elapsed of [0, 60_001]) {
+  test(`#210 stdio discovery stays unknown and reconnectable after ${elapsed} ms`, async t => {
+    const host = makePluginContext({ withWeb: true });
+    t.after(async () => { for (const dispose of host.disposers.reverse()) await dispose(); });
+    const { apply } = await import('../lib/index.js');
+    const connectorId = 'slow-stdio';
+    const descriptor = { id: connectorId, name: 'Slow', auth: { mode: 'none' }, servers: [
+      { serverKey: 'main', serverName: connectorId, transport: 'stdio', command: 'node', args: ['server.js'] },
+    ] };
+    await apply(host.ctx, baseConfig({ connectors: [descriptor] }));
+    assert.ok((await host.webCall('connect', { connectorId })).ok);
+    const items = (await host.webCall('status')).detail.items;
+    const panel = await discoveryDetailPanel(host.webCall, items, 'market');
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const first = await host.webCall('toolsList', { connectorId });
+    assert.equal(first.detail.servers[0].pending, true);
+    now += elapsed;
+    await panel.showDetail(connectorId, { ...descriptor, connected: [items[0].key] });
+    const initial = panel.list.innerHTML;
+    assert.equal(panel.server().pending, elapsed === 0);
+    assert.doesNotMatch(initial, /tools-error|加载失败|重新检查|暂无可用工具/);
+    if (elapsed) {
+      assert.match(initial, /可继续等待.*重新连接/);
+      assert.doesNotMatch(initial, /正在发现/);
+    } else {
+      assert.equal(initial.match(/正在后台发现工具/g)?.length, 1);
+      assert.doesNotMatch(initial, /Host 日志|重新连接/);
+    }
+    assert.match(panel.button.textContent, /重新连接/);
+    assert.equal(panel.button.style.display, '');
+    await panel.refreshOpenToolDetail();
+    assert.equal(panel.list.innerHTML, initial);
+    assert.match(panel.button.textContent, /重新连接/);
+    const cached = await host.webCall('toolsList', { connectorId, cachedOnly: true });
+    for (const diagnostic of [cached.detail.diagnostic, cached.detail.discoveryDiagnostic]) {
+      assert.equal(diagnostic.code, 'host-tools-pending');
+      if (elapsed) assert.match(diagnostic.action, /可继续等待/);
+      else assert.doesNotMatch(diagnostic.action, /日志|重新检查|重新连接/);
+    }
+    host.tools.register({ name: 'mcp__slow-stdio__search', description: 'Search', parameters: {} });
+    await host.webCall('toolsList', { connectorId });
+    await panel.refreshOpenToolDetail();
+    assert.match(panel.list.innerHTML, /class="tool-name">search</);
+    assert.doesNotMatch(panel.list.innerHTML, /正在发现|可继续等待|tools-error/);
+    assert.doesNotMatch(panel.button.textContent, /重新连接/);
+  });
 }
 
 for (const action of ['reconnect with open detail', 'reopen installed tools']) {
@@ -5695,6 +5785,30 @@ test('session allowlist reconnect counts only the selected stdio tools', async t
   assert.equal(panel.detail.registeredTools, 2);
 });
 
+for (const failMount of [false, true]) {
+  test(`reconnect rejects a stale ${failMount ? 'failure' : 'mount'} if plugin disposal supersedes its epoch`, async t => {
+    let unload = false;
+    const host = makePluginContext({ loaderHooks: { onUpdate({ patch }) {
+      if (!unload || patch.disabled !== false) return;
+      host.disposers.splice(0).forEach(dispose => dispose());
+      if (failMount) throw new Error('stale mount failure');
+    } } });
+    t.after(() => host.disposers.forEach(dispose => dispose()));
+    const { apply } = await import('../lib/index.js');
+    await apply(host.ctx, baseConfig());
+    const configured = await host.tools.defs.get('mcp_connector_configure').execute({
+      name: 'Unload', serverName: 'unload', transport: 'stdio', command: 'node', args: ['server.js'],
+    });
+    assert.equal(configured.ok, true, configured.message);
+    host.tools.register({ name: 'mcp__unload__lookup', parameters: {} });
+    const reconnect = host.tools.defs.get('mcp_connector_reconnect');
+    unload = true;
+    const result = await reconnect.execute({ key: configured.detail.key });
+    assert.equal(result.ok, false);
+    assert.equal(result.detail.reason, 'superseded-by-transition');
+  });
+}
+
 test('重连保留记录，串行处理停用，并安全报告 provision 失败', async () => {
   let failReconnect = false;
   const updates = [];
@@ -5734,6 +5848,11 @@ test('重连保留记录，串行处理停用，并安全报告 provision 失败
     assert.match(failure.message, /Host 条目可能仍停用/);
     assert.equal(loader.entries.get('mcp-' + key).disabled, true);
     assert.equal((await tables.get('connections').get(key)).enabled, true);
+    const lifecycle = async () => (await tools.defs.get('mcp_connector_status').execute({})).detail.items.find(item => item.key === key).lifecycleState;
+    assert.equal(await lifecycle(), 'failed');
+    failReconnect = false;
+    assert.equal((await reconnect.execute({ key })).ok, true);
+    assert.equal(await lifecycle(), 'mounted');
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 
@@ -6472,7 +6591,7 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
 });
 
-async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, key = 'json-reports' } = {}) {
+async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, sessionIdleMinutes, key = 'json-reports' } = {}) {
   const { apply } = await import('../lib/index.js');
   const host = makePluginContext({ withWeb: true, shared, loaderHooks });
   const { ctx, tools, legacyConnection, webCall, tables } = host;
@@ -6505,7 +6624,7 @@ async function allowlistFixture(t, { shared, storage, connectors = [], persistSe
   };
   const dispose = async () => { for (const d of host.disposers.splice(0).reverse()) await d(); };
   t.after(dispose);
-  await apply(ctx, baseConfig({ connectors, persistSecrets, startupTimeoutMs, __grantJournalDir: null }));
+  await apply(ctx, baseConfig({ connectors, persistSecrets, startupTimeoutMs, sessionIdleMinutes, __grantJournalDir: null }));
   const read = async () => {
     const result = await webCall('sessionAllowlist', { key });
     assert.equal(result.ok, true, result.message);
@@ -7578,6 +7697,42 @@ test('session allowlist isolates bad snapshots and connection rows at installed 
   assert.ok(saved.tables.snapshots[snapshotId]);
 });
 
+test('turn-idle without turn tracking permits saved allowlist changes but rejects temporary grants', async t => {
+  mockDiscoveryFetch(t, () => {});
+  const first = await allowlistFixture(t);
+  assert.equal((await first.install()).ok, true);
+  assert.equal((await first.set(['private-a'], (await first.read()).revision)).ok, true);
+  await first.dispose();
+
+  const host = await allowlistFixture(t, { shared: first, sessionIdleMinutes: 60 });
+  const { check, read, set, key, name, agents, tools, webCall } = host;
+  assert.deepEqual((await read()).sessionIds, ['private-a']);
+  for (const ids of [['private-b'], []]) {
+    const saved = await set(ids, (await read()).revision);
+    assert.equal(saved.ok, true, saved.message);
+    assert.deepEqual((await host.record()).sessionAllowlist.sessionIds, ids);
+    check(...ids);
+  }
+  const { detail } = await webCall('status', {});
+  assert.equal(detail.sessionInjection.expiryMode, 'turn-idle');
+  assert.equal(detail.sessionInjection.idleMinutes, 60);
+  const row = detail.items.find(item => item.key === key);
+  assert.deepEqual(row.sessionInjectionMissingCapabilities, []);
+  assert.equal(row.sessionInjectionIssue, null);
+  assert.equal((await set([], (await read()).revision, 'always')).ok, true);
+  check('private-a', 'private-b');
+  assert.equal((await set(['private-a'], (await read()).revision)).ok, true);
+  check('private-a');
+  assert.equal((await set([], (await read()).revision, 'session')).ok, true);
+  const session = tools.defs.get('mcp_connector_session_tools');
+  for (const action of ['preview-activate', 'activate']) {
+    const result = await session.execute({ action, connectionKey: key, publicNames: [name], confirmed: true, expectedRevision: 0 }, { agent: agents[0] });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /轮次/);
+  }
+  check();
+});
+
 test('session allowlist survives restart, redacted overwrite revokes access, protected snapshot restores it', async t => {
   mockDiscoveryFetch(t, () => {});
   const first = await allowlistFixture(t);
@@ -7781,6 +7936,43 @@ test('direct JSON import detects conflicting serverName overrides across transpo
   assert.match(result.message, /Import failed: .*1 and 2.*json-team-reports/);
   assert.doesNotMatch(result.message, /reports\.example\.test|private/);
   assert.equal(host.loader.entries.size, 0);
+});
+
+test('Web 编辑配置切换到 CGNAT HTTP，确认前保留原连接，确认后校验并重连', async (t) => {
+  const host = makePluginContext({ withWeb: true });
+  t.after(async () => { for (const dispose of [...host.disposers].reverse()) await dispose(); });
+  const probes = [];
+  mockDiscoveryFetch(t, (request, url) => {
+    if (request.method === 'initialize') probes.push(String(url));
+  });
+  const { apply } = await import('../lib/index.js');
+  await apply(host.ctx, baseConfig());
+  const original = 'https://demo.example.test/mcp';
+  const target = 'http://100.96.1.2/mcp';
+  const created = await host.webCall('configure', { name: 'demo', url: original, authMode: 'none' });
+  assert.equal(created.ok, true, created.message);
+  const { key } = created.detail;
+  const read = async () => JSON.parse((await host.webCall('editableConnectionConfig', { key })).detail.json);
+  const document = await read();
+  const save = () => host.webCall('reconfigureConnection', { key, json: JSON.stringify(document) });
+  document.connections[0].url = target;
+  const denied = await save();
+  assert.equal(denied.ok, false);
+  assert.match(denied.message, /explicit confirmation/);
+  assert.equal(probes.includes(target), false);
+  assert.equal((await read()).connections[0].url, original);
+  assert.equal(host.loader.entries.get(`mcp-${key}`).options.config.url, original);
+  document.connections[0].allowInsecurePrivateNetwork = true;
+  const approved = await save();
+  assert.equal(approved.ok, true, approved.message);
+  assert.ok(probes.includes(target));
+  assert.equal(host.loader.entries.get(`mcp-${key}`).options.config.url, target);
+  const [saved] = (await read()).connections;
+  assert.equal(saved.url, target);
+  assert.equal(saved.allowInsecurePrivateNetwork, true);
+  document.connections[0].url = original;
+  assert.equal((await save()).ok, true);
+  assert.equal((await read()).connections[0].allowInsecurePrivateNetwork, undefined);
 });
 
 test('Web JSON import reviews and enables only selected entries, while keeping the Agent result contract', async (t) => {
@@ -9398,4 +9590,22 @@ test('session allowlist guards the governance writer during JSON lock cleanup', 
   assert.equal(result.ok, true, result.message);
   assert.equal(denied, true, 'the old in-memory policy cannot allow dispatch after deny reaches disk');
   host.check();
+});
+
+test('setInjectionMode disposal during persist reports failure without disabling the entry', async t => {
+  const host = await remoteReports(t);
+  const table = host.tables.get('connections');
+  const originalPut = table.put;
+  table.put = async (k, value) => {
+    await originalPut(k, value);
+    const pending = host.disposers.splice(0).reverse().map((dispose) => Promise.resolve().then(dispose));
+    await Promise.race([Promise.allSettled(pending), new Promise((resolve) => setTimeout(resolve, 50))]);
+  };
+  const revision = (await host.read()).revision;
+  const result = await host.webCall('setInjectionMode', {
+    key: host.key, mode: host.mode, sessionIds: ['private-a', 'private-b'], expectedRevision: revision,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.detail.reason, 'superseded-by-transition');
+  assert.equal(host.entry().disabled, false, 'superseded injection switch must not disable the entry');
 });

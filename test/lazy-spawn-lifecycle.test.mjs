@@ -15,6 +15,88 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+test('transition ownership guards epoch, token, dispose and guarded restoreState', () => {
+  const rec = { key: 'srv', serverName: 'srv', enabled: true, injectionMode: 'always' };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'srv' ? rec : null),
+  });
+  try {
+    const first = ctrl.beginTransition('srv');
+    assert.equal(first.ok, true);
+    const guard = { token: first.token, epoch: first.epoch };
+    assert.deepEqual(ctrl.checkTransitionOwnership('srv', guard), { ok: true });
+    assert.equal(ctrl.beginTransition('srv').reason, 'transition-in-progress');
+
+    const before = ctrl.captureState('srv');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'mounted', expectedEpoch: first.epoch }).state, 'mounted');
+    const mounted = ctrl.snapshot();
+    assert.equal(mounted.entries.srv.state, 'mounted');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: first.epoch - 1 }).reason, 'superseded-by-transition');
+    assert.equal(ctrl.snapshot().entries.srv.state, 'mounted');
+    assert.equal(ctrl.restoreState('srv', before, rec, guard), true);
+    assert.equal(ctrl.endTransition('srv', first.token), true);
+
+    const staleGuard = { token: first.token, epoch: first.epoch };
+    assert.equal(ctrl.checkTransitionOwnership('srv', staleGuard).reason, 'superseded-by-transition');
+    assert.equal(ctrl.restoreState('srv', before, rec, staleGuard), false, 'released guard must not restore stale snapshot');
+    const second = ctrl.beginTransition('srv');
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: first.epoch }).reason, 'superseded-by-transition');
+    const liveSnapshot = ctrl.captureState('srv');
+    ctrl.dispose();
+    assert.equal(ctrl.checkTransitionOwnership('srv', { token: second.token, epoch: second.epoch }).reason, 'controller-disposed');
+    assert.equal(ctrl.restoreState('srv', liveSnapshot, rec, { token: second.token, epoch: second.epoch }), false);
+    assert.equal(ctrl.noteProvisionOutcome(rec, { status: 'failed', expectedEpoch: second.epoch }).reason, 'controller-disposed');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
+test('registration evidence fails closed for malformed snapshots and keeps ambiguous names', () => {
+  const rec = { key: 'srv', serverName: 'srv', enabled: true, injectionMode: 'always' };
+  let response = { supported: true, tools: [] };
+  const ctrl = createLazySpawnController({
+    getLatestRecord: (k) => (k === 'srv' ? rec : null),
+    getAllRecords: () => [rec],
+    readRegisteredTools: () => response,
+    isToolAllowed: () => true,
+  });
+  try {
+    assert.equal(ctrl.capturePreExistingNames(rec).size, 0, 'trusted empty registration stays an empty Set');
+    for (const tools of [[{}], [null], [{ publicName: 'mcp__srv__a' }, {}], [{ name: '' }]]) {
+      response = { supported: true, tools };
+      assert.equal(ctrl.capturePreExistingNames(rec), null, 'malformed snapshot: ' + JSON.stringify(tools));
+      const verification = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(), allRecords: [rec] });
+      assert.equal(verification.verified, false);
+      assert.equal(verification.reason, 'host-registration-malformed');
+    }
+
+    response = {
+      supported: true,
+      tools: [{ name: 'a', publicName: 'mcp__srv__a' }],
+      conflictNames: ['mcp__srv__dupe'],
+    };
+    const captured = ctrl.capturePreExistingNames(rec);
+    assert.equal(captured.has('mcp__srv__a'), true);
+    assert.equal(captured.has('mcp__srv__dupe'), true, 'ambiguous candidate keeps its conflict name');
+    assert.equal(ctrl.verifyRegisteredTargets(rec, ['mcp__srv__dupe']).reason, 'ambiguous-registration');
+
+    response = {
+      supported: true,
+      tools: [{ name: 'a', publicName: 'mcp__srv__a', candidate: { name: 'other' } }],
+    };
+    const ambiguous = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(), allRecords: [rec] });
+    assert.equal(ambiguous.reason, 'ambiguous-registration');
+    assert.equal(ambiguous.verified, false);
+
+    response = { supported: true, tools: [{ name: 'a', publicName: 'mcp__srv__a' }] };
+    const recovered = ctrl.verifyRegisteredTargets(rec, ['mcp__srv__a'], { preExistingNames: new Set(['mcp__srv__dupe']), allRecords: [rec] });
+    assert.equal(recovered.verified, true);
+    assert.equal(recovered.bindingConfidence, 'name-only-unverified');
+  } finally {
+    ctrl.dispose();
+  }
+});
+
 test('process-mode defaults, explicit overrides, and validation', () => {
   assert.deepEqual(PROCESS_MODES, ['on-demand', 'persistent']);
   assert.equal(DEFAULT_IDLE_RECLAIM_MS, 5 * 60_000);
@@ -1001,4 +1083,104 @@ test('getStatusView exposes stopping during stop(), and stop() reports verified/
   } finally {
     ctrlVerified.dispose();
   }
+});
+
+test('noteProvisionOutcome isolates reconnect baselines without relaxing activation owner proof', t => {
+  const r = { key: 'k-tmdb', serverName: 'tmdb', injectionMode: 'session', enabled: true };
+  const names = ['mcp__tmdb__read'];
+  let tools = [];
+  let supported = true;
+  const lazy = createLazySpawnController({
+    getLatestRecord: () => r,
+    getAllRecords: () => [r],
+    getScopeBinding: () => ({ global: true, projects: [] }),
+    isRecordVisible: () => true,
+    isToolAllowed: () => true,
+    readRegisteredTools: () => ({ supported, tools }),
+    checkConsumers: () => ({ activeSessions: 0, inFlight: 0 }),
+    disableEntry: () => {},
+  });
+  t.after(lazy.dispose);
+
+  // 1) Deferred -> noteProvisionOutcome without snapshot remains fail-closed.
+  lazy.markDeferred(r, 'on-demand');
+  tools = [{ name: 'read' }];
+  lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect' });
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'owner-unverified');
+
+  // 2) Keep a clean snapshot for diagnostics, not as activation proof.
+  tools = [];
+  const cleanPre = lazy.capturePreExistingNames(r);
+  assert.deepEqual([...cleanPre], []);
+  tools = [{ name: 'read' }];
+  const genBefore = lazy.statusOf(r.key).generation;
+  const tx1 = lazy.beginTransition(r.key);
+  assert.equal(tx1.ok, true);
+  // Stale epoch must be rejected without mutating generation/state.
+  assert.deepEqual(
+    lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', expectedEpoch: tx1.epoch - 1, freshMount: true, preExistingNames: new Set() }),
+    { ok: false, reason: 'superseded-by-transition' },
+  );
+  assert.equal(lazy.statusOf(r.key).generation, genBefore);
+  const committed = lazy.noteProvisionOutcome(r, {
+    status: 'mounted',
+    reason: 'reconnect',
+    expectedEpoch: tx1.epoch,
+    freshMount: true,
+    preExistingNames: cleanPre,
+  });
+  // Mutating the caller's Set after commit must not poison the stored baseline.
+  cleanPre.add('mcp__tmdb__read');
+  assert.equal(committed.state, 'mounted');
+  assert.ok(lazy.statusOf(r.key).generation > genBefore, 'fresh snapshot must bump generation');
+  assert.equal(lazy.endTransition(r.key, tx1.token), true);
+  assert.deepEqual(committed.preExistingNames, new Set());
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'owner-unverified');
+  const replacing = lazy.beginTransition(r.key);
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'transition-in-progress');
+  assert.equal(lazy.endTransition(r.key, replacing.token), true);
+
+  // 3) Pre-existing same-name evidence is retained for registration verification.
+  const collidingPre = lazy.capturePreExistingNames(r);
+  assert.deepEqual([...collidingPre], names);
+  const genBeforeCollide = lazy.statusOf(r.key).generation;
+  const colliding = lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: collidingPre });
+  assert.ok(lazy.statusOf(r.key).generation > genBeforeCollide, 'fresh mount must unconditionally bump generation');
+  assert.equal(lazy.verifyRegisteredTargets(r, names, { preExistingNames: colliding.preExistingNames }).reason, 'pre-existing-same-name');
+
+  // 4) Stale baseline pollution regression: clean baseline -> capture fails (null) on remount
+  //    -> Host reads recover later => MUST bump generation and clear baseline (owner-unverified).
+  tools = [];
+  const cleanAgain = lazy.capturePreExistingNames(r);
+  tools = [{ name: 'read' }];
+  assert.deepEqual(lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: cleanAgain }).preExistingNames, new Set());
+  supported = false;
+  const failedPre = lazy.capturePreExistingNames(r);
+  assert.equal(failedPre, null);
+  const genBeforeFailed = lazy.statusOf(r.key).generation;
+  const failedCapture = lazy.noteProvisionOutcome(r, { status: 'mounted', reason: 'reconnect', freshMount: true, preExistingNames: failedPre });
+  assert.ok(lazy.statusOf(r.key).generation > genBeforeFailed, 'failed capture on remount must still bump generation');
+  assert.equal(failedCapture.preExistingNames, undefined);
+  supported = true;
+  assert.equal(lazy.checkActivationBlock(r, names).reason, 'owner-unverified');
+});
+
+test('only same-generation status updates can inherit a clean mount baseline', t => {
+  const r = { key: 'k-tmdb', serverName: 'tmdb', injectionMode: 'session', enabled: true };
+  const lazy = createLazySpawnController({ getLatestRecord: () => r });
+  t.after(lazy.dispose);
+  lazy.noteProvisionOutcome(r, { status: 'mounted', generation: 42 });
+  const mounted = lazy.noteProvisionOutcome(r, { status: 'mounted', freshMount: true, generation: 42, preExistingNames: new Set() });
+  assert.ok(mounted.generation > 42);
+  const ready = lazy.noteProvisionOutcome(r, { status: 'ready' });
+  assert.equal(ready.generation, mounted.generation);
+  assert.deepEqual(ready.preExistingNames, new Set());
+  lazy.noteProvisionOutcome(r, { status: 'failed', reason: 'reconnect-failed', freshMount: true });
+  assert.equal(lazy.noteProvisionOutcome(r, { status: 'mounted' }).preExistingNames, undefined);
+});
+
+test('a malformed Host registration snapshot cannot certify an empty baseline', t => {
+  const lazy = createLazySpawnController({ readRegisteredTools: () => ({ supported: true }) });
+  t.after(lazy.dispose);
+  assert.equal(lazy.capturePreExistingNames({ key: 'k-tmdb', serverName: 'tmdb', injectionMode: 'session', enabled: true }), null);
 });

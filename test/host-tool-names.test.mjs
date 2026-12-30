@@ -52,3 +52,22 @@ test('unsupported or malformed readers fail explicitly instead of reviving the s
   assert.throws(() => readHostToolNames({ definitions: () => null }), /不兼容/);
   assert.throws(() => readHostToolNames({ definitions: () => [{ name: 1 }] }), /不兼容/);
 });
+
+test('ambiguous visible candidates are reported as conflicts instead of missing', () => {
+  const definition = { name: 'mcp__fixture__read' };
+  const tools = {
+    visible: () => new Map([
+      ['mcp__fixture__read', definition],
+      ['mcp__fixture__dupe', { name: 'other-tool', definitions: [] }],
+    ]),
+    names: () => [],
+  };
+  const conflicts = [];
+  const registered = readHostRegisteredTools(tools, (name) => name.startsWith('mcp__fixture__'), {
+    onConflict: (name) => conflicts.push(name),
+  });
+  assert.deepEqual(registered, [definition]);
+  assert.deepEqual(conflicts, ['mcp__fixture__dupe']);
+  // Display-only reads keep callable definitions and never throw on ambiguity.
+  assert.deepEqual(readHostRegisteredTools(tools, (name) => name.startsWith('mcp__fixture__')), [definition]);
+});

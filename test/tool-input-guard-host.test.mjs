@@ -14,7 +14,10 @@ if (process.env.DSH_HOST_INTEGRATION_ANCHOR) {
   const load = (name) => import(pathToFileURL(require.resolve(name)).href);
   host = { ...await load('@deepseek-ai/cordis'), ...await load('@deepseek-ai/dsh-tools'),
     bridge: await load('@deepseek-ai/dsh-mcp-client') };
-  if (typeof host.ToolRuntime.prototype.selectExecutor === 'function') {
+  const executor = typeof host.ToolRuntime.prototype.selectExecutor === 'function';
+  if (process.env.DSH_EXPECT_NATIVE) assert.equal(process.env.DSH_EXPECT_NATIVE,
+    executor ? 'tool-executor-native' : typeof host.ToolRuntime.prototype.setRoot === 'function' ? 'tool-registry-native' : null);
+  if (executor) {
     const executorRequire = createRequire(require.resolve('@deepseek-ai/dsh-agent-loop'));
     host.native = await import(pathToFileURL(executorRequire.resolve('@deepseek-ai/dsh-tool-executor-native')).href);
   } else if (typeof host.ToolRuntime.prototype.setRoot === 'function') {

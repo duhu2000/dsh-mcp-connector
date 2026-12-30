@@ -22,10 +22,19 @@ concurrency:
   queue: max
 
 jobs:
-  publish:
+  host-gate:
     if: github.event_name == 'push' && github.event.created && !github.event.deleted && github.run_attempt == '1'
     permissions:
       contents: read
+      actions: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: host-gate
+    if: github.event_name == 'push' && github.event.created && !github.event.deleted && github.run_attempt == '1'
+    permissions:
+      contents: read
+      actions: read
       id-token: write
     runs-on: ubuntu-latest
     steps:
@@ -68,6 +77,9 @@ jobs:
           curl --fail --silent --show-error "https://registry.npmjs.org/dsh-mcp-connector?run=$GITHUB_RUN_ID" |
             jq -e --arg v "${GITHUB_REF_NAME#v}" '(.versions | type == "object") and (.versions | has($v) | not)' > /dev/null
       - name: Require current DSH compatibility for the release candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DSH_SOURCE: ${{ needs.host-gate.outputs.source }}
         run: npm run host:check -- --candidate
       - name: Publish the reviewed tarball with Trusted Publishing
         run: npm publish "$REVIEWED_TGZ" --access public
