@@ -7,8 +7,8 @@ export { testedHosts };
 // Reviewed release channels. A promotion between two tested builds is still news.
 export const reviewedChannels = { latest: '0.3.0-rc.5', next: '0.4.0-rc.1', alpha: '0.4.0-alpha.3' };
 const channels = Object.keys(reviewedChannels);
-const connector = 'dsh-mcp-connector';
-const host = '@deepseek-ai/dsh';
+export const connector = 'dsh-mcp-connector';
+export const host = '@deepseek-ai/dsh';
 
 export async function npmJson(path, request = fetch) {
   const response = await request('https://registry.npmjs.org/' + path, {
@@ -20,18 +20,21 @@ export async function npmJson(path, request = fetch) {
 
 // Mirrors DSH app-boot: engines.dsh takes precedence. Otherwise every DSH peer
 // must accept the runtime version, including prereleases, without exemptions.
-export function rejects(manifest, version) {
-  const requirements = Object.hasOwn(manifest.engines ?? {}, 'dsh')
+export function requirements(manifest) {
+  return Object.hasOwn(manifest.engines ?? {}, 'dsh')
     ? { 'engines.dsh': manifest.engines.dsh }
     : Object.fromEntries(Object.entries(manifest.peerDependencies ?? {})
       .filter(([name]) => /^@deepseek-ai\/dsh(?:-|$)/.test(name)));
-  return Object.entries(requirements).filter(([key, range]) => {
+}
+
+export function rejects(manifest, version) {
+  return Object.entries(requirements(manifest)).filter(([key, range]) => {
     if (key !== 'engines.dsh' && ['workspace:^', 'workspace:~', 'workspace:*'].includes(range)) return false;
     return typeof range !== 'string' || !range.trim() || !semver.satisfies(version, range, { includePrerelease: true });
   }).map(([name]) => name);
 }
 
-function validateConnector(pkg) {
+export function validateConnector(pkg) {
   if (pkg?.name !== connector || !semver.valid(pkg.version) || !pkg.dsh?.bundle ||
       !pkg.peerDependencies?.['@deepseek-ai/dsh-mcp-client']) throw new Error('Invalid connector manifest');
 }
@@ -46,10 +49,8 @@ async function readConnectorNext(request) {
   }
 }
 
-export function inspectHosts(metadata, candidate, published) {
+export function readChannels(metadata) {
   if (metadata?.name !== host || !metadata.versions || !metadata['dist-tags']) throw new Error('Invalid DSH registry data');
-  validateConnector(candidate);
-  if (published !== null) validateConnector(published);
   const tags = new Map();
   const channelChanges = [];
   for (const channel of channels) {
@@ -64,6 +65,13 @@ export function inspectHosts(metadata, candidate, published) {
     if (!tags.has(version)) tags.set(version, []);
     tags.get(version).push(channel);
   }
+  return { tags, channelChanges };
+}
+
+export function inspectHosts(metadata, candidate, published) {
+  const { tags, channelChanges } = readChannels(metadata);
+  validateConnector(candidate);
+  if (published !== null) validateConnector(published);
   // A tested 0.4 alpha must not hide 0.3 releases that left a tag between polls.
   const newVersions = Object.keys(metadata.versions).filter(v => semver.valid(v) && semver.gt(v, reviewedChannels.latest));
   const versions = [...new Set([...testedHosts, ...tags.keys(), ...newVersions])].sort(semver.compare);

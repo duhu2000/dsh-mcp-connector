@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { copyFileSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { connector, host, requirements } from './check-dsh-hosts.mjs';
+import { groupsFor } from './dsh-host-plan.mjs';
+
+const repo = realpathSync(fileURLToPath(new URL('../', import.meta.url)));
+const json = file => JSON.parse(readFileSync(file, 'utf8'));
+const suites = {
+  base: { files: ['plugin-compatibility-host', 'session-injection-host', 'local-overrides-host', 'tool-input-guard-host'],
+    required: ['DSH MCP client and connector agree', 'DSH composes the connector bundle without a version exemption',
+      'session tools are hidden', 'installed DSH bridge:', 'real Host → Streamable HTTP:'], minimum: 5 },
+  workspace: { files: ['live-workspace-host'], minimum: 16,
+    required: ['real DSH first tool declaration', 'real DSH updates project and activated tools on root changes and JSONL resume',
+      'real DSH never sends revoked declarations', 'real DSH keeps explicit ownership for nested and shared roots'] },
+  json: { files: ['plugin-flow', 'session-storage'], pattern: 'session allowlist|: DSH JSON$|\\(dsh\\)$',
+    minimum: 145, required: ['session allowlist', 'startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
+      'shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON',
+      'session write lock: concurrent Hosts recover after a writer exits (dsh)'] },
+  web: { files: ['web-dsh-host'], pattern: 'DSH Connection admits', minimum: 1,
+    required: ['DSH Connection admits signed browser sessions on the bind IP and configured hosts'] },
+};
+
+export function checkCases(group, version, names) {
+  const suite = suites[group];
+  if (!suite || !Array.isArray(names) || names.length < suite.minimum || !names.every(n => typeof n === 'string') ||
+      new Set(names).size !== names.length) return false;
+  if (group === 'workspace' && version.startsWith('0.4.') &&
+      !names.includes('resource removal, subdirectory access and project switch')) return false;
+  return suite.required.every(prefix => names.some(name => name.startsWith(prefix)));
+}
+
+function checkInstall(directory, name, version, integrity) {
+  const path = join(directory, 'node_modules', name);
+  const manifest = json(join(path, 'package.json'));
+  const entry = json(join(directory, 'package-lock.json')).packages['node_modules/' + name];
+  assert.equal(realpathSync(path), path);
+  assert.equal(manifest.name, name);
+  assert.equal(manifest.version, version);
+  assert.equal(entry.version, version);
+  assert.ok(integrity && entry.integrity === integrity, 'Unexpected integrity for ' + name);
+}
+
+// Test helpers are placed next to the installed package, so even static
+// ../lib imports use its files. Never copy connector code into the fixture.
+export function checkTarget(directory, root, target) {
+  if (target.kind === 'main') {
+    assert.equal(root, repo);
+  } else {
+    assert.ok(['npm', 'pr'].includes(target.kind));
+    assert.equal(root, join(directory, 'node_modules', connector), 'Incorrect connector path');
+    checkInstall(directory, connector, target.version, target.integrity);
+  }
+  assert.equal(realpathSync(join(root, 'lib')), join(root, 'lib'));
+  const pkg = json(join(root, 'package.json'));
+  assert.equal(pkg.name, connector);
+  assert.equal(pkg.version, target.version);
+  if (target.kind === 'npm') assert.deepEqual(requirements(pkg), target.requirements);
+  const hash = createHash('sha256');
+  for (const file of ['package.json', 'cordis.patch.yml', 'lib/index.js', 'lib/session-injection.js']) {
+    const path = join(root, file);
+    assert.equal(realpathSync(path), path);
+    hash.update(readFileSync(path));
+  }
+  return hash.digest('hex');
+}
+
+export function componentsFor(row) {
+  const names = ['app-boot', 'tools', 'scope', 'mcp-client'];
+  if (row.groups.includes('workspace')) names.push('workspace', 'agent-loop', 'storage-domain', 'storage-json');
+  if (row.groups.includes('web')) names.push('client-connection');
+  return names;
+}
+
+function checkHost(directory, row) {
+  checkInstall(directory, host, row.version, row.integrity);
+  const require = createRequire(join(directory, 'package.json'));
+  const names = componentsFor(row);
+  for (const part of names) {
+    const name = host + '-' + part;
+    const file = require.resolve(name + '/package.json');
+    assert.equal(realpathSync(file), join(directory, 'node_modules', name, 'package.json'));
+    assert.equal(json(file).version, row.version, name);
+  }
+  return names;
+}
+
+function installTests(root, groups) {
+  const paths = ['fixtures/local-overrides-server.cjs', 'fixtures/nested-arguments.mjs'];
+  for (const group of groups) for (const file of suites[group].files) paths.push('test/' + file + '.test.mjs');
+  if (groups.includes('json')) paths.push('test/mock-oauth-server.mjs', 'test/mock-public-egress.mjs',
+    'scripts/fixtures/session-storage-worker.mjs');
+  for (const file of paths) {
+    const dest = join(root, file);
+    mkdirSync(dirname(dest), { recursive: true });
+    assert.equal(realpathSync(dirname(dest)), dirname(dest));
+    copyFileSync(join(repo, file), dest);
+  }
+}
+
+export function readResults(result, group, version) {
+  const tap = result.stdout ?? '';
+  const names = [...tap.matchAll(/^\s*ok \d+ - (.+)$/gm)].map(match => match[1].trim());
+  const ok = result.status === 0 && !result.signal && !result.error &&
+    ['fail', 'cancelled', 'skipped', 'todo'].every(k => new RegExp('^# ' + k + ' 0\\r?$', 'm').test(tap)) &&
+    Number(/^# tests (\d+)/m.exec(tap)?.[1]) === names.length && checkCases(group, version, names);
+  return { group, names, ok };
+}
+
+export function runRow(row, fixture) {
+  const directory = realpathSync(resolve(fixture));
+  const { target, version } = row;
+  assert.equal(row.os, ({ linux: 'ubuntu-latest', win32: 'windows-latest' })[process.platform]);
+  assert.deepEqual(row.groups, target.kind === 'npm' ? ['base'] : groupsFor(version));
+  const components = checkHost(directory, row);
+  const profile = join(directory, 'profile');
+  const root = target.kind === 'main' ? repo : join(profile, 'node_modules', connector);
+  const content = checkTarget(profile, root, target);
+  if (root !== repo) installTests(root, row.groups);
+  const anchor = join(directory, 'package.json');
+  const env = { ...process.env, DSH_SESSION_HOST_VERSION: version, DSH_CONNECTOR_ROOT: root,
+    DSH_CONNECTOR_KIND: target.kind, DSH_HOST_INTEGRATION_ANCHOR: anchor, DSH_SESSION_HOST_INTEGRATION_ANCHOR: anchor,
+    DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: anchor, DSH_WEB_TEST_ANCHOR: anchor };
+  const results = row.groups.map(group => {
+    const { files, pattern } = suites[group];
+    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap',
+      ...(pattern ? ['--test-name-pattern=' + pattern] : []), ...files.map(f => 'test/' + f + '.test.mjs')],
+    { cwd: root, env, encoding: 'utf8', timeout: 600000, maxBuffer: 8 * 1024 * 1024 });
+    const result = readResults(run, group, version);
+    console.log(version, target.kind, group, result.names.length, result.ok ? 'passed' : 'failed');
+    if (!result.ok) console.error(run.error?.code ?? run.signal ?? run.stderr, run.stdout?.slice(-4000));
+    return result;
+  });
+  assert.equal(checkTarget(profile, root, target), content);
+  return { row, node: process.versions.node, components, content, results };
+}

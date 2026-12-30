@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import semver from 'semver';
-import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
+import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
+import { inspectHosts, rejects, reviewedChannels, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
 import {
   checkRegion, connectorEntry, inspectMarket, marketObservation, marketVersion, searchSummary,
 } from '../scripts/check-market-visibility.mjs';
@@ -12,9 +13,12 @@ import {
 const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
 const candidate = JSON.parse(read('package.json'));
 const client = '@deepseek-ai/dsh-mcp-client';
+// Keep historical compatibility examples independent of changes to npm tags.
 const latest = '0.3.0-rc.5';
 const next = '0.4.0-rc.1';
-const untested = '0.3.0-rc.6';
+const [backfill] = upcomingRCs('0.3.0', 1);
+const [futureRC] = upcomingRCs('0.4.0', 1);
+const untested = semver.inc(semver.rsort([...testedHosts])[0], 'patch');
 const alpha = '0.4.0-alpha.3';
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: '0.3.0-rc.1' } };
 function registry(tags = {}, extra = []) {
@@ -53,12 +57,13 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
 
 test('0.4 peers pass preflight without promoting untested hosts to the reviewed matrix', () => {
   assert.equal(Object.hasOwn(candidate.engines ?? {}, 'dsh'), false);
-  for (const version of ['0.4.0-alpha.4', '0.4.0-beta.1', '0.4.0-rc.2', '0.4.0', '0.4.1-alpha.1', '0.4.1', '0.4.99']) {
+  for (const version of ['0.4.0-alpha.4', '0.4.0-beta.1', futureRC, '0.4.0', '0.4.1-alpha.1', '0.4.1', '0.4.99']) {
+    const tested = testedHosts.includes(version);
     const report = inspectHosts(registry({ next: version }), candidate, candidate);
     assert.deepEqual(report.results.find(r => r.version === version), {
-      version, channels: ['next'], tested: false, local: [], live: [], review: true,
+      version, channels: ['next'], tested, local: [], live: [], review: !tested,
     });
-    assert.equal(report.candidateOk, false, version);
+    assert.equal(report.candidateOk, tested, version);
   }
 });
 
@@ -92,23 +97,24 @@ test('missing prerelease support in 0.2.129 fails both published and candidate c
   assert.equal(report.candidateOk, true);
   assert.equal(report.publishedOk, false);
   assert.deepEqual(report.results.filter(r => r.live.length).map(r => r.version),
-    ['0.3.0-alpha.1', '0.4.0-alpha.1', '0.4.0-alpha.2', alpha, next]);
+    testedHosts.filter(v => v === '0.3.0-alpha.1' || v.startsWith('0.4.')));
   assert.equal(inspectHosts(data, old, null).candidateOk, false);
 });
 
 test('promoting the tested alpha alerts without blocking the candidate', () => {
-  const promoted = inspectHosts(registry({ latest: alpha }), candidate, candidate);
-  assert.deepEqual(promoted.channelChanges, [{ channel: 'latest', from: latest, to: alpha }]);
+  const to = reviewedChannels.latest === alpha ? '0.4.0-alpha.2' : alpha;
+  const promoted = inspectHosts(registry({ ...reviewedChannels, latest: to }), candidate, candidate);
+  assert.deepEqual(promoted.channelChanges, [{ channel: 'latest', from: reviewedChannels.latest, to }]);
   assert.equal(promoted.candidateOk, true);
 });
 
 test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { alpha: '0.4.0-alpha.4' }, { next: untested }, { next: '0.4.0-rc.2' }, { latest: '0.3.0' }]) {
+  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { alpha: futureRC }, { next: backfill }, { next: futureRC }, { latest: untested }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
     assert.equal(report.candidateOk, false);
     assert.ok(report.results.some(r => r.review));
   }
-  const result = inspectHosts(registry({}, ['0.3.1']), candidate, candidate).results.find(r => r.version === '0.3.1');
+  const result = inspectHosts(registry({}, [untested]), candidate, candidate).results.find(r => r.version === untested);
   assert.equal(result.review, true);
   assert.deepEqual(result.local, []);
 });
@@ -186,22 +192,25 @@ test('a stale but visible entry is distinguished from a fully synchronized listi
 });
 
 test('switching latest to a tested version alerts without blocking a compatible release', () => {
-  const current = inspectHosts(registry(), candidate, candidate);
+  const current = inspectHosts(registry(reviewedChannels), candidate, candidate);
   assert.deepEqual(current.channelChanges, []);
-  assert.deepEqual(current.results.find(r => r.version === next), {
+  assert.equal(current.candidateOk, true);
+  const historical = inspectHosts(registry(), candidate, candidate);
+  assert.deepEqual(historical.results.find(r => r.version === next), {
     version: next, channels: ['next'], tested: true, local: [], live: [], review: false,
   });
   const shared = inspectHosts(registry({ next: latest }), candidate, candidate);
   assert.deepEqual(shared.results.find(r => r.version === latest).channels, ['latest', 'next']);
-  assert.deepEqual(shared.channelChanges, [{ channel: 'next', from: next, to: latest }]);
   assert.equal(shared.candidateOk, true);
-  const rollback = inspectHosts(registry({ latest: '0.3.0-rc.4' }), candidate, candidate);
-  assert.deepEqual(rollback.channelChanges, [{ channel: 'latest', from: latest, to: '0.3.0-rc.4' }]);
-  assert.equal(rollback.candidateOk, true);
-  assert.equal(rollback.publishedOk, true);
-  const missing = registry();
-  delete missing['dist-tags'].next;
-  assert.deepEqual(inspectHosts(missing, candidate, candidate).channelChanges, [{ channel: 'next', from: next, to: null }]);
+  for (const [channel, to] of [['next', latest], ['latest', '0.3.0-rc.4'], ['next', null]]) {
+    const data = registry({ ...reviewedChannels, [channel]: to ?? reviewedChannels[channel] });
+    if (to === null) delete data['dist-tags'][channel];
+    const result = inspectHosts(data, candidate, candidate);
+    const from = reviewedChannels[channel];
+    assert.deepEqual(result.channelChanges, from === to ? [] : [{ channel, from, to }]);
+    assert.equal(result.candidateOk, true);
+    assert.equal(result.publishedOk, true);
+  }
 });
 
 async function probeTags(t, tag, published = candidate, metadata = registry()) {
@@ -233,7 +242,7 @@ test('both npm tags on 0.2.135 still reject alpha.2, alpha.3 and rc.1 after the 
   assert.equal(code, 1);
   assert.deepEqual(snapshot.review, []);
   assert.deepEqual(snapshot.local, []);
-  const rejected = ['0.4.0-alpha.2', alpha, next];
+  const rejected = testedHosts.filter(v => v.startsWith('0.4.') && v !== '0.4.0-alpha.1');
   assert.deepEqual(snapshot.live, rejected);
   assert.deepEqual(snapshot.connectorNext, { version: published.version, rejected });
 });

@@ -1,0 +1,146 @@
+import { isDeepStrictEqual as same } from 'node:util';
+import { validateConnector, rejects, requirements } from './check-dsh-hosts.mjs';
+import { integrityOf, groupsFor, platforms } from './dsh-host-plan.mjs';
+import { checkCases, componentsFor } from './dsh-regression-runner.mjs';
+
+const labels = ['latest', 'next'];
+const keyOf = (label, row) => [label, row.version, row.os].join('/');
+const identity = (row) => ({ target: row.target, integrity: row.integrity, groups: row.groups, suite: row.suite });
+
+function alreadyChecked(slot, row) {
+  if (!slot?.pass || slot.fault || !slot.source || slot.source.mode !== 'monitor') return false;
+  // A push runs full CI. For periodic discovery, keep the original main
+  // observation (including its SHA); never attribute it to a later commit.
+  if (row.target.kind === 'main' && slot.pass.target?.kind === 'main') {
+    return slot.source.sha === slot.pass.target.sha && same(slot.pass, { ...identity(row), target: slot.pass.target });
+  }
+  return same(slot.pass, identity(row));
+}
+
+function published(pkg) {
+  if (!pkg) return null;
+  validateConnector(pkg);
+  return { kind: 'npm', version: pkg.version, integrity: integrityOf(pkg), requirements: requirements(pkg) };
+}
+
+// The checkpoint belongs only to the parallel monitor. Never treat it as
+// evidence for a full run, even when the version numbers happen to match.
+export function planRun({ scan, candidate, run, packages = {}, previous, suite, pr }) {
+  const monitor = run.mode === 'monitor';
+  const prior = monitor ? previous : null;
+  if (prior && (prior.run.number > run.number ||
+      (prior.run.id === run.id && Number(prior.run.attempt) > Number(run.attempt)))) {
+    throw new Error('Older monitor run cannot supersede the current checkpoint');
+  }
+  const slots = { ...prior?.slots };
+  const errors = [...scan.errors];
+  const rows = [];
+  const rejected = [];
+  const channels = {};
+  const targets = [{ target: pr ?? { kind: 'main', version: candidate.version, sha: run.sha },
+    manifest: candidate, labels: [pr ? 'pr' : 'main'] }];
+  if (monitor) for (const label of labels) {
+    const target = published(packages[label]);
+    channels[label] = target;
+    if (!target) {
+      errors.push('Unavailable npm ' + label);
+      continue;
+    }
+    const existing = targets.find(t => same(t.target, target));
+    if (existing) existing.labels.push(label);
+    else targets.push({ target, manifest: packages[label], labels: [label] });
+  }
+
+  for (const host of scan.matrix) for (const item of targets) {
+    const { target, manifest } = item;
+    const row = { ...host, target, suite, run, groups: target.kind === 'npm' ? ['base'] : host.groups };
+    const needed = [];
+    for (const label of item.labels) {
+      const key = keyOf(label, row);
+      const slot = slots[key];
+      if (rejects(manifest, host.version).length) {
+        rejected.push({ key, target });
+      } else if (!alreadyChecked(slot, row)) needed.push(label);
+    }
+    if (needed.length) rows.push({ ...row, labels: needed, id: rows.length });
+  }
+  return { run, rows, slots, rejected, errors, channels, catalog: scan.catalog,
+    hosts: scan.hosts, legacy: scan.legacy, review: scan.review, suite };
+}
+
+function verify(row, report) {
+  if (!same(row, report?.row) || !Array.isArray(report.results) ||
+      !/^[a-f0-9]{64}$/.test(report.content) || !report.node ||
+      !same(componentsFor(row), report.components) ||
+      !same(row.groups, report.results.map(item => item?.group))) return { status: 'incomplete' };
+  const failed = report.results.filter(r => r.ok !== true || !checkCases(r.group, row.version, r.names));
+  return failed.length ? { status: 'failed', groups: failed.map(r => r.group) } : { status: 'passed' };
+}
+
+export function summarize(plan, reports, packages = {}, matrixStatus = 'success') {
+  const { run, catalog, rows, channels, suite } = plan;
+  const slots = { ...plan.slots };
+  const errors = [...plan.errors];
+  const outcomes = [];
+  const outdated = new Set();
+  const monitor = run.mode === 'monitor';
+  if (monitor) for (const label of labels) {
+    if (!channels[label] || !same(published(packages[label]), channels[label])) {
+      outdated.add(label);
+      errors.push('Recheck npm ' + label);
+    }
+  }
+  // Only replace the previous incident after rechecking the channel identity.
+  for (const { key, target } of plan.rejected) {
+    if (!outdated.has(key.split('/')[0])) slots[key] = { fault: { key, target, groups: ['admission'] } };
+  }
+  if (matrixStatus !== 'success' && !(matrixStatus === 'skipped' && !rows.length && monitor)) {
+    errors.push('Matrix ' + matrixStatus);
+  }
+  if (reports.length !== rows.length) errors.push('Unexpected report count');
+  if (!plan.hosts.length || !rows.length && !monitor) errors.push('Empty host matrix');
+  const seen = new Set();
+  for (const [id, row] of rows.entries()) {
+    const matches = reports.filter(report => report?.row?.id === id);
+    const valid = row.id === id && same(row.run, run) && row.suite === suite && row.integrity === catalog[row.version] &&
+      same(row.groups, row.target.kind === 'npm' ? ['base'] : groupsFor(row.version));
+    const outcome = valid && matches.length === 1 && ['success', 'failure'].includes(matrixStatus)
+      ? verify(row, matches[0]) : { status: 'incomplete' };
+    outcomes.push({ id, ...outcome });
+    for (const label of row.labels) {
+      const key = keyOf(label, row);
+      if (seen.has(key)) errors.push('Duplicate ' + key);
+      seen.add(key);
+      if (outdated.has(label) || outcome.status === 'incomplete') {
+        slots[key] = { fault: slots[key]?.fault };
+      } else if (outcome.status === 'passed') {
+        slots[key] = { pass: identity(row), source: run };
+      } else {
+        slots[key] = { fault: { key, target: row.target, groups: outcome.groups } };
+      }
+    }
+  }
+  // A failed matrix with no failed or missing row is not a complete observation.
+  // Keep previous incidents until the infrastructure failure is resolved.
+  if (monitor && matrixStatus === 'failure' && outcomes.every(o => o.status === 'passed')) {
+    for (const row of rows) for (const label of row.labels) {
+      const key = keyOf(label, row);
+      slots[key] = { fault: plan.slots[key]?.fault };
+      outcomes[row.id] = { id: row.id, status: 'incomplete' };
+    }
+  }
+  // Even a zero-work poll must account for both platforms of every target.
+  const expected = monitor ? ['main', ...labels] : [run.mode];
+  for (const host of plan.hosts) for (const os of platforms) for (const label of expected) {
+    const key = keyOf(label, { ...host, os });
+    const slot = slots[key];
+    if (!slot?.pass || outdated.has(label) || !same(slot.pass.groups, labels.includes(label) ? ['base'] : host.groups) ||
+        slot.pass.suite !== suite || slot.pass.integrity !== host.integrity ||
+        (labels.includes(label) && !same(slot.pass.target, channels[label])) ||
+        (!monitor && !seen.has(key))) errors.push('Unverified ' + key);
+    if (outdated.has(label)) slots[key] = { fault: slot?.fault };
+  }
+  const faults = Object.values(slots).flatMap(slot => slot.fault ? [slot.fault] : []);
+  return { run, catalog, slots, faults, outcomes, errors, ok: !errors.length && !faults.length &&
+    !plan.rejected.length && outcomes.every(o => o.status === 'passed') };
+}
