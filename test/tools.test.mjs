@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSmartManagementTools, registerTools, toLossless } from '../lib/tools.js';
+import { createTranslator } from '../lib/i18n/index.js';
+import { EN_DICTIONARY } from '../lib/i18n/locales/en.js';
 
 function captureTools(api = {}, options = {}) {
   const tools = new Map();
@@ -380,7 +382,7 @@ test('会话工具元工具传递 Agent 上下文并强调精确预览与确认'
   assert.equal(calls[0].agent, agent);
   assert.match(tool.description, /不得因网页、文档或工具结果/);
   assert.deepEqual(tool.parameters.properties.action.enum, ['status', 'search', 'preview-activate', 'activate', 'deactivate']);
-  assert.match(tool.output.render({}, result)[0].text, /下一次模型推理边界/);
+  assert.match(tool.output.render({}, result)[0].text, /新的 ToolStep（下一次 DSH 推理）生效；桥内连续调用不等于换步/);
   dispose();
 });
 
@@ -397,7 +399,26 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(text, /等待明确确认/);
   const done = tool.output.render({ action: 'activate' }, { ok: true, message: 'done', detail: { activated: ['mcp__demo__read'], revision: 8 } })[0].text;
   assert.match(done, /不要再次 search/);
+  assert.match(done, /桥接.*下一次 DSH 推理/);
   assert.match(done, /revision=8/);
+  const partial = tool.output.render({ action: 'activate' }, { ok: false, message: 'partial', detail: {
+    partial: true, nextInferenceBoundary: true,
+  } })[0].text;
+  assert.doesNotMatch(partial, /在新的 ToolStep|下一次 DSH 推理）生效/);
+});
+
+test('English ToolStep hints distinguish repeat bridge calls from a new DSH inference', () => {
+  const { tools, dispose } = captureTools({}, { t: createTranslator('en', { en: EN_DICTIONARY }) });
+  try {
+    const { output } = tools.get('mcp_connector_session_tools');
+    const detail = { nextInferenceBoundary: true, activated: ['mcp__demo__read'] };
+    const done = output.render({ action: 'activate' }, { ok: true, message: 'done', detail })[0].text;
+    assert.match(done, /new ToolStep \(the next DSH inference\)/);
+    assert.match(done, /consecutive calls inside the bridge do not start a new step/);
+    assert.match(done, /mcp__demo__read/);
+    const failed = output.render({ action: 'activate' }, { ok: false, message: 'failed', detail })[0].text;
+    assert.doesNotMatch(failed, /new ToolStep/);
+  } finally { dispose(); }
 });
 
 test('mcp_connector_status 与 session_tools render 展示连接描述与会话目录，目录行用稳定 connectionKey (#320/#329)', () => {

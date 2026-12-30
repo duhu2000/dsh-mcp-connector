@@ -589,6 +589,43 @@ test('stdio first discovery becomes ready automatically without a manual recheck
   } finally { for (const dispose of host.disposers) await dispose(); }
 });
 
+test('startup provision records a failed mount, continues other keys and releases the transition gate', async t => {
+  const { apply } = await import('../lib/index.js');
+  const first = makePluginContext({ withWeb: true });
+  const keys = [];
+  try {
+    await apply(first.ctx, baseConfig());
+    for (const name of ['startup-failed', 'startup-ready']) {
+      const configured = await first.webCall('configure', {
+        name, serverName: name, transport: 'stdio', command: 'node', args: ['server.js'],
+      });
+      assert.equal(configured.ok, true, configured.message);
+      keys.push(configured.detail.key);
+    }
+  } finally { for (const dispose of first.disposers) await dispose(); }
+
+  let fail = true;
+  const created = [];
+  const restarted = makePluginContext({ shared: first, withWeb: true, loaderHooks: {
+    onCreate({ id }) {
+      created.push(id);
+      if (fail && id === 'mcp-' + keys[0]) throw new Error('simulated startup provision failure');
+    },
+  } });
+  t.after(async () => { for (const dispose of restarted.disposers) await dispose(); });
+  await apply(restarted.ctx, baseConfig());
+  const states = async () => new Map((await restarted.webCall('status')).detail.items.map((item) => [item.key, item.lifecycleState]));
+  assert.deepEqual(created, keys.map((key) => 'mcp-' + key));
+  assert.equal((await states()).get(keys[0]), 'failed');
+  assert.equal((await states()).get(keys[1]), 'mounted');
+
+  fail = false;
+  restarted.tools.register({ name: 'mcp__startup-failed__read', parameters: {} });
+  const result = await restarted.webCall('reconnect', { key: keys[0] });
+  assert.equal(result.ok, true, result.message);
+  assert.equal((await states()).get(keys[0]), 'mounted');
+});
+
 test('精简工具配置保持旧默认；开启后仅两个入口且图形 API 仍可用（#161）', async () => {
   const { apply, Config } = await import('../lib/index.js');
   assert.equal(Config({}).compactManagementTools, false);
@@ -5748,6 +5785,30 @@ test('session allowlist reconnect counts only the selected stdio tools', async t
   assert.equal(panel.detail.registeredTools, 2);
 });
 
+for (const failMount of [false, true]) {
+  test(`reconnect rejects a stale ${failMount ? 'failure' : 'mount'} if plugin disposal supersedes its epoch`, async t => {
+    let unload = false;
+    const host = makePluginContext({ loaderHooks: { onUpdate({ patch }) {
+      if (!unload || patch.disabled !== false) return;
+      host.disposers.splice(0).forEach(dispose => dispose());
+      if (failMount) throw new Error('stale mount failure');
+    } } });
+    t.after(() => host.disposers.forEach(dispose => dispose()));
+    const { apply } = await import('../lib/index.js');
+    await apply(host.ctx, baseConfig());
+    const configured = await host.tools.defs.get('mcp_connector_configure').execute({
+      name: 'Unload', serverName: 'unload', transport: 'stdio', command: 'node', args: ['server.js'],
+    });
+    assert.equal(configured.ok, true, configured.message);
+    host.tools.register({ name: 'mcp__unload__lookup', parameters: {} });
+    const reconnect = host.tools.defs.get('mcp_connector_reconnect');
+    unload = true;
+    const result = await reconnect.execute({ key: configured.detail.key });
+    assert.equal(result.ok, false);
+    assert.equal(result.detail.reason, 'superseded-by-transition');
+  });
+}
+
 test('重连保留记录，串行处理停用，并安全报告 provision 失败', async () => {
   let failReconnect = false;
   const updates = [];
@@ -5787,6 +5848,11 @@ test('重连保留记录，串行处理停用，并安全报告 provision 失败
     assert.match(failure.message, /Host 条目可能仍停用/);
     assert.equal(loader.entries.get('mcp-' + key).disabled, true);
     assert.equal((await tables.get('connections').get(key)).enabled, true);
+    const lifecycle = async () => (await tools.defs.get('mcp_connector_status').execute({})).detail.items.find(item => item.key === key).lifecycleState;
+    assert.equal(await lifecycle(), 'failed');
+    failReconnect = false;
+    assert.equal((await reconnect.execute({ key })).ok, true);
+    assert.equal(await lifecycle(), 'mounted');
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 
@@ -6523,6 +6589,52 @@ test('治理策略经对话工具预览后在 Host guard 生效，并在重启�
   });
   assert.equal(restored.ok, true, restored.message);
   assert.equal(secondGuard({ name: 'mcp__acme-search__remove' }), undefined);
+});
+
+test('plugin lifecycle refuses manual and idle stop without Host-wide dispatch coverage', async (t) => {
+  const { apply } = await import('../lib/index.js');
+  const disabled = [];
+  const host = makePluginContext({ loaderHooks: {
+    onUpdate: ({ id, patch }) => { if (patch.disabled) disabled.push(id); },
+  } });
+  const { ctx, tools, tables, loader, disposers } = host;
+  t.after(async () => { for (const dispose of disposers.splice(0).reverse()) await dispose(); });
+  tools.restrict = () => () => {};
+  const agent = { id: 'lifecycle-fixture', ctx: { tools } };
+  const listeners = new Set();
+  let command;
+  ctx.inject = (deps, callback) => {
+    if (deps.length !== 1) return;
+    if (deps[0] === 'commands') return callback({ commands: { register(def) { command = def; return () => {}; } } });
+    if (deps[0] === 'agents') return callback({
+      effect: ctx.effect,
+      agents: { list: () => [agent] },
+      on(event) { listeners.add(event); return () => listeners.delete(event); },
+    });
+  };
+  const record = {
+    key: 'unproven', connectorId: 'unproven', kind: 'manual', name: 'Unproven', serverKey: 'main',
+    serverName: 'unproven', transport: 'streamable-http', url: 'https://unproven.example.test/mcp',
+    processMode: 'on-demand', injectionMode: 'session', enabled: true, createdAt: 1, updatedAt: 1,
+  };
+  await tables.get('connections').put(record.key, record);
+  tools.register({ name: 'mcp__unproven__read', parameters: { type: 'object' } });
+  await apply(ctx, baseConfig({ persistSecrets: false, lazyIdleReclaimMinutes: 0.001 }));
+  assert.ok(listeners.has('tools/change'), 'a mounted listener is not dispatch evidence');
+  const run = (rawInput) => command.handler({ rawInput, agent });
+  const added = await run('add unproven');
+  assert.equal(added.kind, 'success', added.text);
+  assert.match(added.text, /unproven\(1工具\)/);
+  assert.equal(loader.entries.get('mcp-unproven')?.disabled, false);
+  const dropped = await run('drop unproven');
+  assert.equal(dropped.kind, 'success', dropped.text);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  const idleDisables = [...disabled];
+  const stopped = await run('stop unproven');
+  assert.deepEqual(idleDisables, [], 'the idle timer must not disable the connection');
+  assert.equal(stopped.kind, 'error', stopped.text);
+  assert.match(stopped.text, /consumers-unknown/);
+  assert.deepEqual(disabled, [], 'manual stop must not disable the connection');
 });
 
 async function allowlistFixture(t, { shared, storage, connectors = [], persistSecrets = true, loaderHooks, commands, startupTimeoutMs, sessionIdleMinutes, key = 'json-reports' } = {}) {
@@ -9524,4 +9636,22 @@ test('session allowlist guards the governance writer during JSON lock cleanup', 
   assert.equal(result.ok, true, result.message);
   assert.equal(denied, true, 'the old in-memory policy cannot allow dispatch after deny reaches disk');
   host.check();
+});
+
+test('setInjectionMode disposal during persist reports failure without disabling the entry', async t => {
+  const host = await remoteReports(t);
+  const table = host.tables.get('connections');
+  const originalPut = table.put;
+  table.put = async (k, value) => {
+    await originalPut(k, value);
+    const pending = host.disposers.splice(0).reverse().map((dispose) => Promise.resolve().then(dispose));
+    await Promise.race([Promise.allSettled(pending), new Promise((resolve) => setTimeout(resolve, 50))]);
+  };
+  const revision = (await host.read()).revision;
+  const result = await host.webCall('setInjectionMode', {
+    key: host.key, mode: host.mode, sessionIds: ['private-a', 'private-b'], expectedRevision: revision,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.detail.reason, 'superseded-by-transition');
+  assert.equal(host.entry().disabled, false, 'superseded injection switch must not disable the entry');
 });
