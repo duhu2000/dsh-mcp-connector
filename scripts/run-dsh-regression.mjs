@@ -91,6 +91,20 @@ function history(run) {
   return null;
 }
 
+// Isolated branch CI only. Replay the published catalog immediately before
+// and after RC.2, using the actual npm manifests and package digests.
+export function hostWindow(index, mode) {
+  if (mode !== 'main' || env.GITHUB_EVENT_NAME !== 'push') return index;
+  const ref = env.GITHUB_REF;
+  const before = ref === 'refs/heads/feat/dsh-host-window-base';
+  if (!before && ref !== 'refs/heads/feat/dsh-host-window-prepare' &&
+      ref !== 'refs/heads/feat/dsh-host-window-recheck') return index;
+  const limit = index.time[before ? '0.4.0-rc.2' : '0.4.1-alpha.1'];
+  const latest = before ? '0.4.0-rc.1' : '0.4.0-rc.2';
+  const versions = Object.fromEntries(Object.entries(index.versions).filter(([v]) => index.time[v] < limit));
+  return { ...index, versions, 'dist-tags': { latest, next: latest, alpha: '0.4.0-alpha.3' } };
+}
+
 async function prepare(directory, run) {
   if (env.GITHUB_EVENT_NAME === 'workflow_dispatch' && run.mode === 'main') {
     assert.equal(env.GITHUB_REF, 'refs/heads/main', 'Dispatch must use main');
@@ -100,7 +114,7 @@ async function prepare(directory, run) {
   const candidate = read('package.json');
   const trusted = run.mode === 'main' && (env.GITHUB_REF === 'refs/heads/main' || env.TAG_CHECK === 'true');
   const discovered = trusted ? await (await import('./dsh-release.mjs')).candidatePlan(run.sha, candidate)
-    : planHosts(await retry(() => npmJson(encodeURIComponent(host))), candidate, previous?.catalog);
+    : planHosts(hostWindow(await retry(() => npmJson(encodeURIComponent(host))), run.mode), candidate, previous?.catalog);
   const channels = await packages(run.mode);
   if (run.mode === 'monitor') {
     // A transient component outage must not hide a confirmed declaration fault.
