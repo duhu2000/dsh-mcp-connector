@@ -15,6 +15,7 @@ test('split Host registry reads visible registrations without reading schemas or
   };
   assert.equal(supportsHostToolNames(tools), true);
   assert.deepEqual(readHostToolNames(tools), ['mcp__fixture__conflict', 'mcp__fixture__read', 'unrelated']);
+  assert.deepEqual(readHostToolNames(tools, { resolvedOnly: true }), ['mcp__fixture__read', 'unrelated']);
   assert.deepEqual(readHostRegisteredTools(tools, (name) => name.startsWith('mcp__fixture__')), [definition]);
   assert.throws(() => readHostToolNames({ ...tools, visible: () => [] }), /tools\.visible\(\).*不兼容/);
 });
@@ -31,6 +32,7 @@ test('prefer public definitions; never touch parameters, execution or the legacy
   };
   assert.ok(supportsHostToolNames(tools));
   assert.deepEqual(readHostToolNames(tools), ['mcp__a__read']);
+  assert.deepEqual(readHostToolNames(tools, { resolvedOnly: true }), ['mcp__a__read']);
 });
 
 test('legacy adapter reads Map keys only and rejects changed Host contracts', () => {
@@ -38,6 +40,7 @@ test('legacy adapter reads Map keys only and rejects changed Host contracts', ()
   const view = { visible, knownNames: new Set(visible.keys()), restrictableNames: new Set(visible.keys()) };
   const tools = { view: () => view, schemas() { throw new Error('no fallback'); } };
   assert.deepEqual(readHostToolNames(tools), ['mcp__a__read', 'mcp__b__write']);
+  assert.deepEqual(readHostToolNames(tools, { resolvedOnly: true }), ['mcp__a__read', 'mcp__b__write']);
   assert.equal(visible.size, 2, 'Host data is never mutated');
   view.visible = [];
   assert.throws(() => readHostToolNames(tools), /不兼容/);

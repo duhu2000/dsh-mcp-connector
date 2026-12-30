@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { mountWebRoutes } from '../lib/web.js';
 import { createSessionToolInjectionController } from '../lib/session-injection.js';
 import { createSlashControl } from '../lib/slash-catalog.js';
+import { readHostToolNames } from '../lib/host-tool-names.js';
 
 const read = 'mcp__a__read';
 const write = 'mcp__a__write';
@@ -11,7 +12,7 @@ const nested = 'mcp__a__b__read';
 const grant = 'session-tool-grant', revoke = 'session-tool-revoke';
 const target = { sessionId: 'one', connectionKey: 'a', publicName: read };
 
-function fixture(t) {
+function fixture(t, { idleMinutes, turnFeed = false } = {}) {
   const names = [read, write, nested, 'mcp__other__run', 'mcp__a__deny', 'mcp__private__run'];
   const records = ['a', 'other', 'a__b', 'disabled', 'private'].map(key => ({
     key, serverName: key, name: key, connectorId: key, enabled: key !== 'disabled',
@@ -26,11 +27,13 @@ function fixture(t) {
     return () => {};
   } } } }));
   let guard;
+  const conflicts = new Set();
   const tools = {
-    definitions() {
+    visible() {
       if (flags.failRead) throw new Error('sensitive');
-      return names.map(name => ({ name }));
+      return new Map(names.map(name => [name, conflicts.has(name) ? { definitions: [{ name }, { name }] } : { name }]));
     },
+    names: () => ({ restrictable: new Set(names) }),
     restrict() {}, guard(fn) { guard = fn; return () => {}; },
   };
   const options = {
@@ -38,12 +41,23 @@ function fixture(t) {
     isRecordVisible: (r, agent) => r.key !== 'a__b' || agent.id === 'two',
     isToolAllowed: name => !name.endsWith('__deny'),
   };
-  const session = createSessionToolInjectionController({ tools }, { ...options, now: () => 1000 });
-  session.mountAgents({ agents: { list: () => agents } });
+  const session = createSessionToolInjectionController({ tools }, { ...options, idleMinutes, now: () => 1000 });
+  const turns = new Map();
+  const agentRuntime = { list: () => agents };
+  if (turnFeed) {
+    agentRuntime.get = id => agents.find(agent => agent.id === id);
+    agentRuntime.turnBoundaryOf = session => turns.get(session.id);
+    for (const agent of agents) {
+      agent.session = { id: agent.id, firstLiveSeq: 4, seq: 6, isOwnSeq: seq => seq >= 4 && seq < 6 };
+      turns.set(agent.id, { lastTurn: 1, openTurnStartSeq: 4 });
+    }
+  }
+  session.mountAgents({ agents: agentRuntime, on: () => () => {} });
   const events = [];
   const slashControl = createSlashControl({ ...options, sessionInjection: session,
     getDescriptors: () => [{ id: 'a', category: 'Research' }],
-    readNames: () => names, scopeFor: () => ({ global: true, projects: [], label: 'Global' }),
+    readNames: () => readHostToolNames(tools, { resolvedOnly: true }),
+    scopeFor: () => ({ global: true, projects: [], label: 'Global' }),
     publish: () => events.push('tools'),
   });
   const routes = new Map();
@@ -64,10 +78,10 @@ function fixture(t) {
     });
     return { status, data };
   }
-  return { request, connection, flags, agents, events, session,
+  return { request, connection, flags, agents, events, session, conflicts, turns,
     catalog: (id = 'one') => request(`slash-catalog?sessionId=${id}`),
     active: (i = 0) => session.status(agents[i]).active,
-    blocked: () => Boolean(guard({ name: read, agent: agents[0] })),
+    blocked: (name = read, i = 0) => Boolean(guard({ name, agent: agents[i] })),
   };
 }
 
@@ -110,6 +124,81 @@ test('exact ownership before alreadyActive and revoke; no cross-tool or cross-se
   assert.deepEqual(active(1).map(a => a.publicName), [read]);
   assert.equal((await request(revoke, target)).data.changed, false);
   assert.equal(events.length, 4);
+});
+
+test('fixed TTL catalog advertises the default and accepted range', async t => {
+  const { catalog, request, active } = fixture(t);
+  assert.deepEqual((await catalog()).data.expiryPolicy, {
+    mode: 'fixed-ttl', minTtlMinutes: 1, maxTtlMinutes: 30, defaultTtlMinutes: 30,
+  });
+  assert.equal((await request(grant, { ...target, ttlMinutes: 0.5 })).status, 400);
+  assert.equal((await request(grant, { ...target, ttlMinutes: 30 })).status, 200);
+  assert.equal(active()[0].expiresAt, 1000 + 30 * 60_000);
+});
+
+test('Host registration conflicts hide tools, reject grants, and keep exact existing grants revocable', async t => {
+  const { catalog, request, conflicts, active, blocked } = fixture(t);
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'enableable');
+  conflicts.add(read);
+  assert.deepEqual((await catalog()).data.servers[0].tools.map(tool => tool.publicName), [write]);
+  assert.equal((await request(grant, target)).status, 404);
+  assert.equal((await request(revoke, target)).status, 404);
+  assert.equal(blocked(), true);
+
+  conflicts.delete(read);
+  assert.equal((await request(grant, target)).data.nextRequestEffective, true);
+  conflicts.add(read);
+  assert.deepEqual((await catalog()).data.servers[0].tools.map(tool => tool.publicName), [write]);
+  assert.equal((await request(grant, target)).status, 404, 'already-active shortcut is not actionable');
+  assert.equal((await request(revoke, { ...target, connectionKey: 'other' })).status, 404);
+  assert.equal(active()[0].publicName, read);
+  assert.equal((await request(revoke, target)).data.changed, true);
+  assert.deepEqual(active(), []);
+
+  conflicts.delete(read);
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'enableable');
+  assert.equal(blocked(), true);
+  assert.equal((await request(grant, target)).status, 200);
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'session_ttl');
+});
+
+test('turn-idle enableable status depends on verified turn state for the exact Agent', async t => {
+  const { catalog, request, turns } = fixture(t, { idleMinutes: 60, turnFeed: true });
+  turns.set('one', { lastTurn: 1, openTurnStartSeq: 2 }); // Inherited from a prior session.
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'unavailable');
+  assert.equal((await request(grant, target)).status, 409);
+  assert.equal((await catalog('two')).data.servers[0].tools[0].status, 'enableable');
+  turns.set('one', { lastTurn: 1, openTurnStartSeq: 4 });
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'enableable');
+});
+
+test('turn-idle publishes its idle period and rejects a first grant with fixed TTL', async t => {
+  const { catalog, request, active } = fixture(t, { idleMinutes: 60, turnFeed: true });
+  assert.equal((await request(grant, { ...target, ttlMinutes: 10 })).status, 400);
+  assert.deepEqual(active(), []);
+  assert.deepEqual((await catalog()).data.expiryPolicy, { mode: 'turn-idle', idleMinutes: 60 });
+});
+
+test('turn-idle rejects fixed TTL even for an already-active grant', async t => {
+  const { catalog, request, active, events } = fixture(t, { idleMinutes: 60, turnFeed: true });
+  assert.equal((await request(grant, target)).status, 200);
+  const before = active();
+  assert.equal(before[0].expiresAt, null);
+  assert.equal((await catalog()).data.servers[0].tools[0].status, 'session_active');
+  assert.equal((await request(grant, { ...target, ttlMinutes: 10 })).status, 400);
+  assert.equal((await request(grant, target)).data.alreadyActive, true);
+  assert.deepEqual(active(), before);
+  assert.deepEqual(events, ['tools']);
+});
+
+test('saved allowlists do not depend on the turn-boundary service', async t => {
+  const { catalog, request, blocked } = fixture(t, { idleMinutes: 60 });
+  const { servers } = (await catalog('two')).data;
+  assert.equal(servers[0].tools[0].status, 'unavailable');
+  assert.equal(servers.at(-1).tools[0].status, 'available');
+  assert.equal(blocked('mcp__private__run', 1), false);
+  assert.equal(blocked('mcp__private__run'), true);
+  assert.equal((await request(grant, target)).status, 409);
 });
 
 test('owner, origin, live session identity, JSON and TTL validation fail closed', async t => {
