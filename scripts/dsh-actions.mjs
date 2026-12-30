@@ -49,8 +49,9 @@ export function actionsClient(token = accessToken(), request = fetch) {
     },
     run: id => call('actions/runs/' + id),
     async *mainRuns(sha) {
-      // Look for retained plans, not the most recent commit (which may have no report).
-      let sawMonitor = false;
+      // Artifact IDs and page order can disagree with upload time. Compare each
+      // source across all pages before a consumer can stop at its first match.
+      const checkpoints = new Map(), candidates = new Map();
       for (let page = 1; ; page++) {
         const data = await call('actions/artifacts?per_page=100&page=' + page);
         for (const a of data.artifacts) {
@@ -58,20 +59,31 @@ export function actionsClient(token = accessToken(), request = fetch) {
           if (a.expired || ref?.head_branch !== 'main' || !Number.isSafeInteger(ref.id) ||
               ref.repository_id !== ref.head_repository_id) continue;
           const monitor = a.name === 'dsh-monitor-state-v2';
-          if (monitor && sawMonitor) continue;
           const match = /^dsh-candidate-(\d+)-([1-9]\d*)$/.exec(a.name);
           if (!monitor && (ref.head_sha === sha || match?.[1] !== String(ref.id))) continue;
-          const attempt = monitor ? '' : '/attempts/' + match[2];
-          const run = await call('actions/runs/' + ref.id + attempt);
-          if (run.id !== ref.id || run.head_sha !== ref.head_sha || run.repository?.id !== ref.repository_id) continue;
-          if (monitor) {
-            if (run.path !== '.github/workflows/dsh-monitor.yml') continue;
-            sawMonitor = true;
-          } else if (run.path !== '.github/workflows/ci.yml' || String(run.run_attempt) !== match[2]) continue;
-          yield run;
+          const created = Date.parse(a.created_at);
+          if (!Number.isSafeInteger(a.id) || a.id <= 0 || !Number.isFinite(created)) {
+            throw new Error('Invalid Actions artifact time or ID');
+          }
+          const history = monitor ? checkpoints : candidates;
+          history.set(a.id, { ref, created, attempt: match?.[2] });
         }
-        if (page * 100 >= data.total_count) return;
+        if (page * 100 >= data.total_count) break;
         if (!data.artifacts.length) throw new Error('Incomplete Actions artifact history');
+      }
+
+      for (const entries of [checkpoints, candidates]) {
+        const history = [...entries.values()].sort((a, b) => b.created - a.created);
+        for (const [i, { ref, created, attempt }] of history.entries()) {
+          const run = await call('actions/runs/' + ref.id + (attempt ? '/attempts/' + attempt : ''));
+          if (run.id !== ref.id || run.head_sha !== ref.head_sha || run.repository?.id !== ref.repository_id) continue;
+          if (attempt) {
+            if (run.path !== '.github/workflows/ci.yml' || String(run.run_attempt) !== attempt) continue;
+          } else if (run.path !== '.github/workflows/dsh-monitor.yml') continue;
+          if (history[i + 1]?.created === created) throw new Error('Ambiguous Actions artifact time');
+          yield run;
+          if (!attempt) break;
+        }
       }
     },
     attempt: (id, number) => call('actions/runs/' + id + '/attempts/' + number),
