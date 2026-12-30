@@ -165,7 +165,7 @@ As of 2026-12-02, the public Registry publishes 145 connector descriptors. After
 | Connection diagnostics and last-success cache |  |
 | ![Connection diagnostics](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/en/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.136 (2026-12-27), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
+<!-- generated:media -->English UI screenshots and GIF were captured from v0.2.137 (2026-12-30), using the credential-free Mock harness. Provider content retains its original language. They demonstrate UI, not real business acceptance; counts are fixtures. See [asset provenance](docs/screenshots/README.md).<!-- /generated:media -->
 
 ## Installation
 
@@ -188,9 +188,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 Run the same command again to upgrade. Fully quit and restart DeepSeek Harness Desktop after installation or upgrade. For `dsh web`, stop the original process before starting it again; `EADDRINUSE 127.0.0.1:3080` means another instance is already listening.
 
-### Upgrading to 0.2.136
+### Upgrading to 0.2.137
 
-If DSH `0.4.0-alpha.2`, `0.4.0-alpha.3`, or `0.4.0-rc.1` skips the connector because of an MCP client version mismatch, upgrade the connector to `0.2.136` and restart DSH. No version override is needed. DSH `0.4.0-alpha.1` remains supported.
+With **Enable per session**, set `sessionIdleMinutes` on hosts that expose turn events and turn state to start the idle timer when a turn ends. Leave it unset to keep the timer that starts at activation.
+
+If DSH `0.4.0-alpha.2`, `0.4.0-alpha.3`, or `0.4.0-rc.1` skips the connector because of an MCP client version mismatch, upgrade the connector to `0.2.137` and restart DSH. No version override is needed. DSH `0.4.0-alpha.1` remains supported.
 
 If you use plain HTTP with a Tailscale device IP for a custom connection, verify the device and network path first. Then select the risk confirmation checkbox in Manual setup or set `"allowInsecurePrivateNetwork": true` on that JSON entry. MagicDNS hostnames still require HTTPS.
 
@@ -298,7 +300,7 @@ This is a deliberate security trade-off, not an oversight: `frame-ancestors` can
 | Area | Current boundary |
 |---|---|
 | Host and runtime | DSH Desktop / `web` profile; Node.js 20+ |
-| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. DSH versions in `>=0.4.0-alpha.1 <0.5.0-0` pass the version check. We tested `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, and `0.4.0-rc.1` on real hosts. Other versions in this range still need verification. See [package.json](package.json) for the full range. |
+| MCP client | Official `@deepseek-ai/dsh-mcp-client`. The connector supports `0.3.0-alpha.1` and 0.3 releases starting at `0.3.0-rc.1`. DSH versions in `>=0.4.0-alpha.1 <0.5.0-0` pass the version check. We tested `0.4.0-alpha.1`, `0.4.0-alpha.2`, `0.4.0-alpha.3`, `0.4.0-rc.1`, `0.4.0-rc.2`, and `0.4.1-alpha.1` on real hosts. Other versions in this range still need verification. See [package.json](package.json) for the full range. |
 | Transports | Streamable HTTP, legacy HTTP + SSE and stdio; explicit `sse` uses the bundled adapter |
 | Configuration scope | Workspace project / profile global, with Host enforcement, impact preview, copy/move, and revision rollback |
 | Configuration exchange | JSON import, redacted export, up to 20 local snapshots, preview, and atomic restore |
@@ -322,7 +324,7 @@ npm run dev:ui
 
 Every Registry merge regenerates `catalog-stats.json`; an hourly workflow in this repository synchronizes the Chinese and English product copy plus a local stats snapshot. The static npm README updates with package releases, while the live badges above read the Registry directly and therefore stay current without another npm release.
 
-<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.136`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.136](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.136).<!-- /generated:version -->
+<!-- generated:version -->The current public version is [`dsh-mcp-connector@0.2.137`](https://www.npmjs.com/package/dsh-mcp-connector), with [GitHub Release v0.2.137](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.137).<!-- /generated:version -->
 
 See [CHANGELOG.md](CHANGELOG.md) for version history and [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md) for the Desktop release checklist.
 
