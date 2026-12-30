@@ -152,9 +152,7 @@ async function prepare(directory, run) {
     ...scan.review.map(v => '- Review separately: ' + v), ...plan.errors.map(e => '- ' + e),
     ...plan.rejected.map(r => '- Admission rejected: ' + r.key)]);
   output('pending', plan.rows.length > 0);
-  // Leave the plan intact so the missing Windows receipt must be detected at collection.
-  const omitted = run.mode === 'pr' ? plan.rows.find(row => row.os === 'windows-latest') : undefined;
-  output('matrix', { include: plan.rows.filter(row => row !== omitted).map(({ id, os, version, target }) => ({ id, os, version, kind: target.kind })) });
+  output('matrix', { include: plan.rows.map(({ id, os, version, target }) => ({ id, os, version, kind: target.kind })) });
 }
 
 function execute(directory, plan) {
@@ -181,6 +179,9 @@ function execute(directory, plan) {
   const report = runRow(row, fixture);
   save(join(env.RUNNER_TEMP, 'report.json'), report);
   if (!report.results.every(r => r.ok)) process.exitCode = 1;
+  if (plan.run.mode === 'pr' && row === plan.rows.find(r => r.os === 'windows-latest')) {
+    assert.fail('Intentional Windows job failure after writing the receipt');
+  }
 }
 
 async function collect(plan) {
