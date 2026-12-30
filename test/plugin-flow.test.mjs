@@ -5790,6 +5790,15 @@ test('重连保留记录，串行处理停用，并安全报告 provision 失败
   } finally { disposers.forEach((dispose) => dispose()); }
 });
 
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 async function reconnectFixture(t, { loaderHooks, transport = 'stdio', bindLifetime = false } = {}) {
   const host = makePluginContext({ withWeb: true, loaderHooks });
   if (bindLifetime) host.ctx.provide = () => {};
@@ -5816,8 +5825,8 @@ for (const [firstEntry, next] of [
   ['panel', 'edit'], ['panel', 'disable'], ['panel', 'disconnect'],
 ]) {
   test(`#442 reconnect preserves the same-key queue: ${firstEntry} then ${next}`, { timeout: 5000 }, async t => {
-    const blocked = Promise.withResolvers();
-    const started = Promise.withResolvers();
+    const blocked = deferred();
+    const started = deferred();
     const updates = [];
     const host = await reconnectFixture(t, { loaderHooks: { async onUpdate({ patch }) {
       updates.push({ disabled: patch.disabled, args: patch.config?.args });
@@ -5869,7 +5878,7 @@ test('#442 reconnect stops waiting for stdio registration after unload', { timeo
   const host = await reconnectFixture(t, { bindLifetime: true });
   const before = await host.status();
   assert.notEqual(before.connectionState, 'healthy');
-  const firstPoll = Promise.withResolvers();
+  const firstPoll = deferred();
   let reads = 0;
   const schemas = host.tools.schemas.bind(host.tools);
   host.tools.schemas = () => { reads++; firstPoll.resolve(); return schemas(); };
@@ -5890,8 +5899,8 @@ test('#442 reconnect stops waiting for stdio registration after unload', { timeo
 
 for (const step of ['disable', 'provision']) {
   test(`#442 reconnect stops after unload during ${step}`, { timeout: 5000 }, async t => {
-    const started = Promise.withResolvers();
-    const blocked = Promise.withResolvers();
+    const started = deferred();
+    const blocked = deferred();
     const updates = [];
     let reconnectStarted = false;
     let creates = 0;
@@ -5929,8 +5938,8 @@ for (const step of ['disable', 'provision']) {
 
 for (const interruption of ['unload', 'disabled', 'record replacement']) {
   test(`#442 reconnect ignores a late HTTP health probe after ${interruption}`, { timeout: 5000 }, async t => {
-    const probe = Promise.withResolvers();
-    const started = Promise.withResolvers();
+    const probe = deferred();
+    const started = deferred();
     const requests = [];
     let probing = false;
     mockDiscoveryFetch(t, async request => {
