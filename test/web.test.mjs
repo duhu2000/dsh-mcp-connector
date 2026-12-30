@@ -107,11 +107,71 @@ test('fence：回环 + 同源放行', () => {
   assert.equal(isTrustedWebRequest({ headers: { host: 'localhost:62929', 'sec-fetch-site': 'same-origin', origin: 'http://localhost:62929' } }), true);
 });
 
-test('fence：跨站 / 外部域名拒绝', () => {
+test('fence：跨站 / 外部域名 / 协议或端口不一致的 Origin 拒绝', () => {
   assert.equal(isTrustedWebRequest({ headers: { host: '127.0.0.1:62929', 'sec-fetch-site': 'cross-site' } }), false);
   assert.equal(isTrustedWebRequest({ headers: { host: 'evil.example.com' } }), false);
   assert.equal(isTrustedWebRequest({ headers: { host: '127.0.0.1:62929', origin: 'http://evil.example.com' } }), false);
+  assert.equal(isTrustedWebRequest({ headers: { host: 'localhost:62929', origin: 'https://localhost:62929' } }), false);
+  assert.equal(isTrustedWebRequest({ headers: { host: 'localhost:62929', origin: 'https://localhost:62929' }, socket: { encrypted: true } }), true);
+  assert.equal(isTrustedWebRequest({ headers: { host: 'localhost:62929', origin: 'http://localhost:62930' } }), false);
+  assert.equal(isTrustedWebRequest({ headers: { host: 'localhost:62929', origin: 'null' } }), false);
   assert.equal(isTrustedWebRequest({ headers: {} }), false);
+});
+
+test('session-tool 路由：严格校验 application/json 媒体类型并脱敏异常', async () => {
+  const wctx = makeWctx();
+  const slashControl = {
+    slashCatalog: async () => {
+      throw new Error('boom http://user:pass@127.0.0.1:9999/secret');
+    },
+    grantSessionTool: async () => ({ ok: true }),
+    revokeSessionTool: async () => {
+      throw new Error('revoke fail token=sk-supersecret');
+    },
+  };
+  mountWebRoutes(wctx, api, { logger: { warn() {} }, slashControl });
+  const grantRoute = wctx.routes.get('/mcp-connector/session-tool-grant');
+  const revokeRoute = wctx.routes.get('/mcp-connector/session-tool-revoke');
+  const catalogRoute = wctx.routes.get('/mcp-connector/slash-catalog');
+
+  const okCharset = new FakeRes();
+  await grantRoute.handler(fakeReq({
+    method: 'POST',
+    url: '/mcp-connector/session-tool-grant',
+    headers: { host: '127.0.0.1:62929', 'content-type': 'APPLICATION/JSON; charset=utf-8' },
+    body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__a__t' }),
+  }), okCharset);
+  assert.equal(okCharset.status, 200);
+
+  for (const contentType of ['text/plain; note=application/json', 'application/json-patch+json', 'text/plain; application/json', '']) {
+    const res = new FakeRes();
+    await grantRoute.handler(fakeReq({
+      method: 'POST',
+      url: '/mcp-connector/session-tool-grant',
+      headers: { host: '127.0.0.1:62929', ...(contentType ? { 'content-type': contentType } : {}) },
+      body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__a__t' }),
+    }), res);
+    assert.equal(res.status, 415, `expected 415 for content-type=${JSON.stringify(contentType)}`);
+  }
+
+  const catErr = new FakeRes();
+  await catalogRoute.handler(fakeReq({
+    method: 'GET',
+    url: '/mcp-connector/slash-catalog?sessionId=s1',
+    headers: { host: '127.0.0.1:62929' },
+  }), catErr);
+  assert.equal(catErr.status, 400);
+  assert.equal(catErr.body.includes('user:pass'), false);
+
+  const revErr = new FakeRes();
+  await revokeRoute.handler(fakeReq({
+    method: 'POST',
+    url: '/mcp-connector/session-tool-revoke',
+    headers: { host: '127.0.0.1:62929', 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId: 's1', connectionKey: 'k1', publicName: 'mcp__a__t' }),
+  }), revErr);
+  assert.equal(revErr.status, 400);
+  assert.equal(revErr.body.includes('sk-supersecret'), false);
 });
 
 test('stdio confirmation receives only the Host-verified owner and the selected connection scope', async () => {

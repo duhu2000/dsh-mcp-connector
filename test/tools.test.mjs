@@ -397,6 +397,7 @@ test('session preview text retains exact activation arguments without inventing 
   assert.match(text, /等待明确确认/);
   const done = tool.output.render({ action: 'activate' }, { ok: true, message: 'done', detail: { activated: ['mcp__demo__read'], revision: 8 } })[0].text;
   assert.match(done, /不要再次 search/);
+  assert.match(done, /桥接.*下一次 DSH 推理/);
   assert.match(done, /revision=8/);
 });
 
@@ -546,4 +547,30 @@ test('智能管理层的 session 入口保留分页 schema、透传与渲染', a
   assert.equal(smart.parameters.properties.offset.type, 'integer');
   assert.equal(received, args);
   assert.match(smart.output.render(args, result)[0].text, /total=60/);
+});
+
+
+test('session_tools search distinguishes wakeable dormant tools from blocked ones', async () => {
+  const { tools } = captureTools({
+    sessionTools: async () => ({
+      ok: true,
+      message: 'found',
+      detail: {
+        total: 3,
+        offset: 0,
+        items: [
+          { connectionKey: 'k-wake', serverName: 'trendradar', name: 'hot', publicName: 'mcp__trendradar__hot', activatable: false, unavailableReason: 'connection-deferred', wakeable: true },
+          { connectionKey: 'k-block', serverName: 'other', name: 'x', publicName: 'mcp__other__x', activatable: false, unavailableReason: 'connection-deferred' },
+          { connectionKey: 'k-cache', serverName: 'c', name: 'y', publicName: 'mcp__c__y', activatable: false, unavailableReason: 'host-not-observed' },
+        ],
+      },
+    }),
+  });
+  const tool = tools.get('mcp_connector_session_tools');
+  const args = { action: 'search', query: 'x' };
+  const result = await tool.execute(args, {});
+  const text = tool.output.render(args, result)[0].text;
+  assert.match(text, /mcp__trendradar__hot （休眠中，确认后可唤醒并激活）/);
+  assert.match(text, /mcp__other__x （当前不可激活）/);
+  assert.match(text, /mcp__c__y （仅缓存，Host 尚未观察到，暂不可激活）/);
 });

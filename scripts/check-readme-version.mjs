@@ -6,11 +6,18 @@ import { pathToFileURL } from 'node:url';
 const PACKAGE_NAME = 'dsh-mcp-connector';
 const README_PATHS = ['README.md', 'README.en.md'];
 
+// Local desktop builds are not public npm/GitHub releases. No other
+// prerelease channel is entitled to substitute its numeric version here.
+export function publicReleaseVersion(version) {
+  return typeof version === 'string' ? version.replace(/^(\d+\.\d+\.\d+)-picker-lazy\.\d+$/, '$1') : version;
+}
+
 export function referencedVersions(text, pattern) {
   return [...text.matchAll(pattern)].map((match) => match[1]);
 }
 
 export function assertCurrentReferences(path, text, version) {
+  version = publicReleaseVersion(version);
   const npmVersions = referencedVersions(text, /dsh-mcp-connector@(\d+\.\d+\.\d+)/g);
   const releaseVersions = referencedVersions(text, /releases\/tag\/v(\d+\.\d+\.\d+)/g);
   const errors = [];
@@ -34,7 +41,7 @@ export async function checkReadmeVersions({
   for (const path of readmePaths) {
     assertCurrentReferences(path, await readFile(path, 'utf8'), packageJson.version);
   }
-  return packageJson.version;
+  return publicReleaseVersion(packageJson.version);
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
