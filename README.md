@@ -179,7 +179,7 @@ Desktop 需要完全退出并重新启动应用；Web 需要停止原 `dsh web` 
 | 连接诊断与最后成功缓存 |  |
 | ![连接诊断](https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/main/docs/screenshots/07-connection-diagnostics.png) |  |
 
-<!-- generated:media -->截图与 GIF 采集自 v0.2.136（2026-12-27）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
+<!-- generated:media -->截图与 GIF 采集自 v0.2.137（2026-12-30）无凭据 Mock 页面，展示界面而非真实业务验收；市场数量是测试夹具。来源与更新方法见 [素材说明](docs/screenshots/README.md)。<!-- /generated:media -->
 
 ## 安装
 
@@ -202,9 +202,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/duhu2000/dsh-mcp-connector/m
 
 重复执行安装命令即可升级。安装或升级后需完全退出并重启 DeepSeek Harness Desktop；使用 `dsh web` 时需先停止原进程再启动，`EADDRINUSE 127.0.0.1:3080` 表示已有实例正在运行。
 
-### 升级到 0.2.136
+### 升级到 0.2.137
 
-如果 DSH `0.4.0-alpha.2`、`0.4.0-alpha.3` 或 `0.4.0-rc.1` 因 MCP 客户端版本不匹配而跳过连接器，请升级到 `0.2.136` 并重启 DSH。无需设置版本豁免。`0.4.0-alpha.1` 仍受支持。
+使用“按会话启用”时，如果希望工具在一轮对话结束后才开始计算空闲时间，可在支持轮次事件的宿主上设置 `sessionIdleMinutes`。不设置时，仍从激活时开始计时。
+
+如果 DSH `0.4.0-alpha.2`、`0.4.0-alpha.3` 或 `0.4.0-rc.1` 因 MCP 客户端版本不匹配而跳过连接器，请升级到 `0.2.137` 并重启 DSH。无需设置版本豁免。`0.4.0-alpha.1` 仍受支持。
 
 如果自建连接通过 Tailscale 设备 IP 使用明文 HTTP，请先核实目标设备和网络路径，再在手动配置中勾选风险确认，或在对应的 JSON 条目中设置 `"allowInsecurePrivateNetwork": true`。使用 MagicDNS 域名时仍需 HTTPS。
 
@@ -305,7 +307,7 @@ frameAncestors: ['self', 'http://tauri.localhost', 'tauri://localhost']
 | 项目 | 当前边界 |
 |---|---|
 | 宿主与运行时 | DSH Desktop / `web` profile，Node.js 20+ |
-| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列的版本预检范围为 `>=0.4.0-alpha.1 <0.5.0-0`。已实测 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3` 和 `0.4.0-rc.1`。范围内的其他版本仍需验证。 |
+| MCP 客户端 | 官方 `@deepseek-ai/dsh-mcp-client`，版本范围见 [package.json](package.json)。0.3 系列支持 `0.3.0-alpha.1` 和从 `0.3.0-rc.1` 起的版本。0.4 系列的版本预检范围为 `>=0.4.0-alpha.1 <0.5.0-0`。已实测 `0.4.0-alpha.1`、`0.4.0-alpha.2`、`0.4.0-alpha.3`、`0.4.0-rc.1`、`0.4.0-rc.2` 和 `0.4.1-alpha.1`。范围内的其他版本仍需验证。 |
 | 传输 | Streamable HTTP、旧版 HTTP + SSE、stdio；原生导入 `type: "sse"`，插件自动适配宿主 |
 | 配置作用域 | Workspace project / profile global；全局由项目继承，Host 强制隔离，支持预览、复制/移动和 revision 回滚 |
 | 配置交换 | JSON 导入、脱敏导出、最多 20 个本机快照、预览与原子恢复 |
@@ -329,7 +331,7 @@ npm run dev:ui
 
 公共 Registry 每次合并后会生成 `catalog-stats.json`；本仓库的定时工作流每小时同步中英文介绍和统计快照。npm 页面中的静态正文随版本发布更新，上方动态统计徽标则直接读取 Registry，可在不发布新 npm 版本时保持实时数量一致。
 
-<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.136`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.136](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.136)。<!-- /generated:version -->
+<!-- generated:version -->当前公开版本为 [`dsh-mcp-connector@0.2.137`](https://www.npmjs.com/package/dsh-mcp-connector)，对应 [GitHub Release v0.2.137](https://github.com/duhu2000/dsh-mcp-connector/releases/tag/v0.2.137)。<!-- /generated:version -->
 
 版本能力与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 Desktop 发版回归见 [docs/DESKTOP-E2E.md](docs/DESKTOP-E2E.md)。
