@@ -11,11 +11,16 @@ def check(condition, message)
   raise message unless condition
 end
 
+gate = jobs.fetch("host-gate")
+check(gate["uses"] == "./.github/workflows/ci.yml" && gate["if"] == publish["if"] &&
+      gate["permissions"] == { "contents" => "read", "actions" => "read" } &&
+      !gate.key?("secrets") && publish["needs"] == "host-gate", "Require a read-only host gate before publishing")
 publish_steps = publish.fetch("steps")
 publish_index = publish_steps.index { |step| step.fetch("run", "").include?("npm publish") }
 upload_index = publish_steps.index { |step| step.fetch("uses", "").start_with?("actions/upload-artifact@") }
 host_gate = publish_steps.index { |step| step["run"] == "npm run host:check -- --candidate" }
-check(host_gate && publish_index == host_gate + 1 && !publish_steps[host_gate]["if"] &&
+check(host_gate && publish_steps[host_gate].dig("env", "DSH_SOURCE") == '${{ needs.host-gate.outputs.source }}' &&
+      publish_index == host_gate + 1 && !publish_steps[host_gate]["if"] &&
       !publish_steps[host_gate]["continue-on-error"], "Require live candidate admission immediately before publication")
 check(publish_index && upload_index && upload_index < publish_index, "Preserve the reviewed artifact before npm publish")
 sync = jobs.fetch("sync-next")
@@ -43,7 +48,7 @@ check(channels.dig("strategy", "matrix", "registry") == %w[npm npmmirror tencent
       verify["steps"].find { |s| s["uses"]&.start_with?("actions/download-artifact@") } &&
       channels["steps"].last["run"].include?('release_channels.py check "${TAG#v}" "$REGISTRY" "$archive"'),
       "Compare all three sources independently with the original reviewed package")
-check(jobs.select { |_, job| job.fetch("steps").any? { |s| s.fetch("run", "").include?("npm publish") } }.keys == ["publish"], "Only the publish job can invoke npm publish")
+check(jobs.select { |_, job| job.fetch("steps", []).any? { |s| s.fetch("run", "").include?("npm publish") } }.keys == ["publish"], "Only the publish job can invoke npm publish")
 check(publish["if"] == "github.event_name == 'push' && github.event.created && !github.event.deleted && github.run_attempt == '1'", "Manual dispatches and reruns must never run publish")
 check(verify["needs"] == "publish" && verify["if"].include?("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"), "Recovery must work from main with publish skipped")
 check(verify["permissions"] == { "contents" => "read", "actions" => "read" }, "Verification must be read-only")

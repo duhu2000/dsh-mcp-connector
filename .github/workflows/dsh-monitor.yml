@@ -19,6 +19,9 @@ on:
       - package.json
       - .github/workflows/dsh-monitor.yml
       - scripts/check-dsh-hosts.mjs
+      - scripts/dsh-*.mjs
+      - scripts/run-dsh-regression.mjs
+      - .github/workflows/dsh-regression.yml
       - scripts/dsh-monitor.mjs
       - scripts/check-market-visibility.mjs
       - scripts/check-market-search-rank.mjs
@@ -39,15 +42,21 @@ jobs:
         github.event.workflow_run.head_repository.full_name == github.repository &&
         (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'push')))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
+      issues: read
     outputs:
       host: ${{ steps.plan.outputs.host }}
       market: ${{ steps.plan.outputs.market }}
       signal: ${{ steps.plan.outputs.signal }}
-      previous: ${{ steps.plan.outputs.previous }}
+      matrix: ${{ steps.discover.outputs.matrix }}
+      pending: ${{ steps.discover.outputs.pending }}
+      discovered: ${{ steps.discover.outcome }}
+      admission: ${{ steps.discover.outputs.admission }}
+      market_due: ${{ steps.discover.outputs.market_due }}
+      versions: ${{ steps.discover.outputs.market }}
       started: ${{ steps.plan.outputs.started }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,8 +67,14 @@ jobs:
         with:
           script: |
             const { pathToFileURL } = require('node:url')
-            const { findHistory } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
+            const { findHistory, pendingAdmissions } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
             const history = await findHistory({ github, repo: context.repo, repositoryId: context.payload.repository.id })
+            try {
+              history.admissions = await pendingAdmissions({ github, repo: context.repo })
+            } catch {
+              core.warning('Cannot check pending host notices. Rechecking all hosts.')
+              history.unavailable = true
+            }
             history.candidates.forEach(({ id, runId }, index) => {
               core.setOutput('artifact' + index, String(id))
               core.setOutput('run' + index, String(runId))
@@ -101,47 +116,59 @@ jobs:
           script: |
             const { pathToFileURL } = require('node:url')
             const { prepareMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            prepareMonitor({ core, history: JSON.parse(process.env.HISTORY),
+            const dir = process.env.RUNNER_TEMP + '/dsh-plan'
+            require('node:fs').mkdirSync(dir, { recursive: true })
+            const savePrevious = state => require('node:fs').writeFileSync(dir + '/previous.json', JSON.stringify(state))
+            prepareMonitor({ core, savePrevious, history: JSON.parse(process.env.HISTORY),
               directory: process.env.RUNNER_TEMP + '/previous', downloads: process.env.DOWNLOADS.split(','),
               event: context.eventName,
               upstream: context.payload.workflow_run?.name })
-
-  hosts:
-    needs: plan
-    if: needs.plan.outputs.host == 'true'
-    outputs:
-      snapshot: ${{ steps.check.outputs.snapshot }}
-      signal: ${{ steps.check.outputs.signal }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Install only the pinned version parser for the host probe
+      - name: Install planner dependencies
+        id: dependencies
+        if: steps.plan.outputs.host == 'true' || steps.plan.outputs.market == 'true'
+        continue-on-error: true
+        run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - name: Discover hosts and plan incremental checks
+        id: discover
+        if: steps.plan.outputs.host == 'true' || steps.plan.outputs.market == 'true'
+        continue-on-error: true
+        env:
+          MODE: monitor
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SIGNAL: ${{ steps.plan.outputs.signal }}
+          MARKET_DUE: ${{ steps.plan.outputs.market }}
         run: |
-          version=$(node -p "require('./package.json').devDependencies.semver")
-          npm install --prefix scripts --ignore-scripts --no-audit --no-fund --no-save --package-lock=false "semver@$version"
-      - name: Check DSH compatibility of checkout and connector npm tags (latest, next)
-        id: check
-        run: npm run host:check
+          test "${{ steps.dependencies.outcome }}" = success
+          node scripts/run-dsh-regression.mjs plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.discover.outcome != 'skipped'
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+          if-no-files-found: error
+          retention-days: 1
+
+  regression:
+    needs: plan
+    if: needs.plan.outputs.pending == 'true'
+    uses: ./.github/workflows/dsh-regression.yml
+    with:
+      mode: monitor
+      matrix: ${{ needs.plan.outputs.matrix }}
 
   visibility:
-    needs: [plan, hosts]
-    if: >-
-      !cancelled() && needs.plan.result == 'success' &&
-      (needs.plan.outputs.market == 'true' ||
-       (needs.hosts.outputs.signal != '' && needs.hosts.outputs.signal != needs.plan.outputs.signal))
+    needs: plan
+    if: needs.plan.outputs.market_due == 'true'
     name: Default dsh-market search (DSH ${{ matrix.host }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3, 0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-alpha.1, 0.4.0-alpha.2, 0.4.0-alpha.3, 0.4.0-rc.1]
+        host: ${{ fromJSON(needs.plan.outputs.versions) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,6 +177,10 @@ jobs:
         with:
           node-version: 24
       - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
       - name: Install tested DSH and pinned market backend in separate directories
         run: |
           npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
@@ -171,55 +202,57 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: "!cancelled() && steps.search.outcome != 'skipped'"
         with:
-          name: dsh-market-${{ matrix.host }}
+          name: dsh-market-${{ github.run_attempt }}-${{ matrix.host }}
           path: ${{ runner.temp }}/observation.json
           if-no-files-found: error
           overwrite: true
           retention-days: 1
 
   record:
-    needs: [plan, hosts, visibility]
+    needs: [plan, regression, visibility]
     if: >-
       !cancelled() && needs.plan.result == 'success' &&
-      (needs.hosts.result != 'skipped' || needs.visibility.result != 'skipped')
+      (needs.plan.outputs.host == 'true' || needs.plan.outputs.market == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
+      host: ${{ steps.record.outputs.host }}
       market: ${{ steps.record.outputs.market }}
       since: ${{ steps.record.outputs.since }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() && needs.plan.outputs.pending == 'true' }}
+        continue-on-error: true
+        with:
+          pattern: dsh-regression-row-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/reports
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: needs.visibility.result != 'skipped'
         continue-on-error: true
         with:
-          pattern: dsh-market-*
+          pattern: dsh-market-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/observations
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        id: record
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - id: record
         env:
-          PREVIOUS: ${{ needs.plan.outputs.previous }}
+          MODE: monitor
+          DISCOVERED: ${{ needs.plan.outputs.discovered }}
+          ADMISSION: ${{ needs.plan.outputs.admission }}
           STARTED: ${{ needs.plan.outputs.started }}
-          HOST_RESULT: ${{ needs.hosts.result }}
-          HOST_SNAPSHOT: ${{ needs.hosts.outputs.snapshot }}
+          MATRIX_STATUS: ${{ needs.regression.result }}
           MARKET_RESULT: ${{ needs.visibility.result }}
-        with:
-          script: |
-            const { pathToFileURL } = require('node:url')
-            const { recordMonitor } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            const state = recordMonitor({ env: process.env, directory: process.env.RUNNER_TEMP + '/observations' })
-            core.setOutput('market', JSON.stringify(state.market))
-            core.setOutput('since', String(state.since))
-            core.setOutput('incomplete', String(state.host.failed || state.market.failed))
-            require('node:fs').writeFileSync(process.env.RUNNER_TEMP + '/state.json', JSON.stringify(state))
-            for (const key of ['host', 'market']) {
-              const { at, failed } = state[key]
-              core.summary.addRaw(key + ' · last valid: ' + (at ? new Date(at).toISOString() : 'none') +
-                (failed ? ' · retry pending' : ''), true).addEOL()
-            }
-            await core.summary.write()
+          MARKET_DUE: ${{ needs.plan.outputs.market_due || needs.plan.outputs.market }}
+        run: node scripts/run-dsh-regression.mjs record
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-monitor-state-v2
@@ -231,41 +264,37 @@ jobs:
         if: steps.record.outputs.incomplete == 'true'
         run: exit 1
 
-  # Notify without waiting for the market matrix. Neither writer downloads
-  # artifacts or installs dependencies; only validated facts reach Issue text.
+  # Use the same serialized host writer for both phases. Only the final
+  # observation can replace or close an outstanding incident.
   notify:
-    needs: [plan, hosts]
+    needs: [record, notify-admission]
     if: >-
       always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
-      github.ref == 'refs/heads/main' && needs.plan.outputs.host == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
+      github.ref == 'refs/heads/main' && needs.record.outputs.host != ''
+    permissions: &host-permissions
       contents: read
       issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          PREVIOUS: ${{ needs.plan.outputs.previous }}
-          STARTED: ${{ needs.plan.outputs.started }}
-          HOST_SNAPSHOT: ${{ needs.hosts.outputs.snapshot }}
-          HOST_RESULT: ${{ needs.hosts.result }}
-        with:
-          script: |
-            const { pathToFileURL } = require('node:url')
-            const { hostEntry, reconcileAlert } = await import(pathToFileURL('scripts/dsh-monitor.mjs').href)
-            const since = JSON.parse(process.env.PREVIOUS || 'null')?.since ?? Number(process.env.STARTED)
-            core.info(await reconcileAlert({ github, repo: context.repo, kind: 'host',
-              entry: hostEntry(process.env), since, runId: context.runId }))
+    uses: ./.github/workflows/dsh-host-alert.yml
+    with:
+      host: ${{ needs.record.outputs.host }}
+      since: ${{ needs.record.outputs.since }}
 
-  notify-market:
-    needs: [record, visibility]
+  notify-admission:
+    needs: plan
     if: >-
       always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
-      github.ref == 'refs/heads/main' && needs.visibility.result != 'skipped' && needs.record.outputs.market != ''
+      github.ref == 'refs/heads/main' && needs.plan.outputs.admission != ''
+    permissions: *host-permissions
+    uses: ./.github/workflows/dsh-host-alert.yml
+    with:
+      admission: ${{ needs.plan.outputs.admission }}
+
+  notify-market:
+    needs: [plan, record, visibility]
+    if: >-
+      always() && !cancelled() && github.repository == 'duhu2000/dsh-mcp-connector' &&
+      github.ref == 'refs/heads/main' && needs.record.outputs.market != '' &&
+      (needs.visibility.result != 'skipped' || needs.plan.outputs.market == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

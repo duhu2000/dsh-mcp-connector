@@ -46,6 +46,7 @@ async function mountHost(t, anchor, { bindIp, trustedHosts }) {
   await fiber.await();
   const connection = ctx.get('connection');
   const separateAuth = typeof connection.authenticatedUrl !== 'function';
+  if (process.env.DSH_EXPECT_SEPARATE_AUTH) assert.equal(String(separateAuth), process.env.DSH_EXPECT_SEPARATE_AUTH);
   if (separateAuth) {
     const token = await load('@deepseek-ai/dsh-host-authentication-token');
     await ctx.plugin(token, {}).await();

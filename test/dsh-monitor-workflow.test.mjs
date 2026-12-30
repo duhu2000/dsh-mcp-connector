@@ -194,6 +194,17 @@ function replay(t, states, options = {}) {
   return { previous: JSON.parse(output.previous || 'null'), checks: [output.host, output.market], warnings, log };
 }
 
+test('checkpoint from a different run preserves historical incidents but never grants a pass', t => {
+  const data = state();
+  data.host.snapshot.live = [testedHosts[0]];
+  data.regression = { run: { mode: 'monitor', id: '29', number: 8, attempt: '1', sha: 'a'.repeat(40) },
+    catalog: {}, slots: {} };
+  const restored = replay(t, [data]);
+  assert.equal(restored.previous.regression.recheck, true);
+  assert.equal(restored.checks[0], 'true');
+  assert.deepEqual(restored.previous.host.snapshot.live, data.host.snapshot.live);
+});
+
 test('December 15 replay: lower artifact ID is newer, skipped market keeps all stale findings', async t => {
   const at = time => Date.parse('2026-12-15T' + time + '+08:00');
   const first = artifact(16872597949, 49528557427, at('19:24:40'));
@@ -243,7 +254,7 @@ test('regressed market clock restores the complete observation and keeps pending
   assert.equal(pending.at, prior.market.at);
   assert.deepEqual(pending.issues[key], ['hidden', 'stale']);
   const failedAgain = market({}, pending);
-  assert.deepEqual(failedAgain, pending);
+  assert.deepEqual(failedAgain, { ...pending, covered: [] });
   assert.deepEqual(market(reports(), pending), market());
 });
 
@@ -257,7 +268,7 @@ test('host regression restores its snapshot only, including retry and channel si
   assert.deepEqual(result.previous.market, latest.market);
   assert.equal(plan(result.previous).signal, hostSignal(prior.host.snapshot));
   assert.deepEqual(host({ ...clean, at: ago(0.6) }, 'success', prior.host), result.previous.host);
-  assert.deepEqual(market(reports(ago(2)), latest.market), { ...latest.market, failed: true });
+  assert.deepEqual(market(reports(ago(2)), latest.market), { ...latest.market, failed: true, covered: [] });
 });
 
 test('identical observation time cannot clear a retry; a newer complete result can', t => {
@@ -509,16 +520,17 @@ test('main-only checks preserve their cadence and isolate both Issue writers fro
   assert.ok(read.includes('workflow_dispatch:') && read.includes('workflow_run:'));
   assert.ok(read.includes('head_repository.full_name == github.repository'));
   assert.doesNotMatch(read, /issues: write|actions: write|pull_request_target/);
-  const hostJob = read.split('\n  hosts:')[1].split('\n  visibility:')[0];
-  assert.match(hostJob, /devDependencies\.semver/);
-  assert.match(hostJob, /npm install --prefix scripts .*--ignore-scripts/);
-  assert.doesNotMatch(hostJob, /market:visibility|legacy-peer-deps/);
-  assert.match(read, /needs\.hosts\.outputs\.signal != needs\.plan\.outputs\.signal/);
+  const hostJob = read.split('\n  plan:')[1].split('\n  visibility:')[0];
+  assert.match(hostJob, /npm install .*--ignore-scripts/);
+  assert.match(hostJob, /PREVIOUS_SIGNAL: .*steps.plan.outputs.signal/);
+  assert.match(hostJob, /run-dsh-regression.mjs plan/);
+  assert.match(hostJob, /uses: .\/.github\/workflows\/dsh-regression.yml/);
   assert.match(read, /needs\.plan\.outputs\.market == 'true'/);
   assert.match(read, /steps\.search\.outcome != 'skipped'/);
   assert.match(read, /!cancelled\(\) && needs\.plan\.result == 'success'/);
   assert.match(read, /name: dsh-monitor-state-v2/);
-  const planner = read.split('\n  hosts:')[0];
+  const planner = read.split('\n  regression:')[0];
+  assert.equal(read.split('name: dsh-monitor-state-v2').length, 2);
   assert.equal(planner.match(/uses: actions\/download-artifact@[0-9a-f]{40}(?=\s|$)/g)?.length ?? 0, 3);
   for (const i of [0, 1, 2]) {
     assert.ok(planner.includes('artifact-ids: ${{ steps.history.outputs.artifact' + i + ' }}'));

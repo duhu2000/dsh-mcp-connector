@@ -2,16 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import semver from 'semver';
-import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
+import { cases, upcomingRCs } from '../fixtures/dsh-releases.mjs';
 import { testedHosts } from '../scripts/check-dsh-hosts.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { planRun, summarize } from '../scripts/dsh-regression.mjs';
+import { bindComponents } from '../scripts/dsh-regression-runner.mjs';
 
 const candidate = JSON.parse(readFileSync(new URL('../package.json', import.meta.url)));
 const integrity = 'sha512-' + Buffer.alloc(64, 1).toString('base64');
 const pkg = { ...candidate, dist: { integrity } };
 const packages = { latest: pkg, next: pkg };
-const run = { id: '100', attempt: '1', sha: 'a'.repeat(40), mode: 'monitor' };
+const run = { id: '100', number: 1, attempt: '1', sha: 'a'.repeat(40), mode: 'monitor' };
 const [nextRC, followingRC, finalRC] = upcomingRCs('0.4.0', 3);
 const [backfill] = upcomingRCs('0.3.0', 1);
 const platformPairs = testedHosts.length * 2;
@@ -19,27 +20,19 @@ const platformPairs = testedHosts.length * 2;
 function scan(extra = []) {
   const name = '@deepseek-ai/dsh';
   const versions = [...testedHosts, ...extra, '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'];
-  return planHosts({ name, 'dist-tags': { latest: testedHosts.at(-1) },
-    versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }, candidate);
+  return bindComponents(planHosts({ name, 'dist-tags': { latest: testedHosts.at(-1) },
+    versions: Object.fromEntries(versions.map(version => [version, { version, name, dist: { integrity } }])) }, candidate),
+  (name, version) => ({ name, version, dist: { integrity } }));
 }
 const plan = (options = {}) => planRun({ scan: scan(), candidate, run, packages, suite: 'a', ...options });
-const cases = {
-  base: ['DSH MCP client and connector agree', 'DSH composes the connector bundle without a version exemption',
-    'session tools are hidden', 'installed DSH bridge:', 'real Host → Streamable HTTP:'],
-  workspace: ['real DSH first tool declaration', 'real DSH updates project and activated tools on root changes and JSONL resume',
-    'real DSH never sends revoked declarations', 'real DSH keeps explicit ownership for nested and shared roots',
-    'resource removal, subdirectory access and project switch', ...Array.from({ length: 12 }, (_, i) => 'other ' + i)],
-  json: ['startup OAuth consolidation isolates the previous grant catalog: DSH JSON',
-    'shared OAuth timeout rollback adopts a peer refresh after foreground return: DSH JSON',
-    'session write lock: concurrent Hosts recover after a writer exits (dsh)',
-    ...Array.from({ length: 142 }, (_, i) => 'session allowlist ' + i)],
-  web: ['DSH Connection admits signed browser sessions on the bind IP and configured hosts'],
-};
 function reports(p) {
   return p.rows.map(row => ({ row: structuredClone(row), node: '24.22.3', content: 'a'.repeat(64),
-    components: ['app-boot', 'tools', 'scope', 'mcp-client', ...(row.groups.includes('workspace')
-      ? ['workspace', 'agent-loop', 'storage-domain', 'storage-json'] : []),
-    ...(row.groups.includes('web') ? ['client-connection'] : [])],
+    installedComponents: row.componentDigests,
+    components: ['app-boot', 'tools', 'scope', 'mcp-client', 'tool-registry-native', ...(row.groups.includes('workspace')
+      ? ['workspace', 'agent-loop', 'storage-domain', 'storage-json', 'llm', 'agent', 'session-projection',
+        'system-prompt', 'fs-local', 'working-directory', 'session-persistence-jsonl', 'session-store',
+        'session-data-persisted', ...(row.version.startsWith('0.4.') ? ['sandbox-policy', 'session-environment'] : [])] : []),
+    ...(row.groups.includes('web') ? ['client-connection', 'host-authentication-token'] : [])],
     results: row.groups.map(group => ({ group, names: cases[group], ok: true })) }));
 }
 
@@ -63,6 +56,21 @@ for (const [extra, added] of [[[], nextRC], [[nextRC], followingRC]]) {
     assert.equal(plan({ previous, scan: current, run: { ...run, mode: 'main' } }).rows.length, pairs);
   });
 }
+
+test('mixed cancellation and assertion retain the monitor fault without advancing observation time', async () => {
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const { regressionEntry } = await import('../scripts/dsh-monitor.mjs');
+  const p = plan();
+  const rows = reports(p);
+  rows[0].results[0] = readResults({ status: 1, stdout:
+    "not ok 1 - assertion\n  failureType: 'testCodeFailure'\n# fail 1\n# cancelled 1" }, 'base', testedHosts[0]);
+  const result = summarize(p, rows, packages, 'failure');
+  assert.equal(result.outcomes[0].status, 'failed');
+  assert.equal(result.outcomes[0].incomplete, true);
+  const entry = regressionEntry(p, result, { at: 10 }, 20);
+  assert.equal(entry.at, 10);
+  assert.deepEqual(entry.pending.faults[0].groups, ['base']);
+});
 
 test('full run checks one attempt, every platform, exact target, all groups and actual test cases', () => {
   const p = plan({ run: { ...run, mode: 'main' } });
@@ -129,6 +137,24 @@ for (const version of [candidate.version, semver.inc(candidate.version, 'patch')
     assert.equal(plan({ previous: null, packages: channels }).rows.length, platformPairs * 2);
   });
 }
+
+test('complete assertion diagnostics survive outer timeouts without accepting truncated TAP', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { readResults } = await import('../scripts/dsh-regression-runner.mjs');
+  const child = spawnSync(process.execPath, ['--test-reporter=tap', '-e',
+    "const t=require('node:test');t('failed',()=>require('node:assert/strict').equal(1,2));" +
+    "t('slow',()=>new Promise(r=>setTimeout(r,30000)))"], { encoding: 'utf8', timeout: 2500,
+    env: { NODE_DISABLE_COMPILE_CACHE: '1', SystemRoot: process.env.SystemRoot } });
+  assert.equal(child.error?.code, 'ETIMEDOUT');
+  assert.match(child.stdout, /ERR_ASSERTION/);
+  const read = stdout => readResults({ ...child, stdout }, 'base', nextRC);
+  assert.equal(read(child.stdout).failed, true);
+  for (const text of ['', 'not ok 1 - missing', child.stdout.split('ERR_ASSERTION')[0],
+    child.stdout.replace(' - failed', ' - failed # TODO'), child.stdout.replace(' - failed', ' - failed # SKIP')]) {
+    assert.equal(read(text).incomplete, true);
+    assert.ok(!read(text).failed);
+  }
+});
 
 function windowsIncident() {
   const p = plan({ scan: scan([nextRC]) });

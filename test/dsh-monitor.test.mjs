@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import semver from 'semver';
 import { upcomingRCs } from '../fixtures/dsh-releases.mjs';
-import { inspectHosts, rejects, reviewedChannels, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
+import { inspectHosts, rejects, runHostCheck, testedHosts, npmJson } from '../scripts/check-dsh-hosts.mjs';
 import {
   checkRegion, connectorEntry, inspectMarket, marketObservation, marketVersion, searchSummary,
 } from '../scripts/check-market-visibility.mjs';
@@ -20,11 +20,14 @@ const [backfill] = upcomingRCs('0.3.0', 1);
 const [futureRC] = upcomingRCs('0.4.0', 1);
 const untested = semver.inc(semver.rsort([...testedHosts])[0], 'patch');
 const alpha = '0.4.0-alpha.3';
+const reviewedChannels = { latest, next, alpha };
 const previous = { ...candidate, version: '0.2.128', peerDependencies: { [client]: '0.3.0-rc.1' } };
 function registry(tags = {}, extra = []) {
   const channels = { latest, next, alpha, ...tags };
   return { name: '@deepseek-ai/dsh', 'dist-tags': channels,
-    versions: Object.fromEntries([...Object.values(channels), ...extra].map(v => [v, { version: v }])) };
+    versions: Object.fromEntries([...testedHosts, ...Object.values(channels), ...extra,
+      '0.2.1-rc.2', '0.2.1-rc.3', '0.2.2-rc.1', '0.2.3-alpha.3'].map(v =>
+      [v, { version: v, name: '@deepseek-ai/dsh', dist: { integrity: 'sha512-' + Buffer.alloc(64).toString('base64') } }])) };
 }
 
 test('real Host CI, scheduled checks and the manifest agree on the supported matrix', () => {
@@ -32,20 +35,21 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
   const ci = read('.github/workflows/ci.yml').split('  host-03:')[1].split('  smart-host:')[0];
   const check = read('.github/workflows/dsh-monitor.yml');
   for (const section of [ci, check]) {
-    const matrix = section.match(/host: \[([^\]]+)\]/)[1].split(/,\s*/);
-    assert.deepEqual(matrix, testedHosts);
-    assert.ok(section.includes('@deepseek-ai/dsh@${{ matrix.host }}'));
-    assert.ok(section.includes('DSH_SESSION_HOST_VERSION: ${{ matrix.host }}'));
+    assert.match(section, /uses: .\/.github\/workflows\/dsh-regression.yml/);
+    assert.doesNotMatch(section, /host: \[0\.3/);
   }
   assert.ok(check.includes('dshmarket@' + marketVersion));
   assert.match(check, /ref: [0-9a-f]{40}/);
-  assert.ok(ci.includes('test/plugin-compatibility-host.test.mjs'));
-  assert.ok(ci.includes('test/live-workspace-host.test.mjs'));
-  assert.ok(ci.includes('DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR:'));
+  assert.match(check, /fromJSON\(needs.plan.outputs.versions\)/);
+  const runner = read('scripts/dsh-regression-runner.mjs');
+  for (const part of ['plugin-compatibility-host', 'live-workspace-host', 'DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR']) {
+    assert.ok(runner.includes(part), part);
+  }
   const legacy = read('.github/workflows/ci.yml').split('  smart-host:')[1].split('  fresh-install:')[0];
   assert.ok(legacy.includes('DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json'));
   assert.ok(legacy.includes('DSH_SESSION_HOST_VERSION: 0.2.2-rc.1'));
-  assert.ok(legacy.includes('node --test test/live-workspace-host.test.mjs'));
+  assert.ok(legacy.includes('node scripts/dsh-legacy-result.mjs workspace'));
+  assert.ok(read('scripts/dsh-legacy-result.mjs').includes("files: ['live-workspace-host']"));
   for (const v of ['0.1.1-rc.2', '0.2.0-rc.1', '0.2.2-rc.1', '0.2.3-alpha.3', ...testedHosts, '0.3.0', '0.3.1-alpha.1', '0.3.5']) {
     assert.deepEqual(rejects(candidate, v), [], v);
   }
@@ -55,15 +59,14 @@ test('real Host CI, scheduled checks and the manifest agree on the supported mat
   }
 });
 
-test('0.4 peers pass preflight without promoting untested hosts to the reviewed matrix', () => {
+test('new 0.4 peers enter the matrix automatically, independent of previously observed versions', () => {
   assert.equal(Object.hasOwn(candidate.engines ?? {}, 'dsh'), false);
   for (const version of ['0.4.0-alpha.4', '0.4.0-beta.1', futureRC, '0.4.0', '0.4.1-alpha.1', '0.4.1', '0.4.99']) {
-    const tested = testedHosts.includes(version);
     const report = inspectHosts(registry({ next: version }), candidate, candidate);
     assert.deepEqual(report.results.find(r => r.version === version), {
-      version, channels: ['next'], tested, local: [], live: [], review: !tested,
+      version, channels: ['next'], planned: true, local: [], live: [], review: false,
     });
-    assert.equal(report.candidateOk, tested, version);
+    assert.equal(report.candidateOk, true, version);
   }
 });
 
@@ -73,7 +76,7 @@ test('the tested npm alpha does not mask a published connector missing its exact
   } };
   const report = inspectHosts(registry(), candidate, published);
   assert.deepEqual(report.results.find(r => r.version === alpha), {
-    version: alpha, channels: ['alpha'], tested: true, local: [], live: [client], review: false,
+    version: alpha, channels: ['alpha'], planned: true, local: [], live: [client], review: false,
   });
   assert.equal(report.candidateOk, true);
   assert.equal(report.publishedOk, false);
@@ -103,20 +106,23 @@ test('missing prerelease support in 0.2.129 fails both published and candidate c
 
 test('promoting the tested alpha alerts without blocking the candidate', () => {
   const to = reviewedChannels.latest === alpha ? '0.4.0-alpha.2' : alpha;
-  const promoted = inspectHosts(registry({ ...reviewedChannels, latest: to }), candidate, candidate);
+  const promoted = inspectHosts(registry({ ...reviewedChannels, latest: to }), candidate, candidate, reviewedChannels);
   assert.deepEqual(promoted.channelChanges, [{ channel: 'latest', from: reviewedChannels.latest, to }]);
   assert.equal(promoted.candidateOk, true);
 });
 
-test('new alpha, next, latest and intermediate releases need review even inside the range', () => {
-  for (const tags of [{ alpha: '0.3.0-alpha.2' }, { alpha: futureRC }, { next: backfill }, { next: futureRC }, { latest: untested }]) {
+test('new intermediate releases enter the plan, outside previews are flagged separately', () => {
+  for (const tags of [{ alpha: futureRC }, { next: backfill }, { latest: untested }]) {
     const report = inspectHosts(registry(tags), candidate, candidate);
-    assert.equal(report.candidateOk, false);
-    assert.ok(report.results.some(r => r.review));
+    assert.equal(report.candidateOk, true);
+    assert.ok(report.results.every(r => r.planned));
   }
-  const result = inspectHosts(registry({}, [untested]), candidate, candidate).results.find(r => r.version === untested);
-  assert.equal(result.review, true);
-  assert.deepEqual(result.local, []);
+  const preview = '0.5.0-alpha.1';
+  const report = inspectHosts(registry({ next: preview }, [untested]), candidate, candidate);
+  assert.equal(report.results.find(r => r.version === untested).review, false);
+  assert.equal(report.results.find(r => r.version === preview).review, true);
+  assert.equal(report.candidateOk, true);
+  assert.equal(inspectHosts(registry({ latest: preview }), candidate, candidate).candidateOk, false);
 });
 
 test('engine precedence, workspace peers and unrelated dependencies match Host rules', () => {
@@ -197,7 +203,7 @@ test('switching latest to a tested version alerts without blocking a compatible 
   assert.equal(current.candidateOk, true);
   const historical = inspectHosts(registry(), candidate, candidate);
   assert.deepEqual(historical.results.find(r => r.version === next), {
-    version: next, channels: ['next'], tested: true, local: [], live: [], review: false,
+    version: next, channels: ['next'], planned: true, local: [], live: [], review: false,
   });
   const shared = inspectHosts(registry({ next: latest }), candidate, candidate);
   assert.deepEqual(shared.results.find(r => r.version === latest).channels, ['latest', 'next']);
@@ -205,7 +211,7 @@ test('switching latest to a tested version alerts without blocking a compatible 
   for (const [channel, to] of [['next', latest], ['latest', '0.3.0-rc.4'], ['next', null]]) {
     const data = registry({ ...reviewedChannels, [channel]: to ?? reviewedChannels[channel] });
     if (to === null) delete data['dist-tags'][channel];
-    const result = inspectHosts(data, candidate, candidate);
+    const result = inspectHosts(data, candidate, candidate, reviewedChannels);
     const from = reviewedChannels[channel];
     assert.deepEqual(result.channelChanges, from === to ? [] : [{ channel, from, to }]);
     assert.equal(result.candidateOk, true);
@@ -247,6 +253,16 @@ test('both npm tags on 0.2.135 still reject alpha.2, alpha.3 and rc.1 after the 
   assert.deepEqual(snapshot.connectorNext, { version: published.version, rejected });
 });
 
+test('unsupported preview is advisory on a nondefault tag for both connector channels', async t => {
+  const preview = '0.5.0-alpha.1';
+  const info = await probeTags(t, candidate, candidate, registry({ next: preview }));
+  assert.deepEqual(info.snapshot.review, [preview]);
+  assert.deepEqual(info.snapshot.connectorNext.rejected, []);
+  assert.deepEqual(info.snapshot.live, []);
+  assert.equal(info.code, 0);
+  assert.equal((await probeTags(t, candidate, candidate, registry({ latest: preview }))).code, 1);
+});
+
 test('a stale connector next is rejected even when latest admits all DSH channels', async t => {
   const old = { ...candidate, version: '0.2.122', peerDependencies: { [client]: '^0.1.1-rc.2 || >=0.2.0-rc.1 <0.3.0-0' } };
   const bad = await probeTags(t, old);
@@ -267,7 +283,7 @@ test('a stale connector next is rejected even when latest admits all DSH channel
   assert.deepEqual(latestOnly.snapshot.live, testedHosts);
   assert.deepEqual(latestOnly.snapshot.connectorNext.rejected, []);
   const newHost = await probeTags(t, old, candidate, registry({}, [untested]));
-  assert.deepEqual(newHost.snapshot.review, [untested]);
+  assert.deepEqual(newHost.snapshot.review, []);
   assert.deepEqual(newHost.snapshot.connectorNext.rejected, [...testedHosts, untested].sort(semver.compare));
 });
 
@@ -281,20 +297,13 @@ test('a missing, unreadable or malformed next never falls back to latest or echo
   }
 });
 
-test('candidate gate reads live DSH only and refuses an untested version or an unavailable registry', async () => {
-  const check = async data => {
-    const calls = [];
-    const code = await runHostCheck({ candidateOnly: true, request: async url => {
-      calls.push(url);
-      return { ok: true, json: async () => data };
-    } });
-    assert.deepEqual(calls, ['https://registry.npmjs.org/%40deepseek-ai%2Fdsh']);
-    return code;
-  };
-  assert.equal(await check(registry()), 0);
-  assert.equal(await check(registry({ next: untested })), 1);
-  await assert.rejects(check({}), /Invalid DSH/);
-  await assert.rejects(runHostCheck({ candidateOnly: true, request: async () => ({ ok: false, status: 404 }) }), /404/);
+test('candidate gate uses the same final online check as prepublish and never dispatches', async () => {
+  let calls = 0;
+  const verify = async () => { calls++; return 0; };
+  assert.equal(await runHostCheck({ candidateOnly: true, verify, request: async () => assert.fail() }), 0);
+  assert.equal(calls, 1);
+  await assert.rejects(runHostCheck({ candidateOnly: true, verify: async () => { throw Error('no report'); },
+    request: async () => assert.fail() }), /no report/);
   const release = read('.github/workflows/release.yml');
   assert.match(release, /run: npm run host:check -- --candidate\r?\n +- name: Publish[^\n]*\n +run: npm publish/);
   assert.match(candidate.scripts.prepublishOnly, /&& npm run host:check -- --candidate$/);

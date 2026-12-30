@@ -1,12 +1,36 @@
 name: CI
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('DSH candidate {0}', inputs.request_id) || github.event.pull_request.title || github.event.head_commit.message || 'CI' }}
 
 on:
   push:
     branches: [main, 'feat/**']
   pull_request:
+  workflow_call:
+    outputs:
+      source:
+        value: ${{ jobs.plan.outputs.source }}
+  workflow_dispatch:
+    inputs:
+      candidate:
+        required: true
+        type: string
+        description: Exact commit on main
+      request_id:
+        required: true
+        type: string
+        description: Correlation ID for the waiting caller
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  MODE: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+  TAG_CHECK: ${{ github.ref_type == 'tag' }}
 
 jobs:
   release-readback:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -34,6 +58,7 @@ jobs:
         run: node scripts/check-public-paths.mjs --range "$BASE_SHA" "$HEAD_SHA"
 
   test:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -48,6 +73,7 @@ jobs:
       - run: npm run check
 
   windows:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     name: windows (24)
     runs-on: windows-latest
     steps:
@@ -62,6 +88,7 @@ jobs:
       - run: npm run check
 
   zod-compat:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     name: zod compatibility (4.6.6)
     runs-on: ubuntu-latest
     steps:
@@ -73,10 +100,45 @@ jobs:
       - run: npm install zod@4.6.6 --no-save --legacy-peer-deps --ignore-scripts --no-audit --no-fund
       - run: npm test
 
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+      source: ${{ steps.plan.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - id: plan
+        env:
+          REQUESTED_SHA: ${{ inputs.candidate }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.token || '' }}
+        run: node scripts/run-dsh-regression.mjs plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.reuse != 'true'
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+          if-no-files-found: error
+          retention-days: 1
+
   host-visibility:
+    needs: plan
+    if: needs.plan.outputs.reuse != 'true'
     name: Host visibility (${{ matrix.os }}, ${{ matrix.host }})
     runs-on: ${{ matrix.os }}
+    env:
+      LEGACY_HOST: ${{ matrix.host }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         host: [0.2.1-rc.2, 0.2.1-rc.3, 0.2.3-alpha.3]
@@ -97,13 +159,11 @@ jobs:
           @deepseek-ai/dsh-llm@${{ matrix.host }}
           @deepseek-ai/dsh-sandbox@${{ matrix.host }}
       - name: Real legacy ToolRuntime visibility lifecycle
+        id: visibility
         if: matrix.host != '0.2.3-alpha.3'
-        run: >-
-          node -e "const {spawnSync}=require('node:child_process');
-          const anchor=require('node:path').resolve('.host-runtime-fixture/package.json');
-          const r=spawnSync(process.execPath,['--test','test/visibility-host.test.mjs'],
-          {stdio:'inherit',env:{...process.env,DSH_HOST_INTEGRATION_ANCHOR:anchor}});
-          if(r.error)throw r.error;process.exit(r.status??1)"
+        env:
+          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
+        run: node scripts/dsh-legacy-result.mjs visibility
 
       - name: Install isolated alpha Host registry
         if: matrix.host == '0.2.3-alpha.3'
@@ -115,60 +175,41 @@ jobs:
           @deepseek-ai/dsh-llm@${{ matrix.host }}
           @deepseek-ai/dsh-error@${{ matrix.host }}
       - name: Real alpha ToolRuntime session injection and dispatch
+        id: injection
         if: matrix.host == '0.2.3-alpha.3'
         env:
           DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-        run: node --test test/session-injection-host.test.mjs
+        run: node scripts/dsh-legacy-result.mjs injection
+      - name: Record required legacy checks
+        if: "!cancelled()"
+        env:
+          LEGACY_STEPS: ${{ toJSON(steps) }}
+        run: node scripts/dsh-legacy-result.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: "!cancelled()"
+        with:
+          name: dsh-legacy-${{ github.run_attempt }}-${{ matrix.host }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/legacy.json
+          retention-days: 3
+          if-no-files-found: error
 
   host-03:
-    name: DSH ${{ matrix.host }} bundle and MCP (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        host: [0.3.0-alpha.1, 0.3.0-rc.1, 0.3.0-rc.2, 0.3.0-rc.3, 0.3.0-rc.4, 0.3.0-rc.5, 0.4.0-alpha.1, 0.4.0-alpha.2, 0.4.0-alpha.3, 0.4.0-rc.1]
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
-      - name: Install isolated DSH runtime
-        run: npm install --prefix .host-runtime-fixture --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh@${{ matrix.host }}
-      - name: Bundle admission, session isolation, stdio and loopback HTTP
-        env:
-          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-          DSH_SESSION_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
-        run: >-
-          node --test test/plugin-compatibility-host.test.mjs test/session-injection-host.test.mjs
-          test/local-overrides-host.test.mjs test/tool-input-guard-host.test.mjs
-      - name: Check workspace membership, first turn and session resume
-        if: matrix.host == '0.3.0-rc.4' || matrix.host == '0.3.0-rc.5' || startsWith(matrix.host, '0.4.0-')
-        env:
-          DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-          DSH_SESSION_HOST_VERSION: ${{ matrix.host }}
-        run: node --test test/live-workspace-host.test.mjs
-      - name: Check browser sessions with the separate DSH authentication provider
-        if: matrix.host == '0.3.0-rc.5' || startsWith(matrix.host, '0.4.0-')
-        env:
-          DSH_WEB_TEST_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-        run: node --test --test-name-pattern='DSH Connection admits' test/web-dsh-host.test.mjs
-      - name: Check session allowlist changes with the DSH JSON backend
-        if: matrix.host == '0.3.0-rc.4' || matrix.host == '0.3.0-rc.5' || startsWith(matrix.host, '0.4.0-')
-        env:
-          DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.host-runtime-fixture/package.json
-        run: >-
-          node --test --test-name-pattern='session allowlist|: DSH JSON$|\(dsh\)$'
-          test/plugin-flow.test.mjs test/session-storage.test.mjs
+    needs: plan
+    if: needs.plan.outputs.reuse != 'true'
+    uses: ./.github/workflows/dsh-regression.yml
+    with:
+      mode: ${{ github.event_name == 'pull_request' && 'pr' || 'main' }}
+      matrix: ${{ needs.plan.outputs.matrix }}
 
   smart-host:
+    needs: plan
+    if: needs.plan.outputs.reuse != 'true'
     name: Smart mode Host (${{ matrix.os }}, 0.2.2-rc.1)
     runs-on: ${{ matrix.os }}
     # Pin the published predecessor so release PRs can pass before their version is published.
     env:
       DSH_SMART_PACKAGE_BASELINE_VERSION: 0.2.111
+      LEGACY_HOST: 0.2.2-rc.1
     strategy:
       fail-fast: false
       matrix:
@@ -184,10 +225,11 @@ jobs:
           npm install --prefix .smart-host-runtime --ignore-scripts --no-audit --no-fund
           @deepseek-ai/dsh@0.2.2-rc.1
       - name: Check workspace visibility and session recovery on 0.2.2-rc.1
+        id: workspace
         env:
           DSH_WORKSPACE_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
           DSH_SESSION_HOST_VERSION: 0.2.2-rc.1
-        run: node --test test/live-workspace-host.test.mjs
+        run: node scripts/dsh-legacy-result.mjs workspace
       - name: Install pre-admit DSH Connection
         run: >-
           npm install --prefix .legacy-web-host-runtime --ignore-scripts --no-audit --no-fund
@@ -195,23 +237,28 @@ jobs:
           @deepseek-ai/dsh-credentials@0.1.5-rc.3
           @deepseek-ai/cordis@4.0.2
       - name: Connector web admission against current and pre-admit DSH
+        id: web
         env:
           DSH_WEB_TEST_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
           DSH_WEB_LEGACY_TEST_ANCHOR: ${{ github.workspace }}/.legacy-web-host-runtime/package.json
-        run: node --test test/web-dsh-host.test.mjs
+        run: node scripts/dsh-legacy-result.mjs web
       - name: Offline contracts must run without skips
-        run: node scripts/run-smart-mode-qa.mjs check --anchor .smart-host-runtime/package.json
+        id: offline
+        run: node scripts/dsh-legacy-result.mjs offline
       - name: Nested MCP arguments against the real Host and loopback HTTP
+        id: nested
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
-        run: node --test test/tool-input-guard.test.mjs test/tool-input-guard-host.test.mjs
+        run: node scripts/dsh-legacy-result.mjs nested
       - run: npm install --global pnpm@11.1.1 --ignore-scripts
       - name: Actual package install, upgrade, process restart and stable downgrade
+        id: lifecycle
         env:
           DSH_HOST_INTEGRATION_ANCHOR: ${{ github.workspace }}/.smart-host-runtime/package.json
           DSH_SMART_PACKAGE_EVIDENCE_DIR: ${{ runner.temp }}/smart-mode-package-evidence
         run: node scripts/check-smart-mode-package-lifecycle.mjs
       - name: Windows Git Bash with GNU tar ahead of System32
+        id: msys
         if: runner.os == 'Windows'
         shell: bash
         env:
@@ -221,8 +268,75 @@ jobs:
           export PATH="/usr/bin:$PATH"
           tar --version
           node scripts/check-smart-mode-package-lifecycle.mjs
+      - name: Record required legacy checks
+        if: "!cancelled()"
+        env:
+          LEGACY_STEPS: ${{ toJSON(steps) }}
+        run: node scripts/dsh-legacy-result.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: "!cancelled()"
+        with:
+          name: dsh-legacy-${{ github.run_attempt }}-0.2.2-rc.1-${{ matrix.os }}
+          path: ${{ runner.temp }}/legacy.json
+          retention-days: 3
+          if-no-files-found: error
+
+  host-summary:
+    needs: [plan, host-03, host-visibility, smart-host]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require a complete plan
+        if: needs.plan.result != 'success'
+        run: exit 1
+      - name: Confirm whole-report reuse
+        if: needs.plan.outputs.reuse == 'true'
+        run: echo 'The read-only tag check verified a complete report.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.plan.outputs.reuse != 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.plan.outputs.reuse != 'true'
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.reuse != 'true'
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() && needs.plan.outputs.reuse != 'true' }}
+        continue-on-error: true
+        with:
+          pattern: dsh-regression-row-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/reports
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.reuse != 'true'
+        continue-on-error: true
+        with:
+          pattern: dsh-legacy-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/legacy
+      - if: needs.plan.outputs.reuse != 'true'
+        run: npm install --legacy-peer-deps --ignore-scripts --no-audit --no-fund
+      - id: collect
+        if: needs.plan.outputs.reuse != 'true'
+        env:
+          MATRIX_STATUS: ${{ needs.host-03.result }}
+          VISIBILITY_STATUS: ${{ needs.host-visibility.result }}
+          SMART_STATUS: ${{ needs.smart-host.result }}
+        run: node scripts/run-dsh-regression.mjs summary
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: "!cancelled() && steps.collect.outcome != 'skipped' && needs.plan.outputs.reuse != 'true'"
+        with:
+          name: ${{ github.event_name == 'pull_request' && 'dsh-pr-report' || 'dsh-candidate' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.json
+          if-no-files-found: error
+          retention-days: 30
 
   fresh-install:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     name: Fresh generation install (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -238,30 +352,44 @@ jobs:
 
   pr-package:
     name: PR test package
-    if: github.event_name == 'pull_request'
-    needs: [test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install]
+    if: always() && github.event_name == 'pull_request'
+    needs: [test, windows, zod-compat, host-visibility, host-03, smart-host, fresh-install, plan, host-summary]
     runs-on: ubuntu-latest
     steps:
+      - name: Require every prerequisite
+        env:
+          REQUIRED: ${{ toJSON(needs) }}
+        run: |
+          node -e 'const jobs = JSON.parse(process.env.REQUIRED)
+            for (const job of ["test","windows","zod-compat","host-visibility","host-03","smart-host","fresh-install","plan","host-summary"]) {
+              const status = jobs[job]?.result
+              if (status !== "success") throw Error(job + " " + status)
+            }'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - name: Stamp an installable prerelease version
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: >-
-          node --input-type=module -e 'import fs from "node:fs";
-          import { smartModeQaVersion } from "./scripts/fixtures/smart-mode-package-version.mjs";
-          const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
-          p.version = smartModeQaVersion(p.version, { pullRequest: Number(process.env.PR_NUMBER),
-          buildNumber: Date.now(), commit: process.env.PR_HEAD_SHA });
-          fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-regression-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dsh-plan
+      - name: Use the version tested by this attempt
+        run: |
+          node -e 'const fs = require("node:fs"), p = require("./package.json")
+            p.version = require(process.env.RUNNER_TEMP + "/dsh-plan/plan.json").rows[0].target.version
+            fs.writeFileSync("package.json", JSON.stringify(p))'
       - name: Verify the exact PR archive before uploading
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: npm run pack:reviewed -- . --pr
+      - name: Match the tested archive
+        run: |
+          node -e 'const target = require(process.env.RUNNER_TEMP + "/dsh-plan/plan.json").rows[0].target
+            const hash = require("node:crypto").createHash("sha512").update(require("node:fs").readFileSync(target.file))
+            if ("sha512-" + hash.digest("base64") !== target.integrity) throw Error("PR archive changed")'
       - run: shasum -a 256 dsh-mcp-connector-*.tgz > SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
