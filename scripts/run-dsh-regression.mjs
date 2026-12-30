@@ -124,7 +124,6 @@ async function prepare(directory, run) {
     catch { note(['Cannot inspect retained catalogs. Retry conflict review on the next poll.']); }
   }
   const plan = planRun({ scan, candidate, run, pr, previous, packages: channels, suite: suiteId(), rechecks });
-  if (run.mode === 'pr') note(['Isolated PR run for cancellation testing.']);
   if (run.mode !== 'monitor') {
     plan.dependencies = dependencies();
     plan.node = process.versions.node;
@@ -139,6 +138,7 @@ async function prepare(directory, run) {
         return;
       }
     }
+    if (run.mode === 'pr') plan.rows.length = 0;
     assert.ok(plan.rows.length, 'No DSH jobs planned');
   }
   save(join(directory, 'plan.json'), plan);
