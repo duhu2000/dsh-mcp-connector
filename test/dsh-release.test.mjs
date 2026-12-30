@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import * as regression from '../scripts/dsh-regression.mjs';
+import { actionsClient } from '../scripts/dsh-actions.mjs';
 import { planHosts } from '../scripts/dsh-host-plan.mjs';
 import { testedHosts } from '../scripts/dsh-monitor.mjs';
 import { cases, upcomingRCs } from '../fixtures/dsh-releases.mjs';
@@ -448,7 +449,6 @@ test('pinned evidence cannot bypass an unreadable newer failed run', async () =>
 });
 
 test('an uploaded candidate that cannot be downloaded is distinct from no artifact', async () => {
-  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
   const artifact = { id: 88, name: 'dsh-candidate-41-1', workflow_run: { id: 41, head_sha: sha,
     repository_id: repo.id, head_repository_id: repo.id } };
   let downloads = 0;
@@ -551,12 +551,79 @@ test('the previous main plan cannot mask a host seen by the latest monitor', asy
   assert.equal((await knownHosts(sha, api))[rc], undefined);
 });
 
+// Artifact IDs may decrease between uploads, including across page boundaries.
+function historyClient(kind, artifacts) {
+  const { length: total_count } = artifacts;
+  const api = actionsClient('', async url => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname.endsWith('/actions/artifacts')) {
+      const from = (Number(searchParams.get('page')) - 1) * 100;
+      return Response.json({ artifacts: artifacts.slice(from, from + 100), total_count });
+    }
+    const id = Number(pathname.match(/\/runs\/(\d+)/)[1]);
+    const ref = artifacts.find(a => a.workflow_run?.id === id).workflow_run;
+    return Response.json({ ...source, id, head_sha: ref.head_sha, ...(kind === 'monitor'
+      ? { path: '.github/workflows/dsh-monitor.yml', event: 'schedule' } : {}) });
+  });
+  api.report = async run => {
+    const fresh = run.id === 9;
+    if (kind === 'monitor') return fresh
+      ? { schema: 2, writer: '9', regression: { run: { mode: 'monitor' }, catalog: current([rc]).scan.catalog } }
+      : { schema: 2 };
+    const data = report(current(fresh ? [rc] : []), run);
+    data.run.sha = run.head_sha;
+    return data;
+  };
+  return api;
+}
+
+function historyArtifact(kind, id, created_at) {
+  return { id: 100 - id, created_at, name: kind === 'monitor' ? 'dsh-monitor-state-v2' : 'dsh-candidate-' + id + '-1',
+    workflow_run: { id, head_sha: String(id).repeat(40), head_branch: 'main',
+      repository_id: repo.id, head_repository_id: repo.id } };
+}
+
+for (const kind of ['monitor', 'CI']) {
+  const older = historyArtifact(kind, 8, '2026-01-01T00:01:00Z');
+  const latest = historyArtifact(kind, 9, '2026-01-01T00:02:00Z');
+  for (const split of [false, true]) {
+    test(`newest ${kind} catalog protects an untagged host ${split ? 'across pages' : 'in either list order'}`, async () => {
+      const { candidatePlan, knownHosts } = await import('../scripts/dsh-release.mjs');
+      const filler = split ? Array(99).fill({ name: 'other' }) : [];
+      const registry = { name, 'dist-tags': { latest: testedHosts[0] }, versions: Object.fromEntries(
+        Object.keys(current().scan.catalog).map(v => [v, fixtureComponent(name, v)])) };
+      for (const order of [[older, ...filler, latest], [latest, ...filler, older]]) {
+        const api = historyClient(kind, order);
+        assert.equal((await knownHosts(sha, api))[rc], integrity);
+        await assert.rejects(candidatePlan(sha, candidate, api, () => registry, 0), /Missing DSH/);
+        const changed = fixtureComponent(name, rc);
+        changed.dist.integrity = 'sha512-' + Buffer.alloc(64, 2).toString('base64');
+        const scan = await candidatePlan(sha, candidate, api,
+          () => ({ ...registry, versions: { ...registry.versions, [rc]: changed } }), 0);
+        assert.deepEqual(scan.changed, [rc]);
+      }
+    });
+  }
+  test(`a repeated page boundary entry is still one ${kind} artifact`, async () => {
+    const { knownHosts } = await import('../scripts/dsh-release.mjs');
+    const api = historyClient(kind, [...Array(99).fill({ name: 'other' }), latest, latest, older]);
+    assert.equal((await knownHosts(sha, api))[rc], integrity);
+  });
+  test(`ambiguous ${kind} artifact times cannot select an arbitrary catalog`, async () => {
+    const { knownHosts } = await import('../scripts/dsh-release.mjs');
+    for (const created_at of ['invalid', older.created_at]) {
+      const api = historyClient(kind, [older, { ...latest, created_at }]);
+      await assert.rejects(knownHosts(sha, api), /artifact time/i);
+    }
+  });
+}
+
 test('a cancelled main retry cannot hide a retained plan from the prior attempt', async () => {
-  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
   const { knownHosts } = await import('../scripts/dsh-release.mjs');
   const previous = { ...source, id: 8, head_sha: 'f'.repeat(40) };
-  const artifact = { name: 'dsh-candidate-8-1', workflow_run: { id: 8, head_sha: previous.head_sha,
-    head_branch: 'main', repository_id: repo.id, head_repository_id: repo.id } };
+  const artifact = { id: 88, name: 'dsh-candidate-8-1', created_at: '2026-01-01T00:01:00Z',
+    workflow_run: { id: 8, head_sha: previous.head_sha, head_branch: 'main',
+      repository_id: repo.id, head_repository_id: repo.id } };
   const api = actionsClient('', async url => {
     if (url.includes('/artifacts?')) return Response.json({ artifacts: [artifact], total_count: 1 });
     if (url.endsWith('/attempts/1')) return Response.json(previous);
@@ -768,7 +835,6 @@ test('a damaged summary never hides a confirmed failure in an individual receipt
 });
 
 test('one unreadable row does not abort independent modern and legacy downloads', async () => {
-  const { actionsClient } = await import('../scripts/dsh-actions.mjs');
   const names = ['dsh-regression-row-1-0', 'dsh-legacy-1-0.2.2-rc.1-windows-latest'];
   const artifacts = names.map((name, id) => ({ name, id, workflow_run: { id: newer.id, head_sha: sha,
     repository_id: repo.id, head_repository_id: repo.id } }));
