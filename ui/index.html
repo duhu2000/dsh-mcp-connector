@@ -961,6 +961,7 @@
       "所有工具": "All tools",
       "{entry}（{count} 个工具）": "{entry} ({count} tools)",
       "全部工具入口包含 {tools} 个工具，另外 {entries} 个入口按业务分类提供其中的工具。": "The full endpoint includes all {tools} tools. The other {entries} endpoints offer subsets by category.",
+      "{entries} 的工具缓存不完整，使用缓存时可能缺少部分工具和参数详情。": "The tool cache for {entries} is incomplete. Cached results may omit tools and parameter details.",
       "可用入口": "Available endpoints",
       "当前入口": "Selected endpoint",
       "全部工具（{entry}）": "Full catalog ({entry})",
@@ -2493,11 +2494,14 @@
     $('#tools-entry-row').hidden = detailToolServers.length < 2;
     const full = detailToolServers.find((server) => server.serverKey === 'company' || server.serverName === 'qcc-company');
     const hint = $('#tools-entry-hint');
+    const truncated = (selected ? [selected] : detailToolServers).filter(server => server.cacheTruncated);
     const complete = detailConnector?.id === 'qcc-company' && detailToolServers.length > 1 && full
       && counts.get(full) === groups.size && detailToolServers.every((server) => counts.get(server) > 0
         && server.ok && !server.error && !server.pending && !server.stale && !server.preview && !server.cacheTruncated);
-    hint.hidden = !complete;
-    hint.textContent = complete ? t('全部工具入口包含 {tools} 个工具，另外 {entries} 个入口按业务分类提供其中的工具。', {
+    hint.hidden = !complete && !truncated.length;
+    hint.textContent = truncated.length ? t('{entries} 的工具缓存不完整，使用缓存时可能缺少部分工具和参数详情。', {
+      entries: truncated.map(toolEntryName).join(' / '),
+    }) : complete ? t('全部工具入口包含 {tools} 个工具，另外 {entries} 个入口按业务分类提供其中的工具。', {
       tools: groups.size, entries: detailToolServers.length - 1,
     }) : '';
     const count = selected ? counts.get(selected) : groups.size;
