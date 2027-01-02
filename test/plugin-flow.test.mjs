@@ -216,6 +216,42 @@ test('toolsList counts distinct raw names across endpoints in preview, live disc
   } finally { for (const dispose of host.disposers) await dispose(); }
 });
 
+test('toolsList keeps the same discovery on panel refresh but respects failures and smaller catalogs', async (t) => {
+  const descriptor = catalogDescriptor('large-catalog');
+  const target = { connectorId: descriptor.id };
+  let tools = Array.from({ length: 186 }, (_, i) => ({ name: 'lookup' + i, description: '查'.repeat(1000) }));
+  mockDiscoveryFetch(t, request => {
+    if (request.method !== 'tools/list') return;
+    if (!tools) return new Response('unavailable', { status: 503 });
+    return Response.json({ jsonrpc: '2.0', id: request.id, result: { tools } });
+  });
+  const host = makePluginContext({ withWeb: true });
+  const { apply } = await import('../lib/index.js');
+  const list = (cachedOnly = false) => host.webCall('toolsList', { ...target, cachedOnly });
+  try {
+    await apply(host.ctx, baseConfig({ connectors: [descriptor] }));
+    assert.equal((await host.webCall('connect', target)).ok, true);
+    for (const result of [await list(), await list(true)]) {
+      assert.equal(result.ok, true, result.message);
+      assert.equal(result.detail.uniqueToolCount, tools.length);
+      assert.equal(result.detail.servers[0].tools.at(-1).name, 'lookup185');
+      assert.equal(result.detail.servers[0].cacheTruncated, true);
+    }
+    tools = null;
+    for (const result of [await list(), await list(true)]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.detail.servers[0].cacheTruncated, true);
+      assert.ok(result.detail.uniqueToolCount > 0 && result.detail.uniqueToolCount < 186);
+    }
+    tools = [{ name: 'only_remaining' }];
+    for (const result of [await list(), await list(true)]) {
+      assert.equal(result.ok, true, result.message);
+      assert.deepEqual(result.detail.servers[0].tools.map(tool => tool.name), ['only_remaining']);
+      assert.ok(!result.detail.servers[0].cacheTruncated);
+    }
+  } finally { for (const dispose of host.disposers) await dispose(); }
+});
+
 test('versionStatus reads profile diagnostics once per request, including with cached version results', async (t) => {
   const { apply } = await import('../lib/index.js');
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ version: '0.2.102', tag_name: 'v0.2.102' })));

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   TOOL_CACHE_MAX_TOOLS,
+  TOOL_CACHE_MAX_TOTAL_BYTES,
   connectionToolCacheSignature,
   createToolCatalogRecord,
   findToolDetails,
@@ -73,6 +74,27 @@ test('缓存有工具数和总大小上限，并用连接签名隔离旧端点',
     connectionToolCacheSignature(connection({ url: 'https://example.com/another' })),
   );
   assert.doesNotMatch(JSON.stringify(record), /tenant=one/);
+});
+
+test('包含多字节参数说明的工具目录可完整缓存，超过字节上限时仍标记截断', () => {
+  const tools = Array.from({ length: 186 }, (_, index) => ({
+    name: 'lookup' + index, description: '可查询'.repeat(140),
+    inputSchema: { type: 'object', properties: { userRequest: { type: 'string', description: '场景'.repeat(42) } } },
+  }));
+  const size = list => list.reduce((bytes, tool) => bytes + Buffer.byteLength(JSON.stringify(tool)), 0);
+  assert.ok(size(tools) > 256 * 1024);
+  const record = toolCatalogRecordSchema.parse(JSON.parse(JSON.stringify(createToolCatalogRecord(connection(), tools))));
+  assert.equal(record.truncated, undefined);
+  assert.equal(record.tools.length, tools.length);
+  assert.equal(searchToolCatalog([record], { query: 'lookup185' })[0].name, 'lookup185');
+  assert.deepEqual(findToolDetails([record], { toolName: 'lookup185' })[0].inputSchema, tools.at(-1).inputSchema);
+
+  const larger = tools.map(tool => ({ ...tool, description: '可查询'.repeat(350) }));
+  const limited = createToolCatalogRecord(connection(), larger);
+  assert.equal(limited.truncated, true);
+  assert.ok(limited.tools.length < larger.length);
+  assert.ok(size(limited.tools) <= TOOL_CACHE_MAX_TOTAL_BYTES);
+  assert.ok(size(larger.slice(0, limited.tools.length + 1)) > TOOL_CACHE_MAX_TOTAL_BYTES);
 });
 
 for (const transport of ['streamable-http', 'stdio']) {

@@ -135,6 +135,27 @@ test('全量入口和五个分类入口按同一份工具清单计数、搜索�
   assert.equal(p.names().length, 50);
 });
 
+test('缓存截断时提示受影响的入口，切换范围或搜索无结果时提示与当前范围一致', () => {
+  const servers = fixture();
+  const full = servers[0];
+  full.tools = [...full.tools.slice(0, 147), ...full.tools.slice(170, 182)];
+  full.cached = full.cacheTruncated = true;
+  const p = panel(servers);
+  const hint = p.$('#tools-entry-hint');
+  assert.equal(p.$('#tools-summary').textContent, '182 个工具 · 6 个服务入口');
+  assert.match(p.$('#tools-entry').innerHTML, /159 个工具/);
+  assert.equal(hint.hidden, false);
+  assert.match(hint.textContent, /qcc-company.*缓存不完整/);
+  p.chooseEntry('qcc-risk');
+  assert.equal(hint.hidden, true);
+  p.chooseEntry('qcc-company');
+  p.search('lookup_185');
+  assert.deepEqual(p.names(), []);
+  assert.equal(hint.hidden, false);
+  assert.match(hint.textContent, /缓存不完整/);
+  assert.equal(panel([full]).$('#tools-entry-hint').hidden, false);
+});
+
 test('切换同名工具的入口后，读取参数与治理预览都使用选中的服务', () => {
   const p = panel();
   p.search('sanctions_lookup');
