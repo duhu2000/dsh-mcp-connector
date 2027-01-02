@@ -98,6 +98,18 @@ When connections share an OAuth grant, the connector defers the decision to revo
 - 选择器：`server:<serverName>` 只按可见连接的 serverName 精确匹配，不展开分组，也不匹配连接 key；`group:<别名>` 或 `@<别名>` 按分组别名展开（不区分大小写）；裸名依次按可见连接的 serverName、连接 key、分组别名兜底，存在同名时先命中的一项生效（例如同名连接与分组只激活该连接），需要明确语义时请使用 `server:`、`group:` 或 `@` 前缀。含空格、逗号或引号的选择器请加引号。
 - 用户显式执行 `server:`、`group:` 或 `@` 目标时，授权的是**该连接或该分组内当前 Host 已观测且治理策略允许的全部工具**，并非单个工具名；激活时按当时策略裁剪，后续变更仍经过每 Agent 限制与执行边界校验。这与上文 `mcp_connector_session_tools` 由模型按精确 `publicName` 搜索、预览、确认并激活的路径不同，仍受 TTL、Workspace、停用、治理 `deny` 与 Host 审批等全部边界约束。
 
+### Web session tool API
+
+These endpoints require a Host-verified browser owner and a same-origin request. Hosts that cannot verify browser ownership do not expose session tool controls.
+
+- `GET /mcp-connector/slash-catalog?sessionId=...` returns the tool catalog for the exact live Agent, including the top-level `expiryPolicy`. `enableable` means the controller can activate the tool for that Agent; an unverifiable turn yields `unavailable`. Saved allowlists do not depend on temporary-grant timing. Ambiguous Host registrations are omitted.
+- `POST /mcp-connector/session-tool-grant` and `POST /mcp-connector/session-tool-revoke` take JSON `{sessionId, connectionKey, publicName}`. Both address exactly one tool. An ambiguous registration cannot be granted; an existing grant for that exact tool can still be revoked. A grant that is already active does not renew its expiry.
+
+| `expiryPolicy.mode` | Catalog fields | Grant behavior |
+| --- | --- | --- |
+| `fixed-ttl` (default) | `minTtlMinutes: 1`, `maxTtlMinutes: 30`, `defaultTtlMinutes: 30` | Accepts optional numeric `ttlMinutes` from 1 to 30; expiry is measured from activation. |
+| `turn-idle` (when `sessionIdleMinutes` is set) | `idleMinutes` | Omit `ttlMinutes`. Providing it returns HTTP 400 even if the grant is already active. The idle period starts at a verified turn end and restarts after subsequent verified turns, as described above. |
+
 ## 安全边界
 
 临时激活的工具必须同时满足：
@@ -119,7 +131,7 @@ Host 已观察到
 
 ## 限制与排障
 
-- 页面能设置连接的注入模式，但因页面没有可信 Agent 上下文，不直接激活某个会话。
+- 连接管理页面能设置注入模式，但不直接激活某个会话。Web 会话工具 API 要求精确、可验证的活跃 Agent。
 - 按会话模式需要 Host 提供 `tools.guard`、每个 Agent 的 `tools.restrict` 和工具名读取能力。缺少能力时，连接详情会显示具体原因。可将连接改为“始终注入”，或使用兼容的 DSH 版本。
 - 工具未被 Host 观察、已删除或重命名时，不能激活；已消失的激活项会在 `tools/change` 后清理，新工具不会自动继承旧激活。
 - 搜索结果来自最后成功缓存；激活只改变可见性，不代表当前业务调用必然成功。
