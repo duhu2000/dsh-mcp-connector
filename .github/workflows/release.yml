@@ -253,7 +253,7 @@ jobs:
             return await checkDiscoverRelease(github, context.repo, process.env.VERIFIED_TAG, process.env.INDEX_BRANCH);
       - name: Create or update the Discover index PR
         if: steps.eligible.outputs.result == 'true'
-        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           token: ${{ secrets.AUTO_PR_PUBLIC_REPO_PAT }}
           base: main
