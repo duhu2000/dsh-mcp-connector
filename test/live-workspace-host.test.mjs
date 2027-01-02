@@ -49,7 +49,8 @@ async function fixture(t, { withDirectory = true, nestedProject = false } = {}) 
     const pkg = await load('dsh-' + name);
     const fiber = ctx.plugin(pkg.default ?? pkg, config);
     await fiber.await();
-    return fiber;
+    // Newer Cordis fibers are thenable, so returning one here would yield the plugin instance.
+    return { dispose: () => fiber.dispose() };
   }
   const sessions = legacy ? ['session'] : ['session-store', 'session-data-persisted'];
   for (const name of ['llm', ...sessions, 'session-projection', 'system-prompt']) await install(name);
@@ -261,15 +262,18 @@ test('real DSH never sends revoked declarations to the next step of the same tur
   else await f.check(agent, f.projectB, toolB);
 });
 
-test('real DSH refreshes project tools when the directory service first becomes available', options, async t => {
+test('real DSH refreshes project tools when a late directory service starts and stops', options, async t => {
   const f = await fixture(t, { withDirectory: false });
   const { agent } = await f.create('late-directory');
   await f.projectA.attachSession(agent.id);
   await nextTurn();
   if (f.modern) await f.check(agent, undefined);
   else await f.check(agent, f.projectA, toolA);
-  await f.install('working-directory');
+  const directory = await f.install('working-directory');
   await f.check(agent, f.projectA, toolA);
+  await directory.dispose();
+  assert.equal(f.ctx.get('workingDirectory'), undefined);
+  await f.check(agent, undefined);
 });
 
 test('real DSH keeps an unmoved project through ordinary turns and cold resume without a directory service', options, async t => {
